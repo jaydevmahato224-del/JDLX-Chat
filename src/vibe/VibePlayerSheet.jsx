@@ -207,7 +207,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
         role="dialog"
         aria-modal="true"
         tabIndex={-1}
-        aria-labelledby="jdlx-vibe-sheet-title"
+        aria-labelledby={tab === 'player' ? 'jdlx-vibe-sheet-title' : 'jdlx-vibe-queue-title'}
         data-sleeve={sleeve}
         data-playing={isPlaying ? 'true' : 'false'}
         data-tab={tab}
@@ -269,8 +269,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
           </button>
         </div>
 
-        {tab === 'player' ? (
-          <div className="jdlx-vibe-sheet-body" key="player">
+          <div className="jdlx-vibe-sheet-body" hidden={tab !== 'player'}>
             <div className="jdlx-vibe-player-deck">
               {!hasVideo && <div
                 className="jdlx-vibe-hero-wrap"
@@ -470,11 +469,11 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
             <VibeRelatedSongs track={currentTrack} queue={queue} offline={offline}
               youtubeEnabled={Boolean(flags?.music_youtube)} />
           </div>
-        ) : (
+        {tab === 'queue' && (
           <div className="jdlx-vibe-queue-body" key="queue">
             <div className="jdlx-vibe-queue-header" data-buddy-surface="vibe_player_queue_hdr">
               <div>
-                <span id="jdlx-vibe-sheet-title" className="jdlx-vibe-queue-heading">Up next in queue</span>
+                <span id="jdlx-vibe-queue-title" className="jdlx-vibe-queue-heading">Up next in queue</span>
                 <small className="jdlx-vibe-queue-sub">
                   {queue.length} {queue.length === 1 ? 'track' : 'tracks'}
                   {totalQueueMs > 0 ? ` · ${formatDurationMs(totalQueueMs)} total` : ''}

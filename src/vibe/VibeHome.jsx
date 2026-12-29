@@ -5,8 +5,8 @@ import {
 import { TrackMenu } from './MusicCard'
 import VibeArtwork from './VibeArtwork'
 import VibeSongRow from './VibeSongRow'
-import { homeSections, listeningProfile } from './homeRecommendations'
-import { useVibeMatches } from './useVibeMatches'
+import { homeSections, listeningProfile, relatedTracks } from './homeRecommendations'
+import { useFillMatches, useVibeMatches } from './useVibeMatches'
 import { formatDisplayArtist, formatDurationMs } from './vibeHelpers'
 
 function SongCover({ track, current, playing, busy, room, roomBusy, queued, onQueue, onPlay, historyEntry }) {
@@ -91,7 +91,10 @@ function Shelf({ row, heard, currentId, playing, busy, room, roomBusy, onPlay, p
           current={current || room?.track_id === track.id} playing={current && playing} busy={current && busy}
           room={room} roomBusy={roomBusy} queued={inQueue.has(track.id)}
           onQueue={canQueueTrack(track) ? onQueue : null}
-          onPlay={() => { markPlaying(index); onPlay(track, tracks, historyEntry) }} />
+          onPlay={() => {
+            markPlaying(index)
+            onPlay(track, tracks, historyEntry)
+          }} />
       })}
     </ol>
   </section>
@@ -102,10 +105,22 @@ export default function VibeHome({ catalogue, history, youtubeEnabled, closing, 
   const [selection, select] = useState(null)
   const profile = useMemo(() => listeningProfile(history.plays, tracks, history.tracks),
     [history.plays, history.tracks, tracks])
-  const extra = useVibeMatches(more && !closing && !history.loading ? profile.hint : null, youtubeEnabled, true)
+  const extra = useVibeMatches(more && !closing && !history.loading ? profile.query : null, youtubeEnabled)
   const selected = selection?.id === player.currentId ? selection : null
   const rows = useMemo(() => homeSections(tracks, extra.tracks, profile, selected),
     [tracks, extra.tracks, profile, selected])
+  const fresh = rows.filter(row => row.id === 'suggested' || row.id === 'picks')
+    .flatMap(row => row.tracks).filter(track => !profile.heard.has(track.id)).length
+  useFillMatches(extra, fresh, 12)
+  const playSong = (track, shelf, historyEntry) => {
+    // Play All follows the visible shelf. Single-song playback continues with
+    // compatible recommendations, including when the last card was tapped.
+    const similar = relatedTracks(track, [...shelf, ...tracks, ...extra.tracks])
+    const prior = shelf.slice(0, shelf.indexOf(track))
+    const earlier = new Set(prior.map(item => item.id))
+    const next = similar.filter(item => !earlier.has(item.id)).slice(0, 12)
+    player.onPlay(track, [...prior, track, ...next], historyEntry)
+  }
   if (loading || history.loading || (extra.loading && rows.length < 2)) {
     return <div className="vh-shelf" aria-busy="true" aria-label="Finding songs">
       <div className="vh-heading"><h2>Suggested Songs</h2></div>
@@ -113,11 +128,13 @@ export default function VibeHome({ catalogue, history, youtubeEnabled, closing, 
     </div>
   }
   return <div className="vh-home">
-    {rows.map(row => <Shelf key={row.id} row={row} heard={profile.heard} select={select} {...player} />)}
+    {rows.map(row => <Shelf key={row.id} row={row} heard={profile.heard} select={select} {...player} onPlay={playSong} />)}
     {!rows.length && <p role="status">No matching songs yet.</p>}
     {(history.error || extra.error) && <button type="button" className="vh-all" onClick={history.error ? history.retry : extra.loadMore}>
       Retry suggestions
     </button>}
+    {extra.more && !extra.loading && !extra.error && fresh < 12 &&
+      <button type="button" className="vh-all" onClick={extra.loadMore}>Find more suggestions</button>}
     <button className="vh-explore" type="button" onClick={explore}>Explore all music <ArrowRight size={17} /></button>
   </div>
 }

@@ -28,26 +28,29 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueT
       return
     }
     const ctrl = new AbortController()
-    setResult(null)
     fetchVibeTracks({
       ids: key.split(','), limit: 50, signal: ctrl.signal,
       providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
     }).then(({ tracks }) => {
-      if (!ctrl.signal.aborted) setResult({ key, youtubeEnabled, tracks: new Map(tracks.map(t => [t.id, t])) })
+      if (!ctrl.signal.aborted) setResult({ key, uid, youtubeEnabled, tracks: new Map(tracks.map(t => [t.id, t])) })
     }).catch(err => {
-      if (!ctrl.signal.aborted) setResult({ key, youtubeEnabled, error: err.message || 'Could not load music.' })
+      if (!ctrl.signal.aborted) setResult({ key, uid, youtubeEnabled, error: err.message || 'Could not load music.' })
     })
     return () => ctrl.abort()
-  }, [key, enabled, youtubeEnabled, refresh])
+  }, [key, uid, enabled, youtubeEnabled, refresh])
 
-  const current = result?.key === key && result.youtubeEnabled === youtubeEnabled ? result : null
-  const tracks = useMemo(() => current?.tracks ? ids.map(id => current.tracks.get(id)).filter(Boolean) : [],
-    [current, ids])
+  // Keep already resolved history while validating newly heard IDs. Dropping
+  // the entire profile here resets recommendations on every playback change.
+  const sameSource = result?.uid === uid && result?.youtubeEnabled === youtubeEnabled
+  const current = sameSource && result?.key === key ? result : null
+  const available = current || (enabled && key && sameSource && section === 'home' ? result : null)
+  const tracks = useMemo(() => available?.tracks ? ids.map(id => available.tracks.get(id)).filter(Boolean) : [],
+    [available, ids])
   return {
     searches: history.searches,
     plays: history.plays,
     hasHistory: history.plays.length > 0,
-    loading: Boolean(key && !current),
+    loading: Boolean(enabled && key && !current && !tracks.length),
     error: current?.error,
     tracks,
     retry: () => setRefresh(value => value + 1),

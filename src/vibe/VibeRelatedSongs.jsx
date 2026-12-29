@@ -2,26 +2,25 @@ import { memo, useMemo } from 'react'
 import { Loader2 } from 'lucide-react'
 import { useSocial } from './socialStore'
 import { vibePlayer } from './useVibePlayerStore'
-import { useVibeMatches } from './useVibeMatches'
-import { relatedHint, relatedTracks } from './homeRecommendations'
+import { useFillMatches, useVibeMatches } from './useVibeMatches'
+import { recording, relatedQuery, relatedQueue, relatedTracks } from './homeRecommendations'
+import { isNonstopTrack } from './vibeHelpers'
 import VibeSongRow from './VibeSongRow'
-
-function playRelated(track) {
-  if (useSocial.getState().room) return
-  const { queue, currentIndex } = vibePlayer.getState()
-  // Preserve queued songs and Previous. Jump to an existing entry or insert
-  // the selected song immediately after the current one.
-  const next = queue.slice()
-  if (!next.some(item => item.id === track.id)) next.splice(currentIndex + 1, 0, track)
-  vibePlayer.playTrack(track, next)
-}
 
 function VibeRelatedSongs({ track, queue, youtubeEnabled, offline }) {
   const room = useSocial(s => Boolean(s.room))
   const enabled = !room && !track.social
-  const hint = enabled && !offline ? relatedHint(track) : null
-  const matches = useVibeMatches(hint, youtubeEnabled)
-  const songs = useMemo(() => relatedTracks(track, matches.tracks), [track, matches.tracks])
+  const query = enabled && !offline ? relatedQuery(track) : null
+  const matches = useVibeMatches(query, youtubeEnabled, isNonstopTrack(track))
+  const songs = useMemo(() => relatedTracks(track, [...matches.tracks, ...queue].filter(item =>
+    youtubeEnabled || item.playback_provider !== 'youtube')), [track, matches.tracks, queue, youtubeEnabled])
+  const queued = useMemo(() => new Set(queue.map(recording)), [queue])
+  useFillMatches(matches, songs.filter(song => !queued.has(recording(song))).length, 8)
+  const playRelated = selected => {
+    const state = vibePlayer.getState()
+    if (useSocial.getState().room || state.currentTrack?.id !== track.id) return
+    vibePlayer.openTrack(selected, relatedQueue(state, selected, songs))
+  }
   if (!enabled) return null
 
   return <section className="vh-related" aria-label="Related Songs">
@@ -29,7 +28,7 @@ function VibeRelatedSongs({ track, queue, youtubeEnabled, offline }) {
     {offline ? <p role="status">Connect to find related songs.</p> : <>
       {songs.length > 0 && <ul>
         {songs.map(song => <VibeSongRow key={song.id} track={song} onPlay={playRelated}
-          queued={queue.some(item => item.id === song.id)}
+          queued={queued.has(recording(song))}
           onQueue={item => vibePlayer.enqueueTrack(item)} />)}
       </ul>}
       {matches.loading ? <p role="status"><Loader2 size={16} className="jdlx-vibe-spin" /> Finding similar songs…</p>

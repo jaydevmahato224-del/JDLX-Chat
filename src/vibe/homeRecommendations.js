@@ -1,37 +1,65 @@
 import { isNonstopTrack } from './vibeHelpers.js'
 
-const placeholders = new Set(['none', 'null', 'other', 'unknown', 'unknown artist', 'independent artist', 'various artists', 'n/a'])
-const broadGenres = new Set(['music', 'songs', 'bollywood', 'indian', 'international', 'hindi', 'english', 'mixed'])
+const placeholders = new Set(['none', 'null', 'other', 'unknown', 'unknown artist', 'independent artist', 'various artists', 'n/a', 'untitled track'])
+const broadGenres = new Set(['music', 'song', 'songs', 'bollywood', 'indian', 'international', 'hindi', 'english', 'mixed', 'general'])
 
 function clean(value) {
   const text = String(value || '').trim().toLowerCase().replace(/[-_‐‑–—\s]+/g, ' ')
   return placeholders.has(text) ? '' : text
 }
 
-// A broad category can contain very different sounds. Explicit style cues in
-// a title (e.g. a rap version of a ballad) take priority over generic tags.
+// Check the actual version before trusting broad or auto-assigned tags.
 function styleOf(text) {
-  if (/\b(hip ?hop|rap|rapper|trap|drill|phonk)\b|हिप हॉप|रैप/.test(text)) return 'rap'
+  if (/\b(hip ?hop|rap|rapper|rapping|trap|drill|phonk|desi hip hop|dhh)\b|हिप हॉप|रैप/.test(text)) return 'rap'
   if (/\b(metal|hard rock|hardcore)\b/.test(text)) return 'heavy'
-  if (/\b(edm|dubstep|techno|dj|club|dance|party|workout|bass boosted|energetic|energy|upbeat|high tempo)\b/.test(text)) return 'upbeat'
-  if (/\b(soft|gentle|slow|slowed|lo ?fi|chill|calm|quiet|acoustic|soothing|relaxing|ambient|sleep|peaceful|meditation|mellow|romantic|soulful|unplugged|sukoon|sad|ballad)\b|सुकून|शांत/.test(text)) return 'gentle'
+  if (/\b(edm|dubstep|techno|dj|club|dance|party|workout|bass boosted|energetic|energy|upbeat|high tempo|trance|bhangra|garba)\b/.test(text)) return 'upbeat'
+  if (/\b(soft|gentle|slow|slowed|lo ?fi|chill|chilled|calm|quiet|acoustic|soothing|relaxing|ambient|sleep|peaceful|meditation|mellow|romantic|romance|soulful|unplugged|sukoon|sad|ballad|heartbreak|ghazal|lullaby)\b|सुकून|शांत|ग़?ज़?ल/.test(text)) return 'gentle'
   return ''
+}
+
+// An uploader may be a record label with thousands of unrelated songs.
+function artistName(value) {
+  const name = clean(value).replace(/ topic$/, '')
+  return /\b(records?|entertainment|music|studios?|vevo|t series|youtube)\b/.test(name) ? '' : name
+}
+
+// Some video imports list the label as artist and have no genre or mood.
+// Match complete credit names, never individual words from a song title.
+function titleCredits(title) {
+  return String(title || '').split('|').slice(1).flatMap(part => part.split(/[,;&]/))
+    .map(artistName).filter(name => /^[\p{L}\p{M}]+(?: [\p{L}\p{M}]+){1,2}$/u.test(name)
+      && !/\b(full|hd|new|official|song|songs|video|audio|lyrics|lyric|lyrical|version|hits|remix|bollywood|hindi)\b/.test(name))
 }
 
 function describe(track) {
   const genre = clean(track.genre)
-  const mood = clean(track.mood)
+  const rawMood = clean(track.mood)
+  const mood = broadGenres.has(rawMood) ? '' : rawMood
   const category = clean(track.category_slug)
   const region = clean(track.region_tag)
   const title = clean(track.title)
+  const artist = clean(track.artist_name).replace(/ topic$/, '')
+  const album = clean(track.album_title || title.match(/\bfrom ["“]([^"”]+)["”]/)?.[1])
+  const credits = titleCredits(track.title)
+  const specific = broadGenres.has(genre) ? '' : genre
+  const titleGenre = title.match(/\b(lo ?fi|ghazal|sufi|classical|bhajan|folk|jazz|qawwali|instrumental|acoustic|unplugged|slowed|romantic|rap|hip ?hop|sad)\b/)?.[0]
+  const inferred = titleGenre || [category, region].find(value =>
+    /^(lo ?fi|classical|instrumental|relaxing|ghazal|jazz|sufi|indian folk)$/.test(value))
   const style = styleOf([title, genre, mood, category, region].join(' '))
-  const specific = !broadGenres.has(genre) ? genre : ''
-  const titleGenre = title.match(/\b(lo ?fi|ghazal|sufi|classical|bhajan|folk|jazz|qawwali|instrumental)\b/)?.[0]
+  // The catalogue's recommend parameter ranks mood, genre and region only.
+  // For untagged uploads use its indexed text search or managed category.
+  const recommend = (specific && track.genre) || (mood && track.mood) ||
+    (region && (styleOf(region) || inferred === region) && track.region_tag)
+  const categorySlug = !recommend && (styleOf(category) || inferred === category) ? track.category_slug : ''
+  const cue = title.match(/\b(soft|calm|chill|soothing|gentle|ambient|sleep|dance|party|dj)\b/)?.[0]
+  const q = titleGenre || cue || album || artistName(artist) || credits[0]
+  const query = recommend ? { recommend } : categorySlug ? { categorySlug } : q ? { q } :
+    style ? { recommend: style } : null
   return {
-    track, genre: specific || titleGenre, mood, category, region, style,
-    artist: clean(track.artist_name), language: clean(track.language),
-    // The server ranks rather than filters on this hint. Always check each result below.
-    hint: (specific && track.genre) || (mood && track.mood) || titleGenre || style || (region && track.region_tag),
+    track, genre: specific || inferred, mood, category, region, style, artist, album, credits,
+    language: clean(track.language),
+    hint: recommend || categorySlug || q || style,
+    query,
   }
 }
 
@@ -45,12 +73,19 @@ function similarity(a, b) {
   const genre = a.genre && a.genre === b.genre
   const mood = a.mood && a.mood === b.mood
   const style = a.style && a.style === b.style
-  // Neither a shared artist, language, nor a catalogue bucket establishes a match.
-  if (!genre && !mood && !style) return 0
+  const album = a.album && a.album === b.album
+  const artist = a.artist && a.artist === b.artist
+  const credit = a.credits.some(name => name === b.artist || b.credits.includes(name)) || b.credits.includes(a.artist)
+  // A shared language, label or catalogue bucket is never enough. With
+  // missing tags, prefer the same album or artist only for comparable tracks.
+  if (!genre && !mood && !style) {
+    if (a.style || b.style || (a.genre && b.genre) || (a.mood && b.mood)) return 0
+    if (!album && !credit && !(artist && artistName(a.artist))) return 0
+  }
   if (!genre && a.genre && b.genre && !style) return 0
   if (!genre && !mood && style && a.style === 'upbeat') return 0
   return (genre ? 6 : 0) + (mood ? 4 : 0) + (style ? 4 : 0)
-    + (a.artist && a.artist === b.artist ? 3 : 0)
+    + (artist ? 3 : 0) + (album ? 4 : 0) + (credit ? 3 : 0)
     + (a.category && a.category === b.category ? 2 : 0)
     + (a.region && a.region === b.region ? 1 : 0)
     + (a.language && a.language === b.language ? 1 : 0)
@@ -60,17 +95,43 @@ export function relatedHint(track) {
   return describe(track).hint
 }
 
+export function relatedQuery(track) {
+  return describe(track).query
+}
+
+export function recording(track) {
+  return track.youtube_video_id ? 'video:' + track.youtube_video_id : track.id
+}
+
 export function relatedTracks(track, candidates) {
   const seed = describe(track)
-  const seen = new Set([track.id])
+  const seen = new Set([recording(track)])
   const matches = []
   for (const candidate of candidates) {
-    if (seen.has(candidate.id)) continue
-    seen.add(candidate.id)
+    if (!candidate?.id || candidate.id === track.id || candidate.social ||
+        isNonstopTrack(candidate) !== isNonstopTrack(track) || seen.has(recording(candidate))) continue
     const score = similarity(seed, describe(candidate))
-    if (score) matches.push({ track: candidate, score })
+    if (score) {
+      seen.add(recording(candidate))
+      matches.push({ track: candidate, score })
+    }
   }
   return matches.sort((a, b) => b.score - a.score).map(match => match.track)
+}
+
+// Selecting a related song is a Play Next action, even if that recording
+// already appears earlier or later in the queue. Preserve Previous and every
+// pending choice. Suggest a short continuation only when there isn't one.
+export function relatedQueue({ queue, currentIndex }, selected, matches) {
+  const selectedKey = recording(selected)
+  const keep = item => item.id !== selected.id && recording(item) !== selectedKey
+  const before = queue.slice(0, currentIndex + 1).filter(keep)
+  const pending = queue.slice(currentIndex + 1).filter(keep)
+  const played = new Set(before.map(recording))
+  const compatible = new Set(relatedTracks(selected, pending).map(recording))
+  const follow = compatible.size ? pending.filter(item => compatible.has(recording(item))) :
+    relatedTracks(selected, matches).filter(item => !played.has(recording(item))).slice(0, 6)
+  return [...before, selected, ...follow, ...pending.filter(item => !compatible.has(recording(item)))]
 }
 
 // Only currently available catalogue rows can provide listening signals.
@@ -84,68 +145,85 @@ export function listeningProfile(plays, catalogue, resolved) {
     heard.add(id)
     const track = available.get(id)
     if (!track) return
-    // Newest first, with diminishing returns for repeated listens.
     const strength = (1 + Math.log2(Math.min(count, 32))) / (1 + index / 10)
-    const seed = describe(track)
-    listens.push({ seed, strength })
+    listens.push({ seed: describe(track), strength })
   })
-  // Let a listener change mood. Older plays still rank compatible songs,
-  // but one old rap play shouldn't fill out a current acoustic session.
+  // A track without reliable tags must not erase the last known mood.
   const latest = listens[0]?.seed
-  const active = latest?.style ? listens.filter(({ seed }) => !clashes(latest, seed)) : listens
+  const mood = listens.find(({ seed }) => seed.style)?.seed
+  const active = mood ? listens.filter(({ seed }) => !clashes(mood, seed)) : listens
   for (const { seed, strength } of active) {
     if (seed.hint) hints.set(seed.hint, (hints.get(seed.hint) || 0) + strength)
   }
   const hint = [...hints].sort((a, b) => b[1] - a[1])[0]?.[0]
-  return { heard, listens, active, hint }
+  const primary = latest?.style && latest.query ? latest : active.find(({ seed }) => seed.hint === hint)?.seed
+  return { heard, listens, active, mood, hint: primary?.hint, query: primary?.query }
 }
 
 export function homeSections(catalogue, extra, profile, selection) {
-  const { heard, listens, active } = profile
+  const { heard, listens, active, mood } = profile
+  // A label and a region alone tell us nothing about the sound. Keep discovery
+  // available until a play supplies a usable signal, and label it accordingly.
+  const personalized = active.some(({ seed }) => seed.query)
   const latest = listens[0]?.seed
-  const seen = new Set(heard)
+  const seen = new Set(listens.map(({ seed }) => recording(seed.track)))
   const ranked = []
   for (const track of [...catalogue, ...extra]) {
-    if (seen.has(track.id) || isNonstopTrack(track)) continue
-    seen.add(track.id)
+    if (heard.has(track.id) || seen.has(recording(track)) || isNonstopTrack(track)) continue
+    seen.add(recording(track))
     const candidate = describe(track)
-    if (latest?.style && clashes(latest, candidate)) continue
+    if (mood && clashes(mood, candidate)) continue
     const score = active.reduce((sum, { seed, strength }) => sum + strength * similarity(seed, candidate), 0)
-    if (!listens.length || score > 0) ranked.push({ track, score })
+    if (!personalized || score > 0) ranked.push({ track, score, recent: latest ? similarity(latest, candidate) : 0 })
   }
-  ranked.sort((a, b) => b.score - a.score || Number(!!b.track.is_featured) - Number(!!a.track.is_featured))
+  const featured = (a, b) => Number(!!b.track.is_featured) - Number(!!a.track.is_featured)
+  // Suggestions favour the current song. Top Picks independently ranks
+  // recurring preferences, with featured tracks breaking otherwise equal ties.
+  const suggestions = [...ranked].sort((a, b) => (b.score + b.recent) - (a.score + a.recent) || featured(a, b))
+  const favourites = [...ranked].sort((a, b) => b.score - a.score || featured(a, b))
   const replays = [...listens].sort((a, b) => b.strength - a.strength).map(item => item.seed.track)
-
-  // Give both rows strong matches. In a tiny catalogue prefer a familiar
-  // track over padding a personal row with unrelated popular releases.
-  const candidates = ranked.map(item => item.track)
-  if (candidates.length < 2) {
-    const familiar = replays.filter(track => !isNonstopTrack(track) &&
-      (track.id === latest.track.id || similarity(latest, describe(track)) > 0))
-    candidates.push(...familiar.slice(0, 2 - candidates.length))
+  const count = ranked.length >= 10 ? Math.min(14, ranked.length - 2) : ranked.length
+  const suggested = []
+  const picks = []
+  const used = new Set()
+  const add = (target, track) => {
+    used.add(recording(track))
+    target.push(track)
   }
-  const count = candidates.length >= 10 ? Math.min(14, candidates.length - 2) : candidates.length
-  const leading = candidates.slice(0, count)
-  const suggested = leading.filter((_, index) => index % 2 === 0 || index >= 12)
-  const picks = leading.filter((_, index) => index % 2 === 1 && index < 12)
-  const remaining = candidates.slice(count)
+  for (let i = 0; i < count; i++) {
+    const top = i % 2 === 1 && i < 12
+    const best = (top ? favourites : suggestions).find(item => !used.has(recording(item.track)))
+    add(top ? picks : suggested, best.track)
+  }
+  // In small catalogues use compatible replays before dropping a row.
+  if (count < 2) {
+    for (const track of replays) {
+      if (used.size >= 2) break
+      if (isNonstopTrack(track) || used.has(recording(track))) continue
+      if (track.id === latest.track.id || similarity(latest, describe(track))) add(suggested.length ? picks : suggested, track)
+    }
+  }
 
-  // Recording a play moves the song into history immediately. Keep its pause
-  // control in the spot the listener just tapped while it is still current.
+  // Keep the current card in its original shelf when a play enters history.
   const selected = selection && replays.find(track => track.id === selection.id)
-  if (selected && !leading.includes(selected)) {
+  if (selected && !used.has(recording(selected))) {
     const target = selection.shelf === 'picks' ? picks : suggested
     target.splice(selection.index, 0, selected)
-    if (target.length > (target === picks ? 6 : 8)) remaining.unshift(target.pop())
+    used.add(recording(selected))
+    if (target.length > (target === picks ? 6 : 8)) used.delete(recording(target.pop()))
   }
 
-  const used = new Set([...suggested, ...picks].map(track => track.id))
-  const again = replays.filter(track => !used.has(track.id)).slice(0, 8)
+  const remaining = suggestions.map(item => item.track).filter(track => !used.has(recording(track)))
+  const again = []
+  for (const track of replays) {
+    if (again.length >= 8) break
+    if (!isNonstopTrack(track) && !used.has(recording(track))) add(again, track)
+  }
   const recent = latest?.track
   const related = recent ? relatedTracks(recent, remaining) : []
   const rows = [
     { id: 'suggested', title: 'Suggested Songs', tracks: suggested,
-      subtitle: listens.length ? 'Based on your listening history' : 'Featured and new on Vibe' },
+      subtitle: personalized ? 'Based on your listening history' : 'Featured and new on Vibe' },
     { id: 'picks', title: 'Top Picks', tracks: picks },
     { id: 'again', title: 'Play It Again', tracks: again },
     related.length >= 2

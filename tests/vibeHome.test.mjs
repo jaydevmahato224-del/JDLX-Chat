@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { homeSections, listeningProfile, relatedHint, relatedTracks } from '../src/vibe/homeRecommendations.js'
+import { homeSections, listeningProfile, relatedHint, relatedQuery, relatedQueue, relatedTracks } from '../src/vibe/homeRecommendations.js'
 import { historyTrackIds } from '../src/vibe/vibeHistory.js'
 import { normalizeVibeTrack } from '../src/vibe/vibeHelpers.js'
 import { installDomShims, loadVirtualJsxModule, renderComponent } from './helpers/renderReact.mjs'
@@ -74,7 +74,65 @@ test('Home blends a bounded recent and frequent history, and never mixes in nons
   assert.ok(!all.includes(long.id))
 })
 
-test('recording a successful play keeps the active card and pause control in its original shelf', () => {
+test('untagged videos find exact credits, not other songs from a label, a remix or a duplicate upload', () => {
+  const video = (id, title, videoId = id) => make(id, {
+    title, mood: null, genre: null, region_tag: 'other', category_slug: null,
+    artist_name: 'Example Music Company', playback_provider: 'youtube', youtube_video_id: videoId,
+  })
+  const seed = video('sample_0001', 'Night | Official Video | Anya Sharma, Sahil')
+  const match = video('sample_0002', 'Sky | Anya Sharma | Official Audio')
+  const copy = video('sample_0003', match.title, match.youtube_video_id)
+  const mismatch = video('sample_0004', 'Dream | Official Video | Anya Sen')
+  const remix = video('sample_0005', 'Night (DJ Remix) | Anya Sharma')
+  const second = video('sample_0006', 'Sunrise | Anya Sharma')
+  assert.deepEqual(relatedQuery(seed), { q: 'anya sharma' })
+  assert.deepEqual(relatedTracks(seed, [copy, match, mismatch, remix]), [copy])
+  assert.deepEqual(relatedQueue({ queue: [seed, copy, second], currentIndex: 0 }, match, [copy, second]),
+    [seed, match, second])
+  const rows = home([seed, match, copy, mismatch, remix, second], [{ id: seed.id, plays: 1 }])
+  assert.deepEqual(rows.slice(0, 2).flatMap(row => ids(row.tracks)), [match.id, second.id])
+  const lofi = make('soft_lofi', { genre: null, mood: null, category_slug: 'lofi', region_tag: 'other' })
+  assert.deepEqual(relatedQuery(lofi), { categorySlug: 'lofi' })
+})
+
+test('label and region alone retain discovery until the listener has a usable preference', () => {
+  const unknown = make('plain_01', { genre: null, mood: null, artist_name: 'Example Music Company' })
+  const plays = [{ id: unknown.id, plays: 5 }]
+  assert.equal(relatedQuery(unknown), null)
+  const discovery = home([unknown, other, close], plays)
+  assert.equal(discovery[0].subtitle, 'Featured and new on Vibe')
+  assert.deepEqual(discovery.map(row => row.id), ['suggested', 'picks', 'again'])
+  const known = home([unknown, soft, other, close, rap], [...plays, { id: soft.id, plays: 1 }])
+  assert.equal(known[0].subtitle, 'Based on your listening history')
+  assert.deepEqual(known.slice(0, 2).flatMap(row => ids(row.tracks)), [close.id, other.id])
+})
+
+test('Top Picks ranks repeated preferences separately from the current suggestion', () => {
+  const latest = make('latest_01', { artist_name: 'Mira', album_title: 'Evening' })
+  const repeat = make('repeat_01', { artist_name: 'Roshan' })
+  const now = make('novel_001', { artist_name: 'Mira', album_title: 'Evening' })
+  const another = make('novel_002', { artist_name: 'Mira' })
+  const favourite = make('novel_003', { artist_name: 'Roshan' })
+  const rows = home([now, another, favourite, ...wrong],
+    [{ id: latest.id, plays: 1 }, { id: repeat.id, plays: 2 }], [latest, repeat])
+  assert.equal(rows[0].tracks[0].id, now.id)
+  assert.equal(rows[1].tracks[0].id, favourite.id)
+})
+
+test('related selections keep Previous, compatible Next and every manual queue item, without duplicate IDs', () => {
+  const previous = make('past_001')
+  const state = { queue: [previous, soft, rap, other, close], currentIndex: 1 }
+  const next = relatedQueue(state, close, [soft, other])
+  assert.deepEqual(next, [previous, soft, close, other, rap])
+  assert.deepEqual(relatedQueue(state, previous, [other, close]), [soft, previous, other, close, rap])
+  assert.deepEqual(state.queue, [previous, soft, rap, other, close])
+  const single = { queue: [soft], currentIndex: 0 }
+  const long = make('long_002', { duration_ms: 1200000 })
+  const social = { ...close, id: 'social_01', social: { use: 'status' } }
+  assert.deepEqual(relatedQueue(single, other, [soft, other, close, close, rap, long, social]), [soft, other, close])
+})
+
+test('recording a successful play keeps the active card in its original shelf', () => {
   const catalogue = Array.from({ length: 24 }, (_, i) => make('demo_' + i))
   const selected = catalogue[3]
   const profile = listeningProfile([{ id: selected.id, plays: 1 }], catalogue, [])
