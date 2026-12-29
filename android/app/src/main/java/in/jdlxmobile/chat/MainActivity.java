@@ -1,10 +1,14 @@
 package in.jdlxmobile.chat;
 
+import android.app.PictureInPictureParams;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Rational;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -12,8 +16,15 @@ import android.webkit.CookieManager;
 import android.webkit.WebView;
 import android.widget.Toast;
 import com.getcapacitor.BridgeActivity;
+import java.util.Collections;
 
 public class MainActivity extends BridgeActivity {
+    private Rect vibePipSource;
+    private boolean inVibePip;
+    private int vibePipLayoutSeq;
+    private Runnable vibePipRevealFallback;
+    private static final int VIBE_PIP_BOUNDS_TOLERANCE_PX = 4;
+    private static final long VIBE_PIP_REVEAL_FALLBACK_MS = 350L;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -170,23 +181,81 @@ public class MainActivity extends BridgeActivity {
         sendBroadcast(dismiss);
     }
 
-    /**
-     * System PiP (floating call outside the app): when the user leaves via
-     * Home/recents during an active call, shrink into PiP so the call window
-     * floats over other apps. On Android 12+ the auto-enter PiP params set by
-     * CallBridgePlugin.syncCallPip handle the gesture case; this manual entry
-     * covers the Home button and pre-12 devices. In-app minimized call state
-     * is synced back by JS via the pipModeChanged event.
-     */
+    // Pure helper for unit tests: keeps sourceRectHint strictly inside the
+    // WebView while tolerating small DPR rounding overshoots on full-width video.
+    static int[] clampVibePipSourceBounds(
+            int left, int top, int right, int bottom,
+            int webWidth, int webHeight, int offsetX, int offsetY) {
+        if (webWidth <= 0 || webHeight <= 0 || right <= left || bottom <= top) return null;
+        if (left < -VIBE_PIP_BOUNDS_TOLERANCE_PX || top < -VIBE_PIP_BOUNDS_TOLERANCE_PX
+                || right > webWidth + VIBE_PIP_BOUNDS_TOLERANCE_PX
+                || bottom > webHeight + VIBE_PIP_BOUNDS_TOLERANCE_PX) {
+            return null;
+        }
+        int clampedLeft = Math.max(0, left);
+        int clampedTop = Math.max(0, top);
+        int clampedRight = Math.min(webWidth, right);
+        int clampedBottom = Math.min(webHeight, bottom);
+        if (clampedRight <= clampedLeft || clampedBottom <= clampedTop) return null;
+        return new int[] {
+            clampedLeft + offsetX,
+            clampedTop + offsetY,
+            clampedRight + offsetX,
+            clampedBottom + offsetY,
+        };
+    }
+
+    void setVibePipSource(int left, int top, int right, int bottom) {
+        if (isFinishing() || isDestroyed()) return;
+        WebView web = getBridge() == null ? null : getBridge().getWebView();
+        Rect source = null;
+        if (web != null) {
+            int[] offset = new int[2];
+            web.getLocationInWindow(offset);
+            int[] bounds = clampVibePipSourceBounds(
+                left, top, right, bottom, web.getWidth(), web.getHeight(), offset[0], offset[1]);
+            if (bounds != null) {
+                source = new Rect(bounds[0], bounds[1], bounds[2], bounds[3]);
+            }
+        }
+        if (java.util.Objects.equals(source, vibePipSource)) return;
+        vibePipSource = source;
+        refreshPipParams();
+    }
+
+    private PictureInPictureParams pipParams() {
+        if (CallBridgePlugin.isPipCallActive()) return CallBridgePlugin.buildCallPipParams(this);
+        // Explicitly clear the previous call's mute and hang-up actions.
+        PictureInPictureParams.Builder params = new PictureInPictureParams.Builder()
+            .setActions(Collections.emptyList())
+            .setAspectRatio(new Rational(16, 9))
+            .setSourceRectHint(vibePipSource);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            params.setAutoEnterEnabled(vibePipSource != null).setSeamlessResizeEnabled(true);
+        }
+        return params.build();
+    }
+
+    void refreshPipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || isFinishing() || isDestroyed()
+                || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return;
+        try {
+            setPictureInPictureParams(pipParams());
+        } catch (RuntimeException ignored) {
+            // Device policy can disable system PiP. Leave in-app controls available.
+        }
+    }
+
+    // Android 12+ enters automatically via the params above.
     @Override
     public void onUserLeaveHint() {
         super.onUserLeaveHint();
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
                 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                && CallBridgePlugin.isPipCallActive()
+                && (CallBridgePlugin.isPipCallActive() || vibePipSource != null)
                 && !isInPictureInPictureMode()) {
             try {
-                enterPictureInPictureMode(CallBridgePlugin.buildCallPipParams(this));
+                enterPictureInPictureMode(pipParams());
             } catch (Exception ignored) {
                 /* PiP unavailable (OEM policy): the in-app call simply continues */
             }
@@ -196,6 +265,13 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        // Keep ownership through exit even if playback ended or a call
+        // arrived while PiP was open. Never send music events to CallScreen.
+        if (inVibePip || (isInPictureInPictureMode && !CallBridgePlugin.isPipCallActive())) {
+            inVibePip = isInPictureInPictureMode;
+            setVibePipLayout(inVibePip);
+            return;
+        }
         try {
             CallBridgePlugin plugin = CallBridgePlugin.instance;
             if (plugin != null) {
@@ -206,9 +282,58 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private void setVibePipLayout(boolean active) {
+        WebView web = getBridge() == null ? null : getBridge().getWebView();
+        if (web == null) return;
+        final int seq = ++vibePipLayoutSeq;
+        if (vibePipRevealFallback != null) {
+            web.removeCallbacks(vibePipRevealFallback);
+            vibePipRevealFallback = null;
+        }
+        // Keep the WebView concealed until the video-only layout is painted.
+        // Reparenting the embedded frame would restart the video.
+        if (active) {
+            web.setAlpha(0f);
+            Runnable fallback = () -> {
+                if (inVibePip && seq == vibePipLayoutSeq) web.setAlpha(1f);
+            };
+            vibePipRevealFallback = fallback;
+            web.postDelayed(fallback, VIBE_PIP_REVEAL_FALLBACK_MS);
+        }
+        web.evaluateJavascript("document.documentElement.toggleAttribute('data-vibe-pip'," + active + ")", result -> {
+            if (!active || !inVibePip || seq != vibePipLayoutSeq) return;
+            web.postVisualStateCallback(0, new WebView.VisualStateCallback() {
+                @Override public void onComplete(long id) {
+                    if (inVibePip && seq == vibePipLayoutSeq) {
+                        if (vibePipRevealFallback != null) {
+                            web.removeCallbacks(vibePipRevealFallback);
+                            vibePipRevealFallback = null;
+                        }
+                        web.setAlpha(1f);
+                    }
+                }
+            });
+        });
+        if (!active) web.setAlpha(1f);
+    }
+
+    @Override
+    public void onStop() {
+        // Home into a visible PiP pauses the activity but does not stop it.
+        // Closing the window or locking the screen stops visible playback.
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().triggerWindowJSEvent("jdlx:vibe-video-hidden");
+        }
+        super.onStop();
+    }
+
     @Override
     public void onResume() {
         super.onResume();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && inVibePip && !isInPictureInPictureMode()) {
+            inVibePip = false;
+            setVibePipLayout(false);
+        }
         AppVisibility.setForeground(true);
         AppPermissionsPlugin.recordFullScreenSetupIfAllowed(
             this,

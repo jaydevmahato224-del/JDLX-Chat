@@ -1,6 +1,7 @@
 @import './chatPlayer.css';
 @import './sleeves.css';
 @import './playlists.css';
+@import './songRow.css';
 
 /* Both workspace routes share the same footprint. The sidebar stays mounted
    behind Vibe, so switching tabs only moves the selection inside the dock. */
@@ -590,6 +591,8 @@
 }
 
 .jdlx-vibe-mini-info {
+  user-select: none;
+  -webkit-user-select: none;
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
@@ -602,6 +605,15 @@
   text-align: left;
   cursor: pointer;
 }
+
+/* Stretch the info button across the time and gaps, behind the transport buttons. */
+.jdlx-vibe-mini-info::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+.jdlx-vibe-mini-actions button { position: relative; z-index: 2; }
 
 .jdlx-vibe-mini-text {
   min-width: 0;
@@ -774,43 +786,21 @@
   inset: 0;
   z-index: 60;
   display: flex;
-  align-items: flex-end;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.68);
+  background: var(--vd-bg);
   padding: 0;
-}
-
-@media (min-width: 640px) {
-  .jdlx-vibe-sheet-backdrop {
-    align-items: center;
-    padding: 1.25rem;
-  }
 }
 
 .jdlx-vibe-sheet {
   width: 100%;
-  max-width: 28rem;
-  max-height: 90dvh;
+  height: 100%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border-radius: 1.5rem 1.5rem 0 0;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #0f1114;
-  color: #f4f5f7;
-  padding-bottom: max(1rem, env(safe-area-inset-bottom, 1rem));
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
 }
-
-@media (min-width: 640px) {
-  .jdlx-vibe-sheet {
-    border-radius: 1.5rem;
-  }
-}
-
-.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-sheet {
-  border-color: #e2e8f0;
-  background: #ffffff;
-  color: #0f172a;
+.jdlx-vibe-sheet-backdrop:not([data-provider="youtube"]) .jdlx-vibe-sheet {
+  padding-top: env(safe-area-inset-top, 0px);
 }
 
 .jdlx-vibe-sheet-topbar {
@@ -860,11 +850,8 @@
 }
 
 .jdlx-vibe-sheet-body {
-  padding: 1.25rem 1.25rem 0.5rem;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1rem;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -1010,69 +997,6 @@
   cursor: pointer;
 }
 
-.jdlx-vibe-license-box {
-  width: 100%;
-  padding: 0.7rem 0.85rem;
-  border-radius: 0.9rem;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  font-size: 0.74rem;
-}
-
-.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-box {
-  background: #f8fafc;
-  border-color: #e2e8f0;
-}
-
-.jdlx-vibe-license-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-
-.jdlx-vibe-license-badge {
-  font-weight: 700;
-  color: #facc15;
-}
-
-.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-badge {
-  color: #92400e;
-}
-
-.jdlx-vibe-license-source {
-  color: #a1a1aa;
-}
-
-.jdlx-vibe-license-text {
-  margin: 0.35rem 0 0;
-  color: #d4d4d8;
-  line-height: 1.4;
-}
-
-.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-text {
-  color: #334155;
-}
-
-.jdlx-vibe-license-links {
-  display: flex;
-  gap: 1rem;
-  margin-top: 0.45rem;
-}
-
-.jdlx-vibe-license-links a {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  color: #facc15;
-  text-decoration: none;
-  font-weight: 600;
-}
-
-.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-links a {
-  color: #a16207;
-}
-
 /* Queue Tab */
 .jdlx-vibe-queue-body {
   padding: 0.75rem 1rem 0.5rem;
@@ -1194,24 +1118,16 @@
 :is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) :is(button, input):focus-visible { outline: 2px solid var(--vd-gold); outline-offset: 2px; }
 :is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 :is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) button:not(:disabled) { cursor: pointer; }
-.jdlx-vibe-sheet-backdrop { background: rgb(4 6 12 / 74%); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
 .jdlx-vibe-sheet-backdrop[data-theme] .jdlx-vibe-sheet {
   --vp-glow-a: rgb(250 204 21 / 18%);
   --vp-glow-b: rgb(168 85 247 / 12%);
   position: relative;
   isolation: isolate;
-  max-width: 26.5rem;
-  max-height: min(92dvh, 740px);
-  border-radius: 30px;
-  border: 1px solid var(--vd-line);
   background:
     radial-gradient(ellipse 95% 52% at 50% 6%, var(--vp-glow-a), transparent 72%),
     radial-gradient(ellipse 80% 42% at 88% 22%, var(--vp-glow-b), transparent 68%),
     linear-gradient(180deg, #161820 0%, #0d0f14 100%);
   color: var(--vd-text);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 12%),
-    0 34px 96px -28px rgb(0 0 0 / 82%);
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0.75rem));
 }
 .jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-sheet {
@@ -1219,9 +1135,6 @@
     radial-gradient(ellipse 95% 52% at 50% 6%, var(--vp-glow-a), transparent 72%),
     radial-gradient(ellipse 80% 42% at 88% 22%, var(--vp-glow-b), transparent 68%),
     linear-gradient(180deg, #ffffff 0%, #f6f8fc 100%);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 90%),
-    0 30px 80px -30px rgb(15 23 42 / 32%);
 }
 /* 12 ambient palettes synced with sleeveIndex(title) */
 .jdlx-vibe-sheet[data-sleeve="0"] { --vp-glow-a: rgb(253 156 99 / 24%); --vp-glow-b: rgb(174 53 101 / 20%); }
@@ -1257,8 +1170,26 @@
 .jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-sheet-aura-img {
   opacity: 0.14;
 }
+.jdlx-vibe-sheet-grab {
+  display: grid;
+  place-items: center;
+  flex: none;
+  height: 18px;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+.jdlx-vibe-sheet-grab::after {
+  content: '';
+  width: 40px;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--vd-secondary);
+  opacity: .55;
+}
+.jdlx-vibe-sheet-grab:active { cursor: grabbing; }
 .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-topbar {
-  padding: 12px 14px;
+  padding: 0 max(14px, (100% - 900px) / 2) 10px;
   border-bottom: 1px solid var(--vd-line);
   background: rgb(255 255 255 / 2%);
   flex: none;
@@ -1307,16 +1238,28 @@
   background: rgb(23 18 4 / 16%);
 }
 .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-body {
-  padding: 14px 20px 10px;
-  gap: 12px;
+  padding: 24px 20px 16px;
   overscroll-behavior: contain;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(148 163 184 / 28%) transparent;
 }
-.jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-body::-webkit-scrollbar,
-.jdlx-vibe-sheet-backdrop .jdlx-vibe-queue-body::-webkit-scrollbar {
-  display: none;
+.jdlx-vibe-player-deck,
+.jdlx-vibe-player-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+.jdlx-vibe-player-deck, .vh-related {
+  max-width: 490px;
+  margin-inline: auto;
 }
 .jdlx-vibe-sheet-backdrop .jdlx-vibe-queue-body {
+  width: min(100%, 780px);
+  margin-inline: auto;
+  overscroll-behavior: contain;
   padding: 12px 16px 10px;
   scrollbar-width: thin;
   scrollbar-color: rgb(148 163 184 / 28%) transparent;
@@ -1352,7 +1295,7 @@
   position: relative;
   z-index: 1;
   border: 1px solid rgb(255 255 255 / 14%);
-  width: clamp(148px, min(46vw, 25dvh), 208px);
+  width: clamp(140px, min(64vw, 29dvh), 304px);
   height: auto;
   aspect-ratio: 1;
   border-radius: 22px;
@@ -1364,8 +1307,9 @@
   transform: scale(1.025);
 }
 .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-title {
+  color: var(--vd-text);
   font-weight: 800;
-  font-size: clamp(19px, 4.6vw, 21px);
+  font-size: clamp(20px, 5vw, 26px);
   line-height: 1.22;
   letter-spacing: -0.03em;
   overflow-wrap: anywhere;
@@ -1595,49 +1539,6 @@
   border-color: var(--vd-gold-line);
   background: var(--vd-gold-soft);
 }
-/* Collapsible license & credits accordion */
-.jdlx-vibe-license-accordion {
-  width: 100%;
-  border-radius: 14px;
-  border: 1px solid var(--vd-line);
-  background: rgb(255 255 255 / 3%);
-  overflow: hidden;
-}
-.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-accordion {
-  background: #f8fafc;
-}
-.jdlx-vibe-license-trigger {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 9px 12px;
-  border: 0;
-  background: transparent;
-  color: var(--vd-secondary);
-  font-size: 12px;
-  font-weight: 600;
-  text-align: left;
-}
-.jdlx-vibe-license-trigger:hover { color: var(--vd-text); background: var(--vd-hover); }
-.jdlx-vibe-license-trigger-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.jdlx-vibe-license-trigger-left svg { color: var(--vd-gold); flex: none; }
-.jdlx-vibe-license-sep { opacity: 0.45; }
-.jdlx-vibe-license-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.jdlx-vibe-sheet-backdrop .jdlx-vibe-license-box {
-  overflow-wrap: anywhere;
-  border-radius: 0;
-  border: 0;
-  border-top: 1px solid var(--vd-line);
-  background: transparent;
-  padding: 9px 12px 11px;
-}
 @media (prefers-reduced-motion: reduce) {
   .jdlx-vibe-sheet-backdrop .jdlx-vibe-hero-wrap .jdlx-vibe-art,
   .jdlx-vibe-hero-halo,
@@ -1647,17 +1548,68 @@
     transform: none !important;
   }
 }
-@media (max-width: 639px) {
-  .jdlx-vibe-sheet-backdrop[data-theme] .jdlx-vibe-sheet {
-    border-radius: 26px 26px 0 0;
-    max-width: 100%;
-    max-height: 92dvh;
+.vh-related {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--vd-line);
+}
+.vh-related h3 {
+  color: var(--vd-text);
+  font-size: 20px;
+  font-weight: 780;
+  letter-spacing: -.035em;
+  margin: 0 0 10px;
+}
+.vh-related p, .vh-more {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--vd-secondary);
+  min-height: 38px;
+}
+.vh-more {
+  justify-content: center;
+  margin: 12px auto;
+  padding-inline: 18px;
+  color: var(--vd-gold);
+  font-weight: 700;
+  background: var(--vd-gold-soft);
+  border-radius: 30px;
+}
+@media (min-width: 780px), (min-width: 640px) and (orientation: landscape) and (max-height: 520px) {
+  .jdlx-vibe-sheet-backdrop:not([data-provider="youtube"]) .jdlx-vibe-player-deck {
+    max-width: 860px;
+    display: grid;
+    grid-template-columns: 42% minmax(0, 1fr);
+    gap: 6%;
+    margin-block: 2dvh 4dvh;
   }
-  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-topbar { padding: 10px 12px; }
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-hero-wrap .jdlx-vibe-art {
+    width: min(100%, max(250px, 42dvh));
+    border-radius: 28px;
+  }
+  .jdlx-vibe-sheet-backdrop:not([data-provider="youtube"]) .vh-related { max-width: 860px; }
+  .jdlx-vibe-sheet-backdrop:not([data-provider="youtube"]) .vh-related ul {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0,1fr));
+    column-gap: 32px;
+  }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-topbar { padding-block: 0 5px; }
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-body { padding-block: 8px; }
+  .jdlx-vibe-player-panel { gap: 6px; }
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-hero-wrap .jdlx-vibe-art { width: min(90%, 58dvh); }
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-title { font-size: 20px; }
+  .jdlx-vibe-sheet-backdrop:not([data-provider="youtube"]) .jdlx-vibe-player-deck { margin-top: 0; }
+}
+@media (max-width: 639px) {
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-topbar { padding: 0 12px 8px; }
   .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-body { padding: 12px 16px 8px; }
 }
 @media (max-width: 360px) {
-  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-topbar { padding: 10px 6px; gap: 2px; }
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-topbar { padding: 0 6px 8px; gap: 2px; }
   .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-tab { padding: 0 8px; }
 }
 @keyframes vd-in {
@@ -1665,7 +1617,13 @@
   to { opacity: 1; transform: translateY(0); }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .jdlx-vibe-sheet, .jdlx-vibe-hero-wrap { animation: vd-in .26s ease-out both; }
+  .jdlx-vibe-sheet-backdrop { animation: vp-backdrop .42s ease both; }
+  .jdlx-vibe-mini { animation: vd-in .24s cubic-bezier(.22,.8,.2,1) both; }
+  .jdlx-vibe-sheet-topbar, .jdlx-vibe-player-panel, .vh-related { animation: vd-in .28s .1s ease-out both; }
+}
+@keyframes vp-backdrop {
+  from { background-color: transparent; }
+  to { background-color: var(--vd-bg); }
 }
 
 /* Shared animated equalizer bars (used by both catalogue and player sheet) */

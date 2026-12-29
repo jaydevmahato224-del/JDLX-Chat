@@ -12,6 +12,7 @@ export default function VibeSpotlight({
   playing,
   busy,
   onPlay,
+  onPause = () => {},
   room,
   favourites,
   inQueueIds,
@@ -76,7 +77,9 @@ export default function VibeSpotlight({
           )}
         </div>
         <div aria-live="polite" aria-atomic="true">
-          <h2 title={track.title} dir="auto">{track.title}</h2>
+          <h2 title={track.title} dir="auto">
+            <button type="button" onClick={() => onPlay(track)}>{track.title}</button>
+          </h2>
           <div className="vd-byline">
             <span dir="auto">{track.artist_name}</span>
             <span>{getCategoryDisplayLabel(track.region_tag, track.genre)}</span>
@@ -84,7 +87,7 @@ export default function VibeSpotlight({
           </div>
         </div>
         <div className="vd-spot-actions">
-          <button type="button" className="vd-primary" onClick={() => onPlay(track)}>
+          <button type="button" className="vd-primary" onClick={() => showPause && !room ? onPause() : onPlay(track)}>
             {room ? <Headphones size={17} /> : current && busy ? <Loader2 size={17} className="jdlx-vibe-spin" />
               : showPause ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
             <span>{room ? 'Details' : showPause ? 'Pause' : current && busy ? 'Loading' : 'Play now'}</span>
@@ -102,7 +105,7 @@ export default function VibeSpotlight({
         </div>
       </div>
 
-      <div className="vd-turntable" aria-hidden="true">
+      <div className="vd-turntable" aria-hidden="true" onClick={() => onPlay(track)}>
         <div className="vd-vinyl" data-playing={showPause}><div className="vd-label" /></div>
         <div className="vd-sleeve"><VibeArtwork title={track.title} src={track.cover_url} size="spot" /></div>
       </div>

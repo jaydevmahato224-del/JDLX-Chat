@@ -1250,3 +1250,56 @@
   border-color: #facc15;
   color: #191504;
 }
+
+/* Android resizes the entire activity for system PiP. Reveal only the
+ * existing solo video frame, even when a dialog or notification arrives. */
+html[data-vibe-pip],
+html[data-vibe-pip] body {
+  background: #000 !important;
+  overflow: hidden !important;
+}
+html[data-vibe-pip] body * { visibility: hidden !important; }
+html[data-vibe-pip] body:not(:has(.jdlx-yt-host[data-solo-video]))::before {
+  content: 'Open Vibe to continue';
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: white;
+  font-size: 13px;
+}
+html[data-vibe-pip] .jdlx-yt-host[data-solo-video] {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  border-radius: 0 !important;
+  transform: none !important;
+  transition: none !important;
+  animation: none !important;
+  z-index: 2147483647 !important;
+}
+html[data-vibe-pip] .jdlx-yt-host > :is(.jdlx-yt-body, .jdlx-yt-fs-stage) {
+  position: absolute !important;
+  inset: 0 !important;
+  transform: none !important;
+  overflow: visible !important;
+}
+html[data-vibe-pip] .jdlx-yt-host[data-solo-video] .jdlx-yt-frame-wrap {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 480px !important;
+  height: 270px !important;
+  border-radius: 0 !important;
+  transform: translate(-50%, -50%) scale(var(--yt-pip-scale, 1));
+  transition: none !important;
+}
+html[data-vibe-pip] .jdlx-yt-host[data-solo-video] .jdlx-yt-frame-wrap,
+html[data-vibe-pip] .jdlx-yt-host[data-solo-video] .jdlx-yt-frame-wrap * {
+  visibility: visible !important;
+}

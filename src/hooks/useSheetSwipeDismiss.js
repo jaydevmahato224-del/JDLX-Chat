@@ -8,6 +8,7 @@ const EXIT_CLASS_RE = /animate-(?:sheet-exit-down|modal-exit|drawer-exit-right)/
 const ENTER_CLASS_RE = /animate-(?:sheet-spring-up|modal-enter|drawer-spring-right)/
 
 export function resolveBreakpointMaxWidth(breakpoint = 'sm') {
+  if (breakpoint === 'all') return Infinity
   return breakpoint === 'md' ? 768 : 640
 }
 

@@ -150,6 +150,15 @@ export async function syncNativeCallPip({ active, isVideo, muted }) {
   }
 }
 
+export async function syncNativeVibePip(rect) {
+  if (!isNative() || Capacitor.getPlatform() !== 'android') return
+  try {
+    await CallBridge.syncVibePip(rect || {})
+  } catch {
+    // Older APKs only implement call PiP.
+  }
+}
+
 /**
  * Subscribe to native PiP lifecycle + window actions:
  * - onModeChanged(inPip): system PiP entered/left (floating call outside app)

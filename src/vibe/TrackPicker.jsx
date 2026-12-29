@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ChevronRight, Search } from 'lucide-react'
+import { ChevronRight, MoreHorizontal, Play, Search } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
 import VibeArtwork from './VibeArtwork'
 import { fetchVibeTracks } from './vibeApi'
@@ -8,7 +8,7 @@ import { supportsYouTubeUse } from './socialCore'
 const tags = { fresh: 'fresh', chilling: 'chill', sleepy: 'relaxing', busy: 'focus', energetic: 'energetic',
   stressed: 'calm', need_space: 'lofi', happy: 'happy', low: 'relaxing', celebrating: 'dance', vibing: 'groove' }
 
-export default function TrackPicker({ use, mood, choose, light, favourites, together, busy }) {
+export default function TrackPicker({ use, mood, choose, light, favourites, together, busy, onPlay }) {
   const [onlyLyrics, setOnlyLyrics] = useState(false)
   const lyrics = Boolean(together && onlyLyrics)
   const [query, setQuery] = useState('')
@@ -58,11 +58,16 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
             </button>
           </div>
           : <small role="status">No matching songs available for this use.</small> : result.tracks.map(t =>
-          <button key={t.id} type="button" className="vs-option" disabled={busy} onClick={() => choose(t)}>
-            <VibeArtwork size="mini" title={t.title} src={t.cover_url} />
-            <span className="vs-copy"><strong>{t.title}</strong><small>{t.artist_name}{t.mood && ' · ' + t.mood}</small></span>
-            <ChevronRight size={16} />
-          </button>)}
+          <div key={t.id} className="vs-row">
+            <button type="button" className="vs-option" disabled={busy}
+              onClick={() => onPlay ? onPlay(t, result.tracks) : choose(t)}>
+              <VibeArtwork size="mini" title={t.title} src={t.cover_url} />
+              <span className="vs-copy"><strong>{t.title}</strong><small>{t.artist_name}{t.mood && ' · ' + t.mood}</small></span>
+              {onPlay ? <Play size={16} /> : <ChevronRight size={16} />}
+            </button>
+            {onPlay && <button type="button" className="vs-icon" disabled={busy}
+              aria-label={`More actions for ${t.title}`} onClick={() => choose(t)}><MoreHorizontal size={19} /></button>}
+          </div>)}
     <div className="vs-row">
       {page > 1 && <button type="button" className="vs-link" onClick={() => setPage(page-1)}>Previous</button>}
       {result.tracks?.length === 12 && <button type="button" className="vs-link" onClick={() => setPage(page+1)}>More songs</button>}

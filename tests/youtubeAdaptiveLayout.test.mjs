@@ -183,6 +183,7 @@ test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate
   installDomShims(t)
   const mod = await loadVirtualJsxModule(`
     export { default as Host, VibeHeaderStatus } from './src/vibe/VibeYouTubeHost.jsx'
+    export { visibleFrame, pauseHiddenVibeVideo } from './src/vibe/useVibePictureInPicture.js'
     export { default as ChatPlayer } from './src/vibe/VibeChatPlayer.jsx'
     export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
     export { resetSocial } from './src/vibe/socialStore.js'
@@ -193,6 +194,35 @@ test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate
     mod.vibePlayer.destroy()
     mod.supabase?.auth?.stopAutoRefresh?.()
   })
+
+  // The Android transition must start inside the video. Never include
+  // surrounding content, a covered frame or a partially scrolled-out player.
+  const viewport = { innerWidth: 390, innerHeight: 810, devicePixelRatio: 2.5, document: { elementFromPoint: () => 'iframe' } }
+  const bounds = { left: 10.3, top: 70.3, right: 380.3, bottom: 278.3, width: 370, height: 208 }
+  const mount = { getBoundingClientRect: () => bounds, contains: el => el === 'iframe' }
+  assert.deepEqual(mod.visibleFrame(mount, viewport), { left: 26, top: 176, right: 950, bottom: 695 })
+  assert.equal(mod.visibleFrame(mount, { ...viewport, innerHeight: 260 }), null)
+  assert.equal(mod.visibleFrame({ ...mount, contains: () => false }, viewport), null)
+
+  // Screen-off / hidden-window pause applies only to active solo YouTube video.
+  // B2 audio and shared Listen/Vibe Together rooms remain independent.
+  let pauseCalls = 0
+  const makePlayer = (currentTrack, status) => ({
+    getState: () => ({ currentTrack, status }),
+    pause: () => { pauseCalls += 1 },
+  })
+  const soloSocial = { getState: () => ({ room: null }) }
+  const roomSocial = { getState: () => ({ room: { id: 'room-1' } }) }
+  const yt = { id: 'yt-1', playback_provider: 'youtube' }
+  const b2 = { id: 'b2-1', playback_provider: 'b2' }
+  assert.equal(mod.pauseHiddenVibeVideo(makePlayer(yt, 'playing'), soloSocial), true)
+  assert.equal(mod.pauseHiddenVibeVideo(makePlayer(yt, 'loading'), soloSocial), true)
+  assert.equal(mod.pauseHiddenVibeVideo(makePlayer(yt, 'buffering'), soloSocial), true)
+  assert.equal(pauseCalls, 3)
+  assert.equal(mod.pauseHiddenVibeVideo(makePlayer(yt, 'paused'), soloSocial), false)
+  assert.equal(mod.pauseHiddenVibeVideo(makePlayer(b2, 'playing'), soloSocial), false)
+  assert.equal(mod.pauseHiddenVibeVideo(makePlayer(yt, 'playing'), roomSocial), false)
+  assert.equal(pauseCalls, 3)
 
   const ytTrack = {
     id: 'yt-adaptive-1',
@@ -216,6 +246,8 @@ test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate
   const listHtml = renderComponent(mod.Host, { surface: 'list', isLight: false })
   assert.match(listHtml, /data-surface="list"/)
   assert.match(listHtml, /data-mode="dock"/)
+  assert.match(listHtml, /data-solo-video="true"/)
+  assert.equal(renderComponent(mod.Host, { surface: 'vibe', suspended: true }), '')
   assert.match(listHtml, /data-drag-handle="true"/)
   assert.match(listHtml, /Float YouTube player/)
   assert.doesNotMatch(listHtml, /jdlx-yt-resize-footer/)

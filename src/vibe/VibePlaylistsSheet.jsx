@@ -1,6 +1,6 @@
 import { memo, useEffect, useState } from 'react'
 import {
-  Check, ChevronLeft, ListMusic, Loader2, Pause, Pencil, Play, Plus,
+  Check, ChevronLeft, ChevronUp, ListMusic, Loader2, Pencil, Play, Plus,
   RefreshCw, Shuffle, Trash2, Video, WifiOff, X,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
@@ -288,27 +288,21 @@ function VibePlaylistsSheet({
 
   const onPlayAll = () => {
     if (!activeTracks.length || room) return
-    vibePlayer.playTrack(activeTracks[0], activeTracks)
+    handleClose()
+    vibePlayer.openTrack(activeTracks[0], activeTracks, { restart: true })
   }
 
   const onShuffle = () => {
     if (activeTracks.length < 2 || room) return
     const shuffled = shuffleTracks(activeTracks)
-    if (shuffled.length) vibePlayer.playTrack(shuffled[0], shuffled)
+    handleClose()
+    vibePlayer.openTrack(shuffled[0], shuffled, { restart: true })
   }
 
   const onTrackClick = (track) => {
-    if (room) {
-      handleClose()
-      openMusic('actions', { track })
-      return
-    }
-    if (currentId === track.id) {
-      if (status === 'error') vibePlayer.retryCurrent()
-      else vibePlayer.togglePlayPause()
-    } else {
-      vibePlayer.playTrack(track, activeTracks)
-    }
+    handleClose()
+    if (room) return openMusic('actions', { track })
+    vibePlayer.openTrack(track, activeTracks)
   }
 
   const onRemoveTrack = (track) => {
@@ -517,7 +511,7 @@ function VibePlaylistsSheet({
                           type="button"
                           className="vp-track-row-main"
                           onClick={() => onTrackClick(track)}
-                          aria-label={`${room ? 'Details for' : playing ? 'Pause' : 'Play'} ${track.title}`}
+                          aria-label={`${room ? 'Details for' : playing ? 'Open player for' : 'Play'} ${track.title}`}
                         >
                           <VibeArtwork src={track.cover_url} title={track.title} size="mini" active={playing} />
                           <span className="vp-track-copy">
@@ -527,7 +521,7 @@ function VibePlaylistsSheet({
                               {track.artist_name}
                             </small>
                           </span>
-                          {!room && (playing ? <Pause size={16} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />)}
+                          {!room && (playing ? <ChevronUp size={18} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />)}
                         </button>
                         <button
                           type="button"

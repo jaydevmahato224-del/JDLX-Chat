@@ -38,6 +38,35 @@ function Option({ icon: Icon, children, ...props }) {
   </button>
 }
 
+function formatSourceLabel(source) {
+  const raw = String(source || '').trim()
+  if (!raw) return ''
+  const key = raw.toLowerCase()
+  if (key === 'admin_panel') return 'JDLX Admin'
+  if (key === 'youtube') return 'YouTube'
+  if (key === 'openverse') return 'Openverse'
+  if (key === 'wikimedia') return 'Wikimedia'
+  if (key === 'incompetech') return 'Incompetech'
+  return raw.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase())
+}
+
+function SongCredits({ license }) {
+  if (!license) return null
+  const label = [license.code, license.version].filter(Boolean).join(' ')
+  const source = formatSourceLabel(license.source_name)
+  return <>
+    {license.attribution && <small>{license.attribution}</small>}
+    {(source || label || license.url || license.source_landing_url) && <small className="vs-song-credits">
+      {license.source_landing_url
+        ? <a href={license.source_landing_url} target="_blank" rel="noopener noreferrer">{source || 'Original source'}</a>
+        : source}
+      {license.url
+        ? <a href={license.url} target="_blank" rel="noopener noreferrer">{label || 'License'}</a>
+        : label}
+    </small>}
+  </>
+}
+
 function Summary({ track, heart = false }) {
   return <div className="vs-summary vs-row">
     <VibeArtwork size="card" src={track.cover_url} title={track.title} />
@@ -257,6 +286,10 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
   }, [inChat, view, available, refreshFlags])
   const back = { back: panel }
   const [favourites] = useState(() => view === 'favourites' ? favouriteIds(uid) : null)
+  const playPrivately = (song, queue = [song]) => {
+    openMusic(null)
+    vibePlayer.openTrack(song, queue)
+  }
   const choose = (t, fromPlayer = false) => {
     if (view === 'together') openMusic('togetherConfirm', { ...back, track: t, roomId: panel.roomId, name: panel.name, fromPlayer })
     else if (view === 'share') openMusic('send', { ...back, track: t, roomId: panel.roomId })
@@ -292,7 +325,7 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
             try {
               await command('leave')
               if (useChatStore.getState().chatUser?.id !== uid || useSocial.getState().room) return
-              if (panel.track) vibePlayer.playTrack(panel.track, [panel.track])
+              if (panel.track) playPrivately(panel.track)
               else if (panel.back) openMusic(panel.back.view, panel.back)
             } catch (err) { fail(err) }
           }}>{panel.track ? 'Leave & play privately' : 'Leave session'}</button>
@@ -301,15 +334,8 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
         {view === 'actions' && <>
           <Summary track={track} heart />
           {pair && <Option icon={Music} onClick={() => openMusic('switch', { track, ...back })}>Play privately</Option>}
-          {track.license?.attribution && <small>{track.license.attribution}</small>}
-          {!room && <Option icon={Music} onClick={() => {
-            openMusic(null)
-            const current = vibePlayer.getState()
-            if (current.currentTrack?.id !== track.id) vibePlayer.playTrack(track, [track])
-            else if (current.status === 'error') vibePlayer.retryCurrent()
-            else if (current.status === 'paused' || current.status === 'idle') vibePlayer.togglePlayPause()
-            vibePlayer.setSheetOpen(true)
-          }}>Play in Vibe</Option>}
+          <SongCredits license={track.license} />
+          {!room && <Option icon={Music} onClick={() => playPrivately(track)}>Play in Vibe</Option>}
           {track?.id && <Option icon={ListMusic} onClick={() => openMusic('playlists', { track, ...back })}>
             Add to playlist
           </Option>}
@@ -377,6 +403,7 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
         {(['choose','listen','share','enqueue','change','favourites'].includes(view) || (view === 'together' && available)) && (
           favourites && !favourites.length ? <p><Heart size={18} /> Save songs with the heart on a music card. Favourites stay on this device.</p> :
             <TrackPicker use={view === 'choose' ? panel.use : view === 'share' ? 'share' : favourites ? undefined : 'listen'}
+              onPlay={view === 'favourites' && !room ? playPrivately : undefined}
               together={flags.music_lyrics && (view === 'together' || (pair && ['change','enqueue'].includes(view)))}
               busy={busy} favourites={favourites} mood={panel.use === 'mood' ? mood : null} light={light} choose={choose} />
         )}

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { Clock3, Compass, Flame, Headphones, History, Infinity as InfinityIcon, Loader2, Play, Search, Trash2, X } from 'lucide-react'
+import { Clock3, Compass, Flame, Headphones, History, House, Infinity as InfinityIcon, Loader2, Play, Search, Trash2, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import VibeArtwork from './VibeArtwork'
 import { clearVibePlays, removeVibeSearch, saveVibeSearch } from './vibeHistory'
 
 const sections = [
+  ['home', 'Home', House],
   ['explore', 'Explore', Compass],
   ['audio', 'Audio', Headphones],
   ['recent', 'Recently played', Clock3],
@@ -211,7 +212,7 @@ export function LibraryBanner({ uid, section, hasHistory, tracks, playAll, explo
         title="Clear listening history" aria-label="Clear listening history" onClick={() => setConfirm(!confirm)}><Trash2 size={16} /></button>}
     </div>
     {confirm && hasHistory && <div className="vd-library-confirm" role="group" aria-label="Confirm history removal">
-      <span>Clear Recently played and Most played on this device?</span>
+      <span>Clear listening history and reset Home suggestions on this device?</span>
       <button type="button" onClick={() => setConfirm(false)}>Cancel</button>
       <button type="button" onClick={clear}>Clear history</button>
     </div>}

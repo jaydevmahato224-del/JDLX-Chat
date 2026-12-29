@@ -86,6 +86,16 @@ public class CallBridgePlugin extends Plugin {
         return active && isVideo;
     }
 
+    static boolean shouldPauseVibeForAction(String action) {
+        return Intent.ACTION_SCREEN_OFF.equals(action);
+    }
+
+    private void notifyVibeVideoHidden() {
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().triggerWindowJSEvent("jdlx:vibe-video-hidden");
+        }
+    }
+
     public static PictureInPictureParams buildCallPipParams(Context context) {
         PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder();
         builder.setAspectRatio(pipIsVideo ? new Rational(9, 16) : new Rational(16, 9));
@@ -124,7 +134,11 @@ public class CallBridgePlugin extends Plugin {
             public void onReceive(Context context, Intent intent) {
                 if (intent == null) return;
                 String action = intent.getAction();
-                if (ACTION_PIP_TOGGLE_MUTE.equals(action)) {
+                if (shouldPauseVibeForAction(action)) {
+                    // A visible PiP can remain started when the screen locks.
+                    // Pause only Vibe video, never the call or an audio track.
+                    notifyVibeVideoHidden();
+                } else if (ACTION_PIP_TOGGLE_MUTE.equals(action)) {
                     publishPipAction("mute");
                 } else if (ACTION_PIP_END_CALL.equals(action)) {
                     publishPipAction("end");
@@ -134,6 +148,7 @@ public class CallBridgePlugin extends Plugin {
         IntentFilter filter = new IntentFilter();
         filter.addAction(ACTION_PIP_TOGGLE_MUTE);
         filter.addAction(ACTION_PIP_END_CALL);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
         try {
             ContextCompat.registerReceiver(
                 getContext(), pipActionReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
@@ -194,22 +209,34 @@ public class CallBridgePlugin extends Plugin {
         pipCallActive = shouldArmSystemPip(requestedActive, pipIsVideo);
         Activity activity = getActivity();
         if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            final boolean armed = pipCallActive;
             activity.runOnUiThread(() -> {
-                if (activity.isFinishing() || activity.isDestroyed()) return;
-                try {
-                    if (armed) {
-                        activity.setPictureInPictureParams(buildCallPipParams(activity));
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        activity.setPictureInPictureParams(
-                            new PictureInPictureParams.Builder().setAutoEnterEnabled(false).build());
-                    }
-                } catch (Exception ignored) {
-                    /* PiP params are best-effort; in-app call continues regardless */
-                }
+                if (activity instanceof MainActivity) ((MainActivity) activity).refreshPipParams();
             });
         }
         call.resolve();
+    }
+
+    // System PiP is shared by the activity. Vibe supplies only the visible
+    // video rectangle, never a media URL, track metadata or a chat identifier.
+    @PluginMethod
+    public void syncVibePip(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity instanceof MainActivity && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            final int left = safeInt(call, "left");
+            final int top = safeInt(call, "top");
+            final int right = safeInt(call, "right");
+            final int bottom = safeInt(call, "bottom");
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                ((MainActivity) activity).setVibePipSource(left, top, right, bottom);
+            });
+        }
+        call.resolve();
+    }
+
+    private static int safeInt(PluginCall call, String key) {
+        Integer value = call.getInt(key, 0);
+        return value != null ? value : 0;
     }
 
     @PluginMethod

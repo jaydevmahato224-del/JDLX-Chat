@@ -11,6 +11,7 @@ import {
   sanitizeHttpsUrl,
 } from './vibeHelpers.js'
 import { VibePlayerController } from './vibePlayerController.js'
+import { bindPlayerNavigation } from './vibeNavHelpers.js'
 
 function createFakeAudio() {
   const listeners = new Map()
@@ -177,6 +178,75 @@ test('controller keeps a single audio instance and deduplicates concurrent strea
   await h.ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
   assert.equal(h.streamCalls.length, 2)
   h.ctrl.destroy()
+})
+
+test('a selection opens immediately, reopens without restarting, and stays minimized on Next', async t => {
+  const { ctrl, audio } = makeHarness()
+  t.after(() => ctrl.destroy())
+  const loading = ctrl.openTrack(TRACK_A, [TRACK_A, TRACK_B])
+  assert.equal(ctrl.getState().sheetOpen, true)
+  ctrl.setSheetOpen(false)
+  await loading
+  assert.equal(ctrl.getState().sheetOpen, false)
+  await ctrl.seekTo(36)
+  const session = ctrl.getState().playSession
+  await ctrl.openTrack(TRACK_A, [TRACK_A])
+  assert.equal(ctrl.getState().sheetOpen, true)
+  assert.equal(audio.currentTime, 36)
+  assert.equal(audio.playCalls, 1)
+  assert.equal(ctrl.getState().playSession, session)
+  assert.equal(ctrl.getState().queue.length, 2)
+  ctrl.pause()
+  ctrl.setSheetOpen(false)
+  await ctrl.openTrack(TRACK_A)
+  assert.equal(ctrl.getState().status, 'playing')
+  assert.equal(ctrl.getState().playSession, session)
+  ctrl.setSheetOpen(false)
+  audio.emit('ended')
+  assert.equal(ctrl.getState().currentTrack.id, TRACK_B.id)
+  assert.equal(ctrl.getState().sheetOpen, false)
+  await ctrl.openTrack(TRACK_B, [TRACK_B, TRACK_A], { restart: true })
+  assert.equal(ctrl.getState().currentIndex, 0)
+  assert.equal(ctrl.getState().sheetOpen, true)
+  const open = t.mock.fn()
+  ctrl.setRoom({ id: 'shared', open })
+  ctrl.openTrack(TRACK_A)
+  assert.equal(open.mock.callCount(), 1)
+  assert.equal(ctrl.getState().sheetOpen, false)
+})
+
+test('Back, swipe and switching pages dismiss only the player history entry', async t => {
+  const { ctrl, audio } = makeHarness()
+  t.after(() => ctrl.destroy())
+  const browser = new EventTarget()
+  const base = { idx: 2, key: 'vibe' }
+  browser.location = { href: 'https://example.test/vibe' }
+  browser.history = {
+    state: base,
+    pushState: t.mock.fn(state => { browser.history.state = state }),
+    back: t.mock.fn(() => {
+      browser.history.state = base
+      browser.dispatchEvent(new Event('popstate'))
+    }),
+  }
+  const unbind = bindPlayerNavigation(ctrl, browser)
+  await ctrl.openTrack(TRACK_A, [TRACK_A, TRACK_B])
+  await ctrl.openTrack(TRACK_B, [TRACK_A, TRACK_B])
+  assert.equal(browser.history.pushState.mock.callCount(), 1)
+  assert.deepEqual(browser.history.state, { ...base, jdlxVibePlayer: true })
+  browser.history.back()
+  assert.equal(ctrl.getState().sheetOpen, false)
+  assert.equal(browser.history.back.mock.callCount(), 1)
+  ctrl.setSheetOpen(true)
+  ctrl.setSheetOpen(false)
+  assert.equal(browser.history.back.mock.callCount(), 2)
+  ctrl.setSheetOpen(true)
+  browser.location.href = 'https://example.test/chat'
+  unbind()
+  assert.equal(ctrl.getState().sheetOpen, false)
+  assert.equal(browser.history.back.mock.callCount(), 2)
+  assert.equal(ctrl.getState().currentIndex, 1)
+  assert.equal(audio.paused, false)
 })
 
 test('both player header buttons dismiss the sheet without changing playback or the queue', async () => {

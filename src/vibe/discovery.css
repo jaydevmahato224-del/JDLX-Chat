@@ -431,6 +431,11 @@
   background: #34d399;
 }
 
+.vd-spot-copy h2 button {
+  display: inline;
+  text-align: start;
+  cursor: pointer;
+}
 .vd-spot-copy h2 {
   color: #fff;
   display: -webkit-box;
@@ -530,7 +535,7 @@
   width: min(100%, 332px);
   aspect-ratio: 1.54;
   transform: rotate(-7deg);
-  pointer-events: none;
+  cursor: pointer;
   margin-right: 4%;
   margin-bottom: 24px;
 }

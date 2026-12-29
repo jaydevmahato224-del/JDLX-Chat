@@ -74,6 +74,7 @@ export function normalizeVibeTrack(raw) {
     mood: raw.mood ? String(raw.mood).trim() : null,
     language: raw.language ? String(raw.language).trim() : null,
     region_tag: raw.region_tag ? String(raw.region_tag).trim() : null,
+    category_slug: raw.category_slug ? String(raw.category_slug).trim() : null,
     duration_ms: durationMs,
     cover_url: sanitizeHttpsUrl(raw.cover_url),
     published_at: raw.published_at || null,
@@ -115,6 +116,14 @@ export function formatDurationMs(durationMs) {
     return '--:--'
   }
   return formatSeconds(durationMs / 1000)
+}
+
+export function formatDisplayArtist(name) {
+  const cleaned = String(name || '').trim()
+  if (!cleaned || cleaned.toLowerCase() === 'none' || cleaned.toLowerCase() === 'null') {
+    return 'Unknown artist'
+  }
+  return cleaned
 }
 
 export function getCategoryDisplayLabel(regionTag, genre) {

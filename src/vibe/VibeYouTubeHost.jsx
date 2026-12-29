@@ -22,6 +22,7 @@ import { openMusic, resumeRoom, setRoomVideoQuality, useSocial } from './socialS
 import { useVibeCatalogueState, useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { YT_QUALITY_LEVELS, formatYouTubeQuality, isValidYouTubeVideoId } from './youtubePlayerAdapter'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
+import { useVibePictureInPicture } from './useVibePictureInPicture'
 import {
   DEFAULT_AMBIENT_DARK,
   DEFAULT_AMBIENT_LIGHT,
@@ -104,6 +105,7 @@ function readViewportMetrics() {
   }
   const vv = window.visualViewport
   return {
+    pipScale: Math.min((vv?.width || window.innerWidth) / 480, (vv?.height || window.innerHeight) / 270),
     vw: Math.max(240, Math.round(vv?.width || window.innerWidth || 390)),
     vh: Math.max(320, Math.round(vv?.height || window.innerHeight || 844)),
     offsetTop: Math.max(0, Math.round(vv?.offsetTop || 0)),
@@ -218,6 +220,7 @@ function VibeYouTubeHost({
   const lastFsTapRef = useRef({ time: 0, side: null })
 
   const [size, setSize] = useState('compact') // compact | large (legacy/quick toggle)
+  const [floatAfterSheet, setFloatAfterSheet] = useState(false)
   const [fullscreenOpen, setFullscreenOpen] = useState(false)
   const [qualityOpen, setQualityOpen] = useState(false)
   const [nativeFsActive, setNativeFsActive] = useState(false)
@@ -244,7 +247,7 @@ function VibeYouTubeHost({
   // End/Leave restores a paused solo queue without an iframe. Never reserve
   // an empty viewport for it. Keep loading, buffering and retry controls usable.
   const showPaused = status === 'paused' && vibePlayer.hasYouTubePlayer() &&
-    (activeSurface !== 'list' || fullscreenOpen || sheetVisible || roomModal)
+    (activeSurface !== 'list' || fullscreenOpen || sheetVisible || roomModal || floatAfterSheet)
   const isYouTube = isActiveYouTubeTrack(currentTrack) &&
     (isPlaying || isBuffering || showPrompt || showPaused)
   const isBusy = isBuffering || isRefreshingUrl
@@ -395,6 +398,13 @@ function VibeYouTubeHost({
   // A manual pop-out lasts until leaving the list or closing playback. Keep
   // the previous floating coordinates available for the next explicit pop-out.
   const [listFloating, setListFloating] = useState(false)
+  // Minimize this solo session into the same persistent iframe. Keep the
+  // saved dock preference intact for the next session and for shared rooms.
+  useLayoutEffect(() => {
+    if (!isYouTube || roomState) setFloatAfterSheet(false)
+    else if (sheetVisible) setFloatAfterSheet(true)
+  }, [isYouTube, roomState, sheetVisible])
+
   const commitSurfacePref = useCallback((targetSurface, patch) => {
     if (!targetSurface) return
     if (targetSurface === 'list' && patch.mode) setListFloating(patch.mode === 'floating')
@@ -491,7 +501,7 @@ function VibeYouTubeHost({
   }, [isYouTube, suspended, hasStatusStrip, error, status])
 
   // Resolve requested mode for this screen.
-  const desiredBaseMode = activeSurface === 'list'
+  const desiredBaseMode = floatAfterSheet && !roomState ? 'floating' : activeSurface === 'list'
     ? (listFloating ? 'floating' : defaultModeForSurface(activeSurface))
     : savedPref?.mode || defaultModeForSurface(activeSurface)
 
@@ -627,6 +637,9 @@ function VibeYouTubeHost({
     if (!anchorBox && activeSurface !== 'list') return 'floating'
     return 'dock'
   }, [roomModal, fullscreenOpen, sheetVisible, activeSurface, desiredBaseMode, scrolledOut, dockGeometry?.insufficientSpace, anchorBox])
+
+  const soloVideo = isYouTube && !suspended && !roomState && !currentTrack.social
+  useVibePictureInPicture(mountRef, soloVideo && isPlaying && !sheetHidden && !keyboardOpen, mode)
 
   const isDockedInSlot = Boolean(
     activeSurface &&
@@ -1330,6 +1343,7 @@ function VibeYouTubeHost({
 
   // Compute GPU-composited transform positioning & exact iframe dimensions (zero CSS guesswork).
   const hostStyle = {
+    '--yt-pip-scale': viewport.pipScale,
     '--yt-glow': ambient.glowA,
     '--yt-glow-secondary': ambient.glowB,
     '--yt-border-glow': ambient.borderGlow,
@@ -1400,7 +1414,8 @@ function VibeYouTubeHost({
     } else vibePlayer.stopAndReset()
   }
 
-  const openQueue = () => roomState ? openMusic('room') : vibePlayer.setSheetOpen(!sheetOpen)
+  const openQueue = () => roomState ? openMusic('room')
+    : vibePlayer.setSheetOpen(!sheetOpen, { bounds: hostRef.current?.getBoundingClientRect() })
   const togglePlayback = () => {
     if (roomState) return showPrompt && roomState.playing ? resumeRoom() : openMusic('room')
     return status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause()
@@ -1408,6 +1423,7 @@ function VibeYouTubeHost({
 
   const switchToDock = () => {
     if (!activeSurface) return
+    setFloatAfterSheet(false)
     setScrolledOut(false)
     commitSurfacePref(activeSurface, { mode: 'dock' })
   }
@@ -1421,6 +1437,7 @@ function VibeYouTubeHost({
     <aside
       ref={hostRef}
       className="jdlx-yt-host"
+      data-solo-video={soloVideo || undefined}
       style={hostStyle}
       data-theme={isLight ? 'light' : 'dark'}
       data-surface={activeSurface || 'legacy'}
@@ -1530,9 +1547,10 @@ function VibeYouTubeHost({
             <div className="jdlx-yt-bar-collapse-inner">
               <div className="jdlx-yt-bar-row">
                 <span className="jdlx-yt-badge">YT</span>
-                <span className="jdlx-yt-title" title={currentTrack.title} dir="auto">
-                  {currentTrack.title}
-                </span>
+                {mode === 'sheet' || mode === 'room' ?
+                  <span className="jdlx-yt-title" title={currentTrack.title} dir="auto">{currentTrack.title}</span> :
+                  <button type="button" className="jdlx-yt-title text-start" title={currentTrack.title}
+                    dir="auto" aria-label={`Open player for ${currentTrack.title}`} onClick={openQueue}>{currentTrack.title}</button>}
 
                 <button
                   type="button"
@@ -1647,9 +1665,10 @@ function VibeYouTubeHost({
             <div className="jdlx-yt-side-head">
               <div className="jdlx-yt-side-meta">
                 <span className="jdlx-yt-badge">YouTube · {statusLabel(status)}</span>
-                <strong className="jdlx-yt-side-title" title={currentTrack.title} dir="auto">
+                <button type="button" className="jdlx-yt-side-title text-start" title={currentTrack.title} dir="auto"
+                  aria-label={`Open player for ${currentTrack.title}`} onClick={openQueue}>
                   {currentTrack.title}
-                </strong>
+                </button>
                 {currentTrack.artist_name && (
                   <span className="jdlx-yt-side-artist" dir="auto">
                     {currentTrack.artist_name}

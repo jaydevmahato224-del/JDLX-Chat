@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { fetchVibeTracks } from './vibeApi'
 import { historyTrackIds, readVibeHistory, subscribeVibeHistory } from './vibeHistory'
 
-export function useVibeHistory(uid, section, enabled, youtubeEnabled) {
+export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueTracks = []) {
   const [history, setHistory] = useState(() => readVibeHistory(uid))
   const [result, setResult] = useState(null)
   const [refresh, setRefresh] = useState(0)
@@ -17,7 +17,11 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled) {
     [history.plays, section])
   // The catalogue enforces availability, licensing and provider flags. Sort
   // only the request key so playing a row can move it without another fetch.
-  const key = [...ids].sort().join(',')
+  // Home already has the first page. Listening to a song on it needs no lookup.
+  const key = useMemo(() => {
+    const known = new Set(catalogueTracks.map(track => track.id))
+    return ids.filter(id => !known.has(id)).sort().join(',')
+  }, [catalogueTracks, ids])
   useEffect(() => {
     if (!key || !enabled) {
       setResult(null)
@@ -37,12 +41,15 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled) {
   }, [key, enabled, youtubeEnabled, refresh])
 
   const current = result?.key === key && result.youtubeEnabled === youtubeEnabled ? result : null
+  const tracks = useMemo(() => current?.tracks ? ids.map(id => current.tracks.get(id)).filter(Boolean) : [],
+    [current, ids])
   return {
     searches: history.searches,
+    plays: history.plays,
     hasHistory: history.plays.length > 0,
     loading: Boolean(key && !current),
     error: current?.error,
-    tracks: current?.tracks ? ids.map(id => current.tracks.get(id)).filter(Boolean) : [],
+    tracks,
     retry: () => setRefresh(value => value + 1),
   }
 }

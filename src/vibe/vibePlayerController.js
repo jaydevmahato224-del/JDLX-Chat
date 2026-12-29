@@ -85,6 +85,7 @@ const INITIAL_STATE = Object.freeze({
   offline: false,
   isRefreshingUrl: false,
   sheetOpen: false,
+  sheetOrigin: null,
   videoQuality: 'auto',
   effectiveQuality: 'auto',
   reportedQuality: null,
@@ -1203,8 +1204,27 @@ export class VibePlayerController {
     }
   }
 
-  setSheetOpen(open) {
-    this._emit({ sheetOpen: Boolean(open) })
+  setSheetOpen(open, origin = null) {
+    this._emit({ sheetOpen: Boolean(open), sheetOrigin: open ? origin : null })
+  }
+
+  // Only an explicit song selection opens the player. Queue advance, media
+  // keys, room sync and stream retries must keep the user's current view.
+  openTrack(track, queue, { restart = false } = {}) {
+    if (!track?.id || (track.social && this._socialSuspended)) return
+    if (this._room) return this._room.open()
+    const { currentTrack, status, sheetOpen } = this._state
+    const current = currentTrack?.id === track.id &&
+      currentTrack.social?.use === track.social?.use &&
+      currentTrack.social?.subject === track.social?.subject
+    let playback
+    if (restart || !current) playback = this.playTrack(track, queue)
+    else if (status === 'error') this.retryCurrent()
+    else if (status === 'paused' || status === 'idle') playback = this.togglePlayPause()
+    // Open synchronously, even on a slow connection. A late stream response
+    // must never re-open the sheet after the user has already minimized it.
+    if (!sheetOpen && this._state.currentTrack?.id === track.id) this.setSheetOpen(true)
+    return playback
   }
 
   async playTrack(track, queue = null, { startSeconds = 0, startAt = null, resume = false } = {}) {

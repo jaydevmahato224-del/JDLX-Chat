@@ -44,6 +44,7 @@ test('Vibe discovery and playback controls', async t => {
   const app = await loadVirtualJsxModule(`
     export { default as Mini } from './src/vibe/VibeMiniPlayer.jsx'
     export { default as Sheet } from './src/vibe/VibePlayerSheet.jsx'
+    export { default as Menu } from './src/vibe/MusicSheet.jsx'
     export { default as Spotlight } from './src/vibe/VibeSpotlight.jsx'
     export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
     export { useSocial } from './src/vibe/socialStore.js'
@@ -138,7 +139,7 @@ test('Vibe discovery and playback controls', async t => {
     assert.equal(renderComponent(Mini), '')
   })
 
-  await t.test('VibePlayerSheet exposes quick utilities, collapsible credits, clean artist fallback, and Buddy markers', () => {
+  await t.test('VibePlayerSheet keeps the controls and Buddy markers, with credits available through song details', () => {
     const { Sheet, vibePlayer, useSocial } = app
     useSocial.setState({ room: null })
     const sample = {
@@ -178,9 +179,12 @@ test('Vibe discovery and playback controls', async t => {
     assert.match(html, /Forward 15 seconds/)
     assert.match(html, /Playback speed 1x/)
     assert.match(html, /Auto next/)
-    assert.match(html, /aria-expanded="false"/)
-    assert.match(html, /Credits &amp; License/)
-    assert.doesNotMatch(html, /admin_panel/)
+    assert.match(html, /More actions for Midnight Rain/)
+    assert.doesNotMatch(html, /Credits &amp; License|jdlx-vibe-license|admin_panel|CC0/)
+    const menu = renderComponent(app.Menu, { panel: { view: 'actions', track: sample } })
+    assert.match(menu, /Midnight Rain — CC0 1.0/)
+    assert.match(menu, /JDLX Admin/)
+    assert.match(menu, /href="https:\/\/creativecommons.org\/publicdomain\/zero\/1.0\/"/)
     assert.match(html, /jdlx-vibe-tab-count[^>]*>2</)
   })
 })

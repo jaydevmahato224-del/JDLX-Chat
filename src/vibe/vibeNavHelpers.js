@@ -21,6 +21,55 @@ export function registerVibeOverlay(dismissRef, dismiss) {
   }
 }
 
+// The player lives across workspace pages, but its expanded view belongs to
+// just one page. Chat rooms and calls already own their own Back entries.
+export function bindPlayerNavigation(player, browser) {
+  const history = browser?.history
+  let open = false
+  let entryUrl = null
+
+  function sync({ sheetOpen, currentTrack }) {
+    const visible = Boolean(sheetOpen && currentTrack)
+    if (open === visible) return
+    open = visible
+    if (!history) return
+    try {
+      if (open) {
+        if (history.state?.jdlxCallGuard) return
+        if (!history.state?.jdlxVibePlayer) {
+          history.pushState({ ...history.state, jdlxVibePlayer: true }, '')
+        }
+        entryUrl = browser.location.href
+      } else if (entryUrl) {
+        const ownsEntry = entryUrl === browser.location.href &&
+          history.state?.jdlxVibePlayer && !history.state.jdlxCallGuard
+        entryUrl = null
+        if (ownsEntry) history.back()
+      }
+    } catch {
+      // A restricted WebView can still use swipe, Escape and the header.
+      entryUrl = null
+    }
+  }
+
+  function onPopState() {
+    if (!entryUrl || history.state?.jdlxVibePlayer) return
+    entryUrl = null
+    player.setSheetOpen(false)
+  }
+
+  sync(player.getState())
+  const unsubscribe = player.subscribe(sync)
+  browser?.addEventListener('popstate', onPopState)
+  return () => {
+    unsubscribe()
+    browser?.removeEventListener('popstate', onPopState)
+    // Route changes already updated history. Never navigate away from the
+    // new page or reset the active stream when the old page unmounts.
+    if (open) player.setSheetOpen(false)
+  }
+}
+
 // Keep the original timing exports for existing clients. The glass
 // indicator and its reflection are CSS transitions with no JS timers.
 export const VIBE_MOTION_MS = Object.freeze({

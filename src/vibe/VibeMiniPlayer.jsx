@@ -1,8 +1,8 @@
 import { useSocial, openMusic } from './socialStore'
-import { memo } from 'react'
+import { memo, useRef } from 'react'
 import { AlertCircle, ChevronUp, Headphones, Loader2, Pause, Play, RotateCcw, SkipBack, SkipForward } from 'lucide-react'
 import VibeArtwork from './VibeArtwork'
-import { formatSeconds } from './vibeHelpers'
+import { formatDisplayArtist, formatSeconds } from './vibeHelpers'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 
 /**
@@ -15,6 +15,25 @@ function VibeMiniPlayer({ isLight = false }) {
 
   const room = useSocial(s => s.room)
   const connection = useSocial(s => s.connection)
+  const bar = useRef(null)
+  const lastTap = useRef(null)
+  const expand = () => vibePlayer.setSheetOpen(true, {
+    bounds: bar.current.getBoundingClientRect(),
+    artwork: bar.current.querySelector('.jdlx-vibe-art')?.getBoundingClientRect(),
+  })
+  const tap = event => {
+    // Some WebViews emit two single clicks for a double-tap. Keyboard and
+    // assistive activation have detail 0 and should work on the first press.
+    const previous = lastTap.current
+    if (event.detail === 0 || event.detail === 2 ||
+        (previous?.id === currentTrack.id && event.timeStamp - previous.time < 350 &&
+          Math.hypot(event.clientX - previous.x, event.clientY - previous.y) < 32)) {
+      lastTap.current = null
+      expand()
+    } else {
+      lastTap.current = { id: currentTrack.id, time: event.timeStamp, x: event.clientX, y: event.clientY }
+    }
+  }
   if (room?.mode === 'together') return null
   if (room) return (
     <div className="jdlx-vibe-mini-anchor" data-theme={isLight ? 'light' : 'dark'}>
@@ -33,7 +52,7 @@ function VibeMiniPlayer({ isLight = false }) {
   )
   if (!currentTrack && queue.length) return (
     <div className="jdlx-vibe-mini-anchor" data-theme={isLight ? 'light' : 'dark'}>
-      <button type="button" className="jdlx-vibe-mini vd-pending" onClick={() => vibePlayer.playNext()} disabled={offline}>
+      <button type="button" className="jdlx-vibe-mini vd-pending" onClick={() => vibePlayer.openTrack(queue[0], queue)} disabled={offline}>
         <VibeArtwork src={queue[0].cover_url} title={queue[0].title} size="mini" />
         <span className="vs-copy">
           <strong>Play queue</strong>
@@ -62,7 +81,7 @@ function VibeMiniPlayer({ isLight = false }) {
       role="region"
       aria-label="Now playing mini player"
     >
-      <div className="jdlx-vibe-mini" data-error={isError || Boolean(error)} data-playing={isPlaying}>
+      <div ref={bar} className="jdlx-vibe-mini" data-error={isError || Boolean(error)} data-playing={isPlaying}>
         <div className="jdlx-vibe-mini-progress-track" aria-hidden="true">
           <div
             className="jdlx-vibe-mini-progress-fill"
@@ -73,7 +92,9 @@ function VibeMiniPlayer({ isLight = false }) {
         <button
           type="button"
           className="jdlx-vibe-mini-info"
-          onClick={() => vibePlayer.setSheetOpen(true)}
+          aria-haspopup="dialog"
+          title="Double-tap to open full player"
+          onClick={tap}
           aria-label={`Open player for ${currentTrack.title}`}
         >
           <VibeArtwork src={currentTrack.cover_url} title={currentTrack.title} size="mini" active={isPlaying} />
@@ -86,7 +107,7 @@ function VibeMiniPlayer({ isLight = false }) {
                   <span>{error}</span>
                 </>
               ) : (
-                <span>{currentTrack.artist_name}</span>
+                <span>{formatDisplayArtist(currentTrack.artist_name)}</span>
               )}
             </span>
           </span>
@@ -142,7 +163,7 @@ function VibeMiniPlayer({ isLight = false }) {
           <button
             type="button"
             className="jdlx-vibe-mini-icon-btn jdlx-vibe-mini-expand"
-            onClick={() => vibePlayer.setSheetOpen(true)}
+            onClick={expand}
             aria-label="Expand player and queue"
             title="Open full player"
           >

@@ -80,8 +80,11 @@ export function recordVibePlay(uid, { currentTrack, status, playSession }) {
 
 export function historyTrackIds(plays, section) {
   // Stable sort preserves latest-first order for equally popular tracks.
-  const ordered = section === 'most' ? [...plays].sort((a, b) => b.plays - a.plays) : plays
-  return ordered.slice(0, 50).map(item => item.id)
+  if (section !== 'most' && section !== 'home') return plays.slice(0, 50).map(item => item.id)
+  const most = [...plays].sort((a, b) => b.plays - a.plays)
+  // Include older favourites as well as recent listens in one catalogue request.
+  const ordered = section === 'home' ? [...plays.slice(0, 25), ...most] : most
+  return [...new Set(ordered.map(item => item.id))].slice(0, 50)
 }
 
 export function clearVibePlays(uid, id = null) {

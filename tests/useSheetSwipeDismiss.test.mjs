@@ -9,6 +9,7 @@ import {
 test('resolveBreakpointMaxWidth maps sm and md breakpoints accurately', () => {
   assert.equal(resolveBreakpointMaxWidth('sm'), 640)
   assert.equal(resolveBreakpointMaxWidth('md'), 768)
+  assert.equal(resolveBreakpointMaxWidth('all'), Infinity)
   assert.equal(resolveBreakpointMaxWidth(), 640)
 })
 

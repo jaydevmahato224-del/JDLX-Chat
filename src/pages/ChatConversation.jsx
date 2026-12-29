@@ -339,8 +339,10 @@ import { ProfileMusic } from '../vibe/MusicCard'
 import { closeMusic, openMusic, openTogether, useSocial } from '../vibe/socialStore'
 import VibeBottomNav from '../vibe/VibeBottomNav'
 import VibeChatPlayer, { VibeChatSheet } from '../vibe/VibeChatPlayer'
+import { vibePlayer } from '../vibe/useVibePlayerStore'
 import { useDefaultHome } from '../vibe/useDefaultHome'
 import {
+  bindPlayerNavigation,
   CHATS_ROUTE,
   VIBE_MOTION_MS,
   VIBE_ROUTE,
@@ -5961,6 +5963,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const pushedCallGuardHistoryRef = useRef(false)
   const oauthGuardInstalledRef = useRef(false)
 
+  const playerPage = isVibeRoute ? 'vibe' : mobileView
+  const playerRoom = isVibeRoute ? null : activeRoomId
+  useLayoutEffect(() => {
+    const webBack = !isCapacitorNative() && playerPage !== 'chat'
+    return bindPlayerNavigation(vibePlayer, webBack ? window : null)
+  }, [playerPage, playerRoom])
+
   // Prevent iOS Safari / Home Screen PWA back gestures after Google OAuth from
   // popping straight back onto accounts.google.com in an in-app Safari sheet.
   useEffect(() => {
@@ -6397,6 +6406,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (s.statusViewerState) { setStatusViewerState(null); return true }
     if (useSocial.getState().panel) { closeMusic(); return true }
     if (dismissChatPlayerRef.current?.()) return true
+    if (vibePlayer.getState().sheetOpen) { vibePlayer.setSheetOpen(false); return true }
     if (s.showStatusComposer) { setShowStatusComposer(false); return true }
     if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
     if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
@@ -6460,7 +6470,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       c && !storeState.callIsMinimized
       && (c.state === 'active' || (c.state === 'ringing' && String(c.callerId) === String(uid)))
     )
-    if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen || useSocial.getState().panel || dismissChatPlayerRef.current) return true
+    if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen || useSocial.getState().panel || dismissChatPlayerRef.current || vibePlayer.getState().sheetOpen) return true
     const s = backHandlerStateRef.current
     return Boolean(
       s.viewOnceMsg || s.videoSendModal || s.incomingShare

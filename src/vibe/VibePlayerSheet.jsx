@@ -1,11 +1,9 @@
 import { HeartButton, TrackMenu } from './MusicCard'
 import { useChatStore } from '../store/useChatStore'
 import { availableUses } from './socialCore'
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ChevronDown,
-  ChevronUp,
-  ExternalLink,
   Gauge,
   Headphones,
   ListEnd,
@@ -16,7 +14,6 @@ import {
   Radio,
   RotateCcw,
   RotateCw,
-  ShieldCheck,
   SkipBack,
   SkipForward,
   Trash2,
@@ -27,8 +24,11 @@ import {
   X,
 } from 'lucide-react'
 import VibeArtwork from './VibeArtwork'
+import VibeRelatedSongs from './VibeRelatedSongs'
 import { useDialogA11y } from '../hooks/useDialogA11y'
+import { useSheetSwipeDismiss } from '../hooks/useSheetSwipeDismiss'
 import { sleeveIndex } from './catalogue'
+import { formatDisplayArtist } from './vibeHelpers'
 import { formatDurationMs, formatSeconds, getCategoryDisplayLabel } from './vibeApi'
 import { VIBE_PLAYBACK_SPEEDS } from './vibePlayerController'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
@@ -39,24 +39,36 @@ function dismissPlayerSheet() {
   vibePlayer.setSheetOpen(false)
 }
 
-function formatDisplayArtist(name) {
-  const cleaned = String(name || '').trim()
-  if (!cleaned || cleaned.toLowerCase() === 'none' || cleaned.toLowerCase() === 'null') {
-    return 'Unknown artist'
+// Reveal the page from the actual mini player, even when the desktop dock
+// sits off-centre. Move the cover independently so its aspect ratio stays fixed.
+function expandPlayer(panel, origin) {
+  if (!panel?.animate || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+  const box = panel.getBoundingClientRect()
+  const start = origin?.bounds
+  const timing = { duration: 420, easing: 'cubic-bezier(.22,.8,.2,1)' }
+  const animations = []
+  if (start && start.bottom > box.top && start.top < box.bottom) {
+    const inset = [start.top - box.top, box.right - start.right, box.bottom - start.bottom, start.left - box.left]
+    animations.push(panel.animate([
+      { clipPath: `inset(${inset.map(n => Math.max(0, n) + 'px').join(' ')} round 20px)` },
+      { clipPath: 'inset(0px 0px 0px 0px round 0px)' },
+    ], timing))
+  } else {
+    animations.push(panel.animate([{ transform: 'translateY(70%)' }, { transform: 'none' }], timing))
   }
-  return cleaned
-}
-
-function formatSourceLabel(source) {
-  const raw = String(source || '').trim()
-  if (!raw) return ''
-  const key = raw.toLowerCase()
-  if (key === 'admin_panel') return 'JDLX Admin'
-  if (key === 'youtube') return 'YouTube'
-  if (key === 'openverse') return 'Openverse'
-  if (key === 'wikimedia') return 'Wikimedia'
-  if (key === 'incompetech') return 'Incompetech'
-  return raw.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase())
+  const from = origin?.artwork
+  const cover = panel.querySelector('.jdlx-vibe-hero-wrap .jdlx-vibe-art')
+  if (cover && from) {
+    const to = cover.getBoundingClientRect()
+    const x = from.left + from.width / 2 - to.left - to.width / 2
+    const y = from.top + from.height / 2 - to.top - to.height / 2
+    // Let the panel open ahead of the moving cover so its edge stays clear.
+    animations.push(cover.animate([
+      { transform: `translate3d(${x}px,${y}px,0) scale(${from.width / to.width})` },
+      { transform: getComputedStyle(cover).transform },
+    ], { duration: 420, easing: 'cubic-bezier(.32,.48,.26,1)' }))
+  }
+  return () => animations.forEach(animation => animation.cancel())
 }
 
 function SeekBar({ duration, current, durationMs }) {
@@ -116,13 +128,13 @@ function SeekBar({ duration, current, durationMs }) {
 }
 
 /**
- * Full-screen/bottom-sheet player with ambient sleeve glow, zero-scroll
- * studio layout, quick audio utilities, queue manager, and collapsible
- * verified license attribution.
+ * The player and queue share a fixed header. Only the content below it
+ * scrolls, so the minimize button stays reachable from related songs.
  */
 function VibePlayerSheet({ isLight = false, onTogether }) {
   const {
     sheetOpen,
+    sheetOrigin,
     currentTrack,
     queue,
     currentIndex,
@@ -138,27 +150,31 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
   } = useVibePlayerState()
 
   const [tab, setTab] = useState('player') // player | queue
-  const [creditsOpen, setCreditsOpen] = useState(false)
   const flags = useChatStore((s) => s.featureFlags)
 
-  const dialogRef = useDialogA11y(Boolean(sheetOpen && currentTrack), dismissPlayerSheet)
+  const visible = Boolean(sheetOpen && currentTrack)
+  const dialogRef = useDialogA11y(visible, dismissPlayerSheet)
+  const handleRef = useRef(null)
+  useSheetSwipeDismiss({ handleRef, onDismiss: dismissPlayerSheet, enabled: visible, breakpoint: 'all' })
+
+  useLayoutEffect(() => {
+    if (sheetOpen) return expandPlayer(dialogRef.current, sheetOrigin)
+  }, [sheetOpen, sheetOrigin, dialogRef])
 
   useEffect(() => {
-    if (!sheetOpen) {
-      setTab('player')
-      setCreditsOpen(false)
-    }
+    if (!sheetOpen) setTab('player')
   }, [sheetOpen])
 
   useEffect(() => {
-    setCreditsOpen(false)
-  }, [currentTrack?.id])
+    dialogRef.current?.querySelector('.jdlx-vibe-sheet-body')?.scrollTo(0, 0)
+  }, [currentTrack?.id, dialogRef])
 
   if (!sheetOpen || !currentTrack) return null
 
   const isBusy = status === 'loading' || status === 'buffering' || isRefreshingUrl
   const isPlaying = status === 'playing'
   const isYouTube = currentTrack.playback_provider === 'youtube'
+  const hasVideo = isYouTube && (status !== 'paused' || error || vibePlayer.hasYouTubePlayer())
   const safeDuration = duration > 0 ? duration : 0
   const safeCurrent = safeDuration > 0 ? Math.min(safeDuration, Math.max(0, currentTime)) : 0
   const hasPrev = currentIndex > 0 || safeCurrent > 3
@@ -171,12 +187,6 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
   const artistLabel = formatDisplayArtist(currentTrack.artist_name)
   const categoryLabel = getCategoryDisplayLabel(currentTrack.region_tag, currentTrack.genre)
   const sleeve = sleeveIndex(currentTrack.title)
-  const hasLicense = Boolean(
-    currentTrack.license?.code ||
-    currentTrack.license?.source_landing_url ||
-    currentTrack.license?.attribution
-  )
-  const sourceLabel = formatSourceLabel(currentTrack.license?.source_name)
   const nextSpeed = (() => {
     const idx = VIBE_PLAYBACK_SPEEDS.indexOf(playbackSpeed)
     return VIBE_PLAYBACK_SPEEDS[(idx + 1) % VIBE_PLAYBACK_SPEEDS.length]
@@ -186,7 +196,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
     <div
       className="jdlx-vibe-sheet-backdrop"
       data-theme={isLight ? 'light' : 'dark'}
-      data-provider={isYouTube && (status !== 'paused' || error || vibePlayer.hasYouTubePlayer()) ? 'youtube' : undefined}
+      data-provider={hasVideo ? 'youtube' : undefined}
       onClick={(event) => {
         if (event.target === event.currentTarget) dismissPlayerSheet()
       }}
@@ -210,6 +220,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
           )}
         </div>
 
+        <div className="jdlx-vibe-sheet-grab" ref={handleRef} aria-hidden="true" />
         <div className="jdlx-vibe-sheet-topbar">
           <button
             type="button"
@@ -260,249 +271,204 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
 
         {tab === 'player' ? (
           <div className="jdlx-vibe-sheet-body" key="player">
-            <div
-              className="jdlx-vibe-hero-wrap"
-              data-playing={isPlaying}
-              data-buddy-surface="vibe_player_art"
-              key={'art-' + currentTrack.id}
-            >
-              <span className="jdlx-vibe-hero-halo" aria-hidden="true" />
-              <VibeArtwork
-                src={currentTrack.cover_url}
-                title={currentTrack.title}
-                size="hero"
-                active={isPlaying}
-              />
-            </div>
-
-            <div className="jdlx-vibe-sheet-meta">
-              <div className="vd-player-tools">
-                {availableUses(flags).length > 0 && <HeartButton id={currentTrack.id} />}
-                <span className="jdlx-vibe-policy-pill" data-offline={offline} data-kind={isYouTube ? 'video' : 'audio'}>
-                  {offline ? (
-                    <>
-                      <WifiOff size={12} strokeWidth={2.1} aria-hidden="true" />
-                      <span>Offline</span>
-                    </>
-                  ) : isYouTube ? (
-                    <>
-                      <Video size={12} strokeWidth={2.1} aria-hidden="true" />
-                      <span>YouTube stream</span>
-                    </>
-                  ) : (
-                    <>
-                      <Radio size={12} strokeWidth={2.1} aria-hidden="true" />
-                      <span>Audio · Online only</span>
-                    </>
-                  )}
-                </span>
-                <TrackMenu track={currentTrack} />
-              </div>
-
-              <h2 id="jdlx-vibe-sheet-title" className="jdlx-vibe-sheet-title" dir="auto">
-                {currentTrack.title}
-              </h2>
-              <p className="jdlx-vibe-sheet-artist" dir="auto">
-                <span>{artistLabel}</span>
-                {categoryLabel && (
-                  <>
-                    <span className="jdlx-vibe-dot" aria-hidden="true">·</span>
-                    <span>{categoryLabel}</span>
-                  </>
-                )}
-              </p>
-
-              {onTogether && !currentTrack.social && (
-                <button
-                  type="button"
-                  className="vt-player-entry"
-                  aria-haspopup="dialog"
-                  onClick={() => { dismissPlayerSheet(); onTogether() }}
-                >
-                  <Headphones size={15} aria-hidden="true" /> Vibe Together
-                </button>
-              )}
-            </div>
-
-            {error && (
-              <div className="jdlx-vibe-sheet-error" role="alert">
-                <span>{error}</span>
-                <button
-                  type="button"
-                  className="jdlx-vibe-retry-inline"
-                  onClick={() => vibePlayer.retryCurrent()}
-                >
-                  <RotateCcw size={13} strokeWidth={2.2} aria-hidden="true" />
-                  <span>Retry</span>
-                </button>
-              </div>
-            )}
-
-            <SeekBar
-              key={currentTrack.id}
-              duration={safeDuration}
-              current={safeCurrent}
-              durationMs={currentTrack.duration_ms}
-            />
-
-            <div className="jdlx-vibe-controls" data-buddy-surface="vibe_player_controls">
-              <button
-                type="button"
-                className="jdlx-vibe-ctrl-skip"
-                onClick={() => vibePlayer.seekTo(Math.max(0, safeCurrent - SKIP_SECONDS))}
-                disabled={!canSkip}
-                aria-label={`Back ${SKIP_SECONDS} seconds`}
-                title={`Back ${SKIP_SECONDS}s`}
+            <div className="jdlx-vibe-player-deck">
+              {!hasVideo && <div
+                className="jdlx-vibe-hero-wrap"
+                data-playing={isPlaying}
+                data-buddy-surface="vibe_player_art"
+                key={'art-' + currentTrack.id}
               >
-                <RotateCcw size={16} strokeWidth={2.1} aria-hidden="true" />
-                <span>{SKIP_SECONDS}</span>
-              </button>
+                <span className="jdlx-vibe-hero-halo" aria-hidden="true" />
+                <VibeArtwork
+                  src={currentTrack.cover_url}
+                  title={currentTrack.title}
+                  size="hero"
+                  active={isPlaying}
+                />
+              </div>}
 
-              <button
-                type="button"
-                className="jdlx-vibe-ctrl-secondary"
-                onClick={() => vibePlayer.playPrevious()}
-                disabled={!hasPrev}
-                aria-label="Previous track"
-              >
-                <SkipBack size={20} strokeWidth={2.1} />
-              </button>
-
-              <button
-                type="button"
-                className="jdlx-vibe-ctrl-primary"
-                onClick={() => {
-                  if (status === 'error') vibePlayer.retryCurrent()
-                  else vibePlayer.togglePlayPause()
-                }}
-                aria-label={isPlaying ? 'Pause' : status === 'error' ? 'Retry' : 'Play'}
-              >
-                {isBusy ? (
-                  <Loader2 size={27} strokeWidth={2.3} className="jdlx-vibe-spin" />
-                ) : status === 'error' ? (
-                  <RotateCcw size={25} strokeWidth={2.3} />
-                ) : isPlaying ? (
-                  <Pause size={26} fill="currentColor" strokeWidth={2} />
-                ) : (
-                  <Play size={26} fill="currentColor" strokeWidth={2} className="jdlx-vibe-play-glyph" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                className="jdlx-vibe-ctrl-secondary"
-                onClick={() => vibePlayer.playNext()}
-                disabled={!hasNext}
-                aria-label="Next track"
-              >
-                <SkipForward size={20} strokeWidth={2.1} />
-              </button>
-
-              <button
-                type="button"
-                className="jdlx-vibe-ctrl-skip"
-                onClick={() => vibePlayer.seekTo(Math.min(safeDuration, safeCurrent + SKIP_SECONDS))}
-                disabled={!canSkip}
-                aria-label={`Forward ${SKIP_SECONDS} seconds`}
-                title={`Forward ${SKIP_SECONDS}s`}
-              >
-                <RotateCw size={16} strokeWidth={2.1} aria-hidden="true" />
-                <span>{SKIP_SECONDS}</span>
-              </button>
-            </div>
-
-            <div className="jdlx-vibe-utility-row" role="group" aria-label="Playback utilities">
-              <button
-                type="button"
-                className="jdlx-vibe-util-pill"
-                aria-pressed={streamMuted}
-                onClick={() => vibePlayer.setStreamMuted(!streamMuted)}
-                aria-label={streamMuted ? 'Unmute audio' : 'Mute audio'}
-                title={streamMuted ? 'Unmute' : 'Mute'}
-              >
-                {streamMuted
-                  ? <VolumeX size={14} strokeWidth={2.1} aria-hidden="true" />
-                  : <Volume2 size={14} strokeWidth={2.1} aria-hidden="true" />}
-                <span>{streamMuted ? 'Muted' : 'Sound'}</span>
-              </button>
-
-              {!isYouTube && (
-                <button
-                  type="button"
-                  className="jdlx-vibe-util-pill"
-                  aria-pressed={playbackSpeed !== 1}
-                  onClick={() => vibePlayer.setPlaybackSpeed(nextSpeed)}
-                  aria-label={`Playback speed ${playbackSpeed}x. Tap to change to ${nextSpeed}x.`}
-                  title="Change playback speed"
-                >
-                  <Gauge size={14} strokeWidth={2.1} aria-hidden="true" />
-                  <span>{playbackSpeed}×</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="jdlx-vibe-util-pill"
-                aria-pressed={autoPlayNext}
-                onClick={() => vibePlayer.setAutoPlayNext(!autoPlayNext)}
-                aria-label={autoPlayNext ? 'Disable auto play next' : 'Enable auto play next'}
-                title="Automatically play next track in queue"
-              >
-                <ListEnd size={14} strokeWidth={2.1} aria-hidden="true" />
-                <span>Auto next</span>
-              </button>
-            </div>
-
-            {hasLicense && (
-              <div className="jdlx-vibe-license-accordion" data-open={creditsOpen ? 'true' : 'false'}>
-                <button
-                  type="button"
-                  className="jdlx-vibe-license-trigger"
-                  aria-expanded={creditsOpen}
-                  onClick={() => setCreditsOpen((open) => !open)}
-                >
-                  <span className="jdlx-vibe-license-trigger-left">
-                    <ShieldCheck size={13} strokeWidth={2.2} aria-hidden="true" />
-                    <span className="jdlx-vibe-license-badge">
-                      {currentTrack.license.code || 'Verified'}
-                      {currentTrack.license.version ? ` ${currentTrack.license.version}` : ''}
+              <div className="jdlx-vibe-player-panel">
+                <div className="jdlx-vibe-sheet-meta">
+                  <div className="vd-player-tools">
+                    {availableUses(flags).length > 0 && <HeartButton id={currentTrack.id} />}
+                    <span className="jdlx-vibe-policy-pill" data-offline={offline} data-kind={isYouTube ? 'video' : 'audio'}>
+                      {offline ? (
+                        <>
+                          <WifiOff size={12} strokeWidth={2.1} aria-hidden="true" />
+                          <span>Offline</span>
+                        </>
+                      ) : isYouTube ? (
+                        <>
+                          <Video size={12} strokeWidth={2.1} aria-hidden="true" />
+                          <span>YouTube stream</span>
+                        </>
+                      ) : (
+                        <>
+                          <Radio size={12} strokeWidth={2.1} aria-hidden="true" />
+                          <span>Audio · Online only</span>
+                        </>
+                      )}
                     </span>
-                    <span className="jdlx-vibe-license-sep" aria-hidden="true">·</span>
-                    <span className="jdlx-vibe-license-hint">Credits &amp; License</span>
-                  </span>
-                  {creditsOpen
-                    ? <ChevronUp size={15} strokeWidth={2.2} aria-hidden="true" />
-                    : <ChevronDown size={15} strokeWidth={2.2} aria-hidden="true" />}
-                </button>
+                    <TrackMenu track={currentTrack} />
+                  </div>
 
-                {creditsOpen && (
-                  <div className="jdlx-vibe-license-box">
-                    {sourceLabel && (
-                      <div className="jdlx-vibe-license-row">
-                        <span className="jdlx-vibe-license-source">Source: {sourceLabel}</span>
-                      </div>
+                  <h2 id="jdlx-vibe-sheet-title" className="jdlx-vibe-sheet-title" dir="auto">
+                    {currentTrack.title}
+                  </h2>
+                  <p className="jdlx-vibe-sheet-artist" dir="auto">
+                    <span>{artistLabel}</span>
+                    {categoryLabel && (
+                      <>
+                        <span className="jdlx-vibe-dot" aria-hidden="true">·</span>
+                        <span>{categoryLabel}</span>
+                      </>
                     )}
-                    {currentTrack.license.attribution && (
-                      <p className="jdlx-vibe-license-text">{currentTrack.license.attribution}</p>
-                    )}
-                    {(currentTrack.license.url || currentTrack.license.source_landing_url) && (
-                      <div className="jdlx-vibe-license-links">
-                        {currentTrack.license.url && (
-                          <a href={currentTrack.license.url} target="_blank" rel="noopener noreferrer">
-                            License <ExternalLink size={11} aria-hidden="true" />
-                          </a>
-                        )}
-                        {currentTrack.license.source_landing_url && (
-                          <a href={currentTrack.license.source_landing_url} target="_blank" rel="noopener noreferrer">
-                            Original Source <ExternalLink size={11} aria-hidden="true" />
-                          </a>
-                        )}
-                      </div>
-                    )}
+                  </p>
+
+                  {onTogether && !currentTrack.social && (
+                    <button
+                      type="button"
+                      className="vt-player-entry"
+                      aria-haspopup="dialog"
+                      onClick={() => { dismissPlayerSheet(); onTogether() }}
+                    >
+                      <Headphones size={15} aria-hidden="true" /> Vibe Together
+                    </button>
+                  )}
+                </div>
+
+                {error && (
+                  <div className="jdlx-vibe-sheet-error" role="alert">
+                    <span>{error}</span>
+                    <button
+                      type="button"
+                      className="jdlx-vibe-retry-inline"
+                      onClick={() => vibePlayer.retryCurrent()}
+                    >
+                      <RotateCcw size={13} strokeWidth={2.2} aria-hidden="true" />
+                      <span>Retry</span>
+                    </button>
                   </div>
                 )}
+
+                <SeekBar
+                  key={currentTrack.id}
+                  duration={safeDuration}
+                  current={safeCurrent}
+                  durationMs={currentTrack.duration_ms}
+                />
+
+                <div className="jdlx-vibe-controls" data-buddy-surface="vibe_player_controls">
+                  <button
+                    type="button"
+                    className="jdlx-vibe-ctrl-skip"
+                    onClick={() => vibePlayer.seekTo(Math.max(0, safeCurrent - SKIP_SECONDS))}
+                    disabled={!canSkip}
+                    aria-label={`Back ${SKIP_SECONDS} seconds`}
+                    title={`Back ${SKIP_SECONDS}s`}
+                  >
+                    <RotateCcw size={16} strokeWidth={2.1} aria-hidden="true" />
+                    <span>{SKIP_SECONDS}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="jdlx-vibe-ctrl-secondary"
+                    onClick={() => vibePlayer.playPrevious()}
+                    disabled={!hasPrev}
+                    aria-label="Previous track"
+                  >
+                    <SkipBack size={20} strokeWidth={2.1} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="jdlx-vibe-ctrl-primary"
+                    onClick={() => {
+                      if (status === 'error') vibePlayer.retryCurrent()
+                      else vibePlayer.togglePlayPause()
+                    }}
+                    aria-label={isPlaying ? 'Pause' : status === 'error' ? 'Retry' : 'Play'}
+                  >
+                    {isBusy ? (
+                      <Loader2 size={27} strokeWidth={2.3} className="jdlx-vibe-spin" />
+                    ) : status === 'error' ? (
+                      <RotateCcw size={25} strokeWidth={2.3} />
+                    ) : isPlaying ? (
+                      <Pause size={26} fill="currentColor" strokeWidth={2} />
+                    ) : (
+                      <Play size={26} fill="currentColor" strokeWidth={2} className="jdlx-vibe-play-glyph" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="jdlx-vibe-ctrl-secondary"
+                    onClick={() => vibePlayer.playNext()}
+                    disabled={!hasNext}
+                    aria-label="Next track"
+                  >
+                    <SkipForward size={20} strokeWidth={2.1} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="jdlx-vibe-ctrl-skip"
+                    onClick={() => vibePlayer.seekTo(Math.min(safeDuration, safeCurrent + SKIP_SECONDS))}
+                    disabled={!canSkip}
+                    aria-label={`Forward ${SKIP_SECONDS} seconds`}
+                    title={`Forward ${SKIP_SECONDS}s`}
+                  >
+                    <RotateCw size={16} strokeWidth={2.1} aria-hidden="true" />
+                    <span>{SKIP_SECONDS}</span>
+                  </button>
+                </div>
+
+                <div className="jdlx-vibe-utility-row" role="group" aria-label="Playback utilities">
+                  <button
+                    type="button"
+                    className="jdlx-vibe-util-pill"
+                    aria-pressed={streamMuted}
+                    onClick={() => vibePlayer.setStreamMuted(!streamMuted)}
+                    aria-label={streamMuted ? 'Unmute audio' : 'Mute audio'}
+                    title={streamMuted ? 'Unmute' : 'Mute'}
+                  >
+                    {streamMuted
+                      ? <VolumeX size={14} strokeWidth={2.1} aria-hidden="true" />
+                      : <Volume2 size={14} strokeWidth={2.1} aria-hidden="true" />}
+                    <span>{streamMuted ? 'Muted' : 'Sound'}</span>
+                  </button>
+
+                  {!isYouTube && (
+                    <button
+                      type="button"
+                      className="jdlx-vibe-util-pill"
+                      aria-pressed={playbackSpeed !== 1}
+                      onClick={() => vibePlayer.setPlaybackSpeed(nextSpeed)}
+                      aria-label={`Playback speed ${playbackSpeed}x. Tap to change to ${nextSpeed}x.`}
+                      title="Change playback speed"
+                    >
+                      <Gauge size={14} strokeWidth={2.1} aria-hidden="true" />
+                      <span>{playbackSpeed}×</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="jdlx-vibe-util-pill"
+                    aria-pressed={autoPlayNext}
+                    onClick={() => vibePlayer.setAutoPlayNext(!autoPlayNext)}
+                    aria-label={autoPlayNext ? 'Disable auto play next' : 'Enable auto play next'}
+                    title="Automatically play next track in queue"
+                  >
+                    <ListEnd size={14} strokeWidth={2.1} aria-hidden="true" />
+                    <span>Auto next</span>
+                  </button>
+                </div>
               </div>
-            )}
+            </div>
+            <VibeRelatedSongs track={currentTrack} queue={queue} offline={offline}
+              youtubeEnabled={Boolean(flags?.music_youtube)} />
           </div>
         ) : (
           <div className="jdlx-vibe-queue-body" key="queue">
@@ -548,7 +514,10 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                     <button
                       type="button"
                       className="jdlx-vibe-queue-select"
-                      onClick={() => vibePlayer.playTrack(item, queue)}
+                      onClick={() => {
+                        vibePlayer.openTrack(item, queue)
+                        setTab('player')
+                      }}
                     >
                       <span className="jdlx-vibe-queue-index" aria-hidden="true">
                         {isActive && isPlaying ? (
