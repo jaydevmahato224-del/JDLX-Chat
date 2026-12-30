@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import toast from 'react-hot-toast'
 import {
   AudioLines, Check, ChevronUp, Headphones, Heart, LayoutGrid, List, ListPlus, Loader2,
@@ -13,18 +13,21 @@ import VibeArtwork from './VibeArtwork'
 import VibeMiniPlayer from './VibeMiniPlayer'
 import VibePlayerSheet from './VibePlayerSheet'
 import VibeHome from './VibeHome'
+import VibeResume from './VibeResume'
 import VibeSpotlight from './VibeSpotlight'
 import VibeStreamSettingsModal from './VibeStreamSettingsModal'
 import VibePlaylistsSheet from './VibePlaylistsSheet'
 import { notifyVibePlaylistsState, subscribeOpenVibePlaylists } from './vibePlaylists'
 import { VibeYouTubeSlot } from './VibeYouTubeHost'
-import { formatDurationMs, getCategoryDisplayLabel, isNonstopTrack } from './vibeHelpers'
+import { formatDisplayArtist, formatDurationMs, getCategoryDisplayLabel, isNonstopTrack } from './vibeHelpers'
 import { useVibeCatalogueState, vibePlayer } from './useVibePlayerStore'
 import { AudioBanner, LibraryBanner, LibraryNav, NonstopBanner, SearchBox } from './VibeLibrary'
 import { useVibeHistory } from './useVibeHistory'
-import { useVibeCatalogue } from './useVibeCatalogue'
+import { PAGE_SIZE, useVibeCatalogue } from './useVibeCatalogue'
+import { useVibeAutoLoad } from './useVibeAutoLoad'
+import { exploreTracks, listeningProfile } from './homeRecommendations'
 import { loadYouTubeIframeApi } from './youtubePlayerAdapter'
-import { shuffleTracks } from './catalogue'
+import { categoryItems, shuffleTracks } from './catalogue'
 import './vibe.css'
 import './discovery.css'
 import './home.css'
@@ -38,15 +41,9 @@ function PlayingBars({ active }) {
 }
 
 function CategoryRail({ catalogue, nonstop = false, onToggleNonstop, showNonstop = false }) {
-  const { categories, category, select } = catalogue
+  const { categories, category, select, clear } = catalogue
   if (!categories.length && !showNonstop) return null
-  const items = [{ id: 'all', label: 'All' }, ...categories]
-  if (showNonstop && !items.some(item => String(item.label || '').toLowerCase() === 'nonstop')) {
-    const lofiIdx = items.findIndex(item => item.id === 'lofi' || String(item.label || '').toLowerCase().replace(/[\s-]/g, '') === 'lofi')
-    const nonstopItem = { id: '__nonstop__', label: 'Nonstop', isNonstop: true }
-    if (lofiIdx >= 0) items.splice(lofiIdx + 1, 0, nonstopItem)
-    else items.push(nonstopItem)
-  }
+  const items = categoryItems(categories, showNonstop)
   return <div className="vd-rail-wrap">
     <div className="vd-rail" role="group" aria-label="Music categories">
       {items.map(item => {
@@ -54,7 +51,7 @@ function CategoryRail({ catalogue, nonstop = false, onToggleNonstop, showNonstop
         return <button key={item.id} type="button" aria-pressed={active}
           onClick={event => {
             if (item.isNonstop) {
-              if (category !== 'all') select('all')
+              clear()
               onToggleNonstop?.(true)
             } else {
               if (nonstop) onToggleNonstop?.(false)
@@ -102,7 +99,7 @@ function CatalogueNotice({ offline, error, filtered, query, clear, retry, audioO
     <h2>{offline ? 'You are offline' : error ? 'Could not load music'
       : filtered ? (nonstopOnly ? 'No matching nonstop mixes' : audioOnly ? 'No matching audio tracks' : 'No matching tracks')
         : (nonstopOnly ? 'No nonstop mixes yet' : audioOnly ? 'No audio-only tracks yet' : 'No music available yet')}</h2>
-    <p>{offline ? 'Your online stream will reload automatically once your connection returns.'
+    <p>{offline ? 'Music will reload when you reconnect. Press Play to resume.'
       : error || (filtered
         ? (query ? `Nothing matched “${query}”. Try a different title, artist, or clear your filters.`
           : nonstopOnly ? 'No mixes over 15 minutes are available in this category right now.'
@@ -154,7 +151,8 @@ function TrackCard({ track, personal, current, inRoom, playing, busy, inQueue, o
   return <article className="vd-track" data-current={highlighted} data-playing={playing}
     data-provider={isYouTube ? 'youtube' : 'audio'} role="listitem">
     <div className="vd-cover-wrap">
-      <div className="vd-cover-btn" onClick={() => onPlay(track)}>
+      <button type="button" className="vd-cover-btn" onClick={() => onPlay(track)}
+        aria-label={`${action} ${track.title} by ${formatDisplayArtist(track.artist_name)}`}>
         <span className="vd-cover">
           <VibeArtwork src={track.cover_url} title={track.title} size="card" active={playing} />
           {isYouTube && (
@@ -170,7 +168,7 @@ function TrackCard({ track, personal, current, inRoom, playing, busy, inQueue, o
               ? <ChevronUp size={18} /> : <Play size={15} fill="currentColor" />}
           </span>}
         </span>
-      </div>
+      </button>
       {showAdd && (
         <button type="button" className="jdlx-vibe-icon-btn vd-add" data-added={inQueue}
           disabled={inQueue || roomBusy} onClick={add}
@@ -183,12 +181,12 @@ function TrackCard({ track, personal, current, inRoom, playing, busy, inQueue, o
 
     <div className="vd-body-row">
       <button type="button" className="vd-description" onClick={() => onPlay(track)}
-        aria-label={`${action} ${track.title} by ${track.artist_name}`}>
+        aria-label={`${action} ${track.title} by ${formatDisplayArtist(track.artist_name)}`}>
         <strong title={track.title} dir="auto">{track.title}</strong>
         <span title={track.artist_name} data-runtime={hasDuration ? durationLabel : ''} dir="auto">
           {isYouTube && <span className="vd-inline-yt" aria-hidden="true">Video · </span>}
           {inRoom && <span className="vd-inline-room" aria-hidden="true">In room · </span>}
-          {track.artist_name}
+          {formatDisplayArtist(track.artist_name)}
         </span>
       </button>
       <div className="vd-grid-menu">
@@ -230,6 +228,8 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
   const room = useSocial(s => s.room)
   const roomBusy = useSocial(s => s.busy)
   const [section, setSection] = useState('home')
+  const scrollRef = useRef(null)
+  const loadMoreSentinelRef = useRef(null)
   const [nonstopSelected, setNonstopSelected] = useState(false)
   const isAudio = section === 'audio'
   const personal = section === 'recent' || section === 'most'
@@ -238,7 +238,7 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
   const youtubeEnabled = Boolean(flags?.music_youtube)
   const socialUses = availableUses(flags)
   const pair = room?.mode === 'together'
-  const hasMiniPlayer = !pair && Boolean(room || (currentTrack ? currentTrack.playback_provider !== 'youtube' : queue.length))
+  const hasMiniPlayer = !pair && Boolean(room || (currentTrack ? !vibePlayer.usesVideoSurface() : queue.length))
   const currentId = pair ? null : currentTrack?.id
   const playing = status === 'playing'
   const busy = status === 'loading' || status === 'buffering' || isRefreshingUrl
@@ -246,10 +246,18 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
   const { categories, query, category, input, clear, pending, more, loadMore, appendError } = catalogue
   const filtered = Boolean(query || category !== 'all')
   const home = section === 'home' && !filtered && !isNonstop
-  const history = useVibeHistory(uid, home || personal ? section : 'explore',
-    !closing && !offline && (!home || (!catalogue.loading && !catalogue.error)),
-    youtubeEnabled, home ? catalogue.tracks : undefined)
-  const { tracks, loading, error, retry } = personal ? history : catalogue
+  const showSpotlight = section === 'explore' && !isNonstop && !filtered
+  const personalized = home || showSpotlight
+  const history = useVibeHistory(uid, personalized ? 'home' : personal ? section : 'explore',
+    !closing && !offline && (!personalized || (!catalogue.loading && !catalogue.error)),
+    youtubeEnabled, personalized ? catalogue.tracks : undefined)
+  const { tracks: sourceTracks, loading, error, retry } = personal ? history : catalogue
+  const tracks = useMemo(() => showSpotlight
+    ? exploreTracks(sourceTracks, listeningProfile(history.plays, sourceTracks, history.tracks), PAGE_SIZE, catalogue.firstBatch)
+    : sourceTracks, [showSpotlight, sourceTracks, history.plays, history.tracks, catalogue.firstBatch])
+  useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+  }, [section, query, category, isNonstop])
   const selectSection = id => {
     if (input || category !== 'all') clear()
     setNonstopSelected(false)
@@ -318,7 +326,18 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
 
   const trimmedInput = input.trim()
   const searching = trimmedInput !== query && Boolean(trimmedInput)
-  const showSpotlight = section === 'explore' && !isNonstop && !filtered
+  const showLoadMore = !personal && !offline && !error && !closing && !expanded && more && (!home || !tracks.length)
+  useVibeAutoLoad({
+    enabled: showLoadMore,
+    sentinelRef: loadMoreSentinelRef,
+    rootRef: scrollRef,
+    page: catalogue.page,
+    count: tracks.length,
+    pending,
+    searching,
+    blocked: Boolean(appendError),
+    onLoadMore: loadMore,
+  })
   const activeCategoryLabel = category !== 'all'
     ? categories.find(item => item.id === category)?.label || category
     : ''
@@ -357,7 +376,7 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
     data-state={closing ? 'closing' : 'open'} data-has-player={hasMiniPlayer}
     data-expanded={expanded} data-player-sheet={Boolean(sheetOpen && currentTrack) || undefined}
     aria-labelledby="jdlx-vibe-heading" aria-hidden={closing || undefined} inert={closing}>
-    <div className="jdlx-vibe-scroll" onScroll={onCatalogueScroll} inert={expanded}>
+    <div ref={scrollRef} className="jdlx-vibe-scroll" onScroll={onCatalogueScroll} inert={expanded}>
       <div className="vd-content">
         <header className="vd-header">
           <div className="vd-brand">
@@ -417,8 +436,10 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
           )}
 
           <LibraryNav section={section === 'home' && !home ? 'explore' : section} select={selectSection} />
+          {home && !offline && !closing && !room && !currentTrack && !queue.length &&
+            <VibeResume key={uid} uid={uid} youtubeEnabled={youtubeEnabled} />}
           {home && !offline && !error && (
-            !loading && !tracks.length && !history.hasHistory ? <CatalogueNotice retry={retry} /> :
+            !loading && !tracks.length && !history.hasHistory ? (!more && <CatalogueNotice retry={retry} />) :
             <VibeHome catalogue={catalogue} history={history} youtubeEnabled={youtubeEnabled} closing={closing}
               currentId={currentId} playing={playing} busy={busy} room={room} roomBusy={roomBusy}
               onPlay={onPlay} playAll={room ? null : playSongs}
@@ -427,11 +448,11 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
           )}
           {isNonstop && !offline && !error && !filtered && (
             <NonstopBanner tracks={tracks} playAll={playAll}
-              explore={() => setNonstopSelected(false)} loading={loading} error={error} />
+              explore={() => setNonstopSelected(false)} loading={loading || more} error={error} />
           )}
           {isAudio && !offline && !error && !filtered && (
             <AudioBanner tracks={tracks} playAll={playAll}
-              explore={() => selectSection('explore')} loading={loading} error={error} />
+              explore={() => selectSection('explore')} loading={loading || more} error={error} />
           )}
           {personal && !offline && (
             <LibraryBanner key={section} uid={uid} section={section} tracks={tracks} hasHistory={history.hasHistory}
@@ -496,9 +517,9 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
             />
           )}
 
-          {offline || error ? <CatalogueNotice {...{ offline, error, filtered, query, clear, retry, audioOnly: isAudio, nonstopOnly: isNonstop }} />
+          {offline || error ? <CatalogueNotice {...{ offline, error, filtered, query, clear: clearAllFilters, retry, audioOnly: isAudio, nonstopOnly: isNonstop }} />
             : home ? null : loading ? <TrackSkeleton layout={layout} />
-            : tracks.length === 0 ? ((personal || ((isAudio || isNonstop) && !filtered)) ? null : <CatalogueNotice {...{ filtered, query, clear, retry, audioOnly: isAudio, nonstopOnly: isNonstop }} />) : <>
+            : tracks.length === 0 ? ((personal || more || ((isAudio || isNonstop) && !filtered)) ? null : <CatalogueNotice {...{ filtered, query, clear: clearAllFilters, retry, audioOnly: isAudio, nonstopOnly: isNonstop }} />) :
               <div className="vd-tracks" role="list" aria-label={isNonstop ? 'Published nonstop mixes over 15 minutes' : isAudio ? 'Published audio-only music tracks' : 'Published music tracks'}>
                 {tracks.map(track => <TrackCard key={track.id} track={track} personal={personal}
                   current={track.id === currentId}
@@ -508,15 +529,15 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
                   inQueue={inQueue.has(track.id)} onPlay={onPlay}
                   canQueue={!pair && String(room?.host_id) === String(uid) && availableUses(flags, track).includes('listen')}
                   room={room} roomBusy={roomBusy} />)}
-              </div>
-              {!personal && more && <div className="vd-more">
-                {appendError && <p role="alert">{appendError}</p>}
-                <button type="button" disabled={pending || searching} onClick={loadMore}>
-                  {pending && <Loader2 size={15} className="jdlx-vibe-spin" />}
-                  {pending ? 'Loading more…' : appendError ? 'Try again' : 'Load more tracks'}
-                </button>
               </div>}
-            </>}
+          {showLoadMore && <div ref={loadMoreSentinelRef} className="vd-more">
+            {!tracks.length && !appendError && <p role="status">No playable matches on this page. More tracks are available.</p>}
+            {appendError && <p role="alert">{appendError}</p>}
+            <button type="button" disabled={pending || searching} onClick={loadMore}>
+              {pending && <Loader2 size={15} className="jdlx-vibe-spin" />}
+              {pending ? 'Loading more…' : appendError ? 'Try again' : 'Load more tracks'}
+            </button>
+          </div>}
         </main>
       </div>
     </div>

@@ -936,6 +936,27 @@
 .jdlx-vibe-seek-wrap {
   width: 100%;
 }
+/* Reserve a clear dance stage directly above the progress bar when JDLX Buddy
+ * is active on the player sheet so title/artist stay readable and controls fit. */
+.jdlx-vibe-sheet[data-buddy-seek-stage="true"] .jdlx-vibe-sheet-body {
+  padding-top: 10px;
+}
+.jdlx-vibe-sheet[data-buddy-seek-stage="true"] .jdlx-vibe-player-panel {
+  gap: 8px;
+}
+.jdlx-vibe-sheet[data-buddy-seek-stage="true"] .jdlx-vibe-seek-wrap {
+  padding-top: 34px;
+}
+@media (max-width: 767px) {
+  .jdlx-vibe-sheet[data-buddy-seek-stage="true"] .jdlx-vibe-seek-wrap {
+    padding-top: 28px;
+  }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  .jdlx-vibe-sheet[data-buddy-seek-stage="true"] .jdlx-vibe-seek-wrap {
+    padding-top: 24px;
+  }
+}
 
 .jdlx-vibe-seek {
   width: 100%;
@@ -1000,11 +1021,17 @@
 /* Queue Tab */
 .jdlx-vibe-queue-body {
   padding: 0.75rem 1rem 0.5rem;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .jdlx-vibe-queue-header {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
   align-items: center;
   justify-content: space-between;
   font-size: 0.78rem;
@@ -1028,6 +1055,9 @@
 
 .jdlx-vibe-queue-list {
   list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   margin: 0;
   padding: 0;
   display: flex;
@@ -1259,9 +1289,7 @@
 .jdlx-vibe-sheet-backdrop .jdlx-vibe-queue-body {
   width: min(100%, 780px);
   margin-inline: auto;
-  overscroll-behavior: contain;
   padding: 12px 16px 10px;
-  scrollbar-width: thin;
   scrollbar-color: rgb(148 163 184 / 28%) transparent;
 }
 .jdlx-vibe-sheet-backdrop .jdlx-vibe-hero-wrap {
@@ -1538,6 +1566,22 @@
   color: var(--vd-gold);
   border-color: var(--vd-gold-line);
   background: var(--vd-gold-soft);
+}
+.jdlx-vibe-pip-options {
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: start;
+  color: var(--vd-secondary);
+  background: var(--vd-hover);
+  border-radius: 14px;
+  padding: 12px 14px 4px;
+}
+.jdlx-vibe-pip-options a {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  font-weight: 700;
+  color: var(--vd-gold);
 }
 @media (prefers-reduced-motion: reduce) {
   .jdlx-vibe-sheet-backdrop .jdlx-vibe-hero-wrap .jdlx-vibe-art,

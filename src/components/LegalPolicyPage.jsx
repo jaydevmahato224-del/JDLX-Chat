@@ -27,6 +27,7 @@ export default function LegalPolicyPage({
   acceptToastMessage,
   idleButtonLabel,
   scrollHint,
+  onReturnToSignup,
 }) {
   const navigate = useNavigate()
   const location = useLocation()
@@ -139,6 +140,7 @@ export default function LegalPolicyPage({
   }, [contentLoaded, policyContent, updateScrollState])
 
   const handleBack = () => {
+    if (onReturnToSignup) return onReturnToSignup()
     if (submittingRef.current || isContinuing) return
     if (window.history.length > 1) {
       navigate(-1)
@@ -235,6 +237,11 @@ export default function LegalPolicyPage({
             </div>
           )}
 
+          {onReturnToSignup ? (
+            <button type="button" className="ui-btn ui-btn-primary mt-5 w-full" onClick={onReturnToSignup}>
+              Back to registration
+            </button>
+          ) : <>
           {contentLoaded && (
             <div className={`mt-6 flex items-start gap-3 border-t pt-4 ${isLight ? 'border-slate-200' : 'border-white/[0.07]'}`}>
               <input
@@ -319,6 +326,7 @@ export default function LegalPolicyPage({
               About {chatBrandName}
             </Link>
           </div>
+          </>}
         </main>
       </div>
     </div>

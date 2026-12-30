@@ -74,6 +74,8 @@ export async function fetchVibeTracks({
   use,
   ids,
   recommend,
+  mix,
+  discovery = false,
   lyrics,
   providers,
   minDurationMs,
@@ -89,6 +91,10 @@ export async function fetchVibeTracks({
   if (use) params.set('use', use)
   if (lyrics) params.set('lyrics', '1')
   if (recommend) params.set('recommend', recommend)
+  if (discovery) params.set('discovery', '1')
+  if (Array.isArray(mix)) {
+    for (const term of mix.slice(0, 6)) params.append('mix', term)
+  }
   if (providers) params.set('providers', Array.isArray(providers) ? providers.join(',') : String(providers))
   if (typeof minDurationMs === 'number' && Number.isFinite(minDurationMs) && minDurationMs >= 0) {
     params.set('min_duration_ms', String(Math.round(minDurationMs)))
@@ -127,10 +133,12 @@ export async function fetchVibeTracks({
     throw err
   }
   const rawTracks = Array.isArray(payload?.data?.tracks) ? payload.data.tracks : []
+  const pageLimit = Number(payload?.data?.limit || limit)
   return {
     tracks: rawTracks.map(normalizeVibeTrack).filter(Boolean),
     page: Number(payload?.data?.page || page),
-    limit: Number(payload?.data?.limit || limit),
+    limit: pageLimit,
+    more: rawTracks.length >= pageLimit && page < 200,
   }
 }
 

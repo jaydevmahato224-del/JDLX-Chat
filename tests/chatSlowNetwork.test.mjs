@@ -145,6 +145,22 @@ test('a delayed poll and an old room socket cannot overwrite current typing, inc
   assert.equal(store.getState().peerTyping, false)
 })
 
+test('inbox errors are safe to render and a stale request cannot overwrite a new session', async t => {
+  const { store, conv } = await setup(t)
+  const refresh = store.getInitialState().fetchConversations
+  globalThis.fetch = async () => Response.json({ success: false, error: { type: 'unavailable' } }, { status: 503 })
+  await refresh()
+  assert.equal(store.getState().conversationsError, 'Could not load your chats')
+  assert.deepEqual(store.getState().conversations, [conv])
+  const stale = Promise.withResolvers()
+  globalThis.fetch = async () => stale.promise
+  const pending = refresh()
+  store.setState({ chatToken: 'replacement', conversationsError: null, conversationsLoading: false })
+  stale.resolve(Response.json({ success: false, message: 'Old error' }, { status: 503 }))
+  await pending
+  assert.equal(store.getState().conversationsError, null)
+})
+
 test('a privacy tap keeps the desktop inbox unselected through a pending refresh until a manual selection', async t => {
   const { store, conv } = await setup(t)
   window.matchMedia = () => ({ matches: true })
@@ -219,6 +235,87 @@ async function setupUpload(t) {
   }
   return { ...fixture, chat, other, photo, open, startRealtime }
 }
+
+test('opening another room drops old errors, and an edit cannot target a previous room', async t => {
+  const { store, chat, conv, other } = await setupUpload(t)
+  const previous = { id: 30, user_id: 7, room_id: conv.id, message_type: 'text' }
+  store.setState({ messages: [previous], messagesError: 'Old failure', fetchRoomMessages: async () => [] })
+  await chat.selectConversation(other)
+  assert.equal(store.getState().messagesError, null)
+  let patches = 0
+  globalThis.fetch = async (_, init) => {
+    if (init?.method === 'PATCH') patches++
+    return success([])
+  }
+  assert.equal(await chat.editMessage(previous.id, 'test'), false)
+  store.setState({ messages: [previous] })
+  assert.equal(await chat.editMessage(previous.id, 'test'), false)
+  assert.equal(patches, 0)
+  store.setState({ messagesError: 'Old failure', messagesLoading: true, messagesHasMore: true })
+  await chat.selectConversation({ id: 'jdlx-team', room_type: 'team_updates' })
+  assert.equal(store.getState().messagesError, null)
+  assert.equal(store.getState().messagesLoading, false)
+  assert.equal(store.getState().messagesHasMore, false)
+})
+
+test('identical replies to different messages stay distinct, but a double submit sends only once', async t => {
+  const { chat, store, conv } = await setupUpload(t)
+  const sent = []
+  const gate = Promise.withResolvers()
+  globalThis.fetch = async (url, init) => {
+    if (!url.endsWith('/messages') || init.method !== 'POST') return success([])
+    const body = JSON.parse(init.body)
+    sent.push(body)
+    await gate.promise
+    return success([{ ...body, id: body.reply_to_id + 10, room_id: conv.id, user_id: 7 }])
+  }
+  const first = chat.sendRoomMessage(conv.id, 'yes', null, 'text', 101)
+  const second = chat.sendRoomMessage(conv.id, 'yes', null, 'text', 102)
+  const duplicate = await chat.sendRoomMessage(conv.id, 'yes', null, 'text', '101')
+  const pending = store.getState().messages.map(m => m.reply_to_id)
+  gate.resolve()
+  await Promise.all([first, second])
+  assert.equal(duplicate.deduped, true)
+  assert.deepEqual(pending, [101, 102])
+  assert.deepEqual(sent.map(m => m.reply_to_id).sort(), [101, 102])
+  assert.equal(new Set(sent.map(m => m.client_message_id)).size, 2)
+  assert.deepEqual(store.getState().pendingSendByRoom, {})
+})
+
+test('a failed text survives a room switch and retries only for the original reply target', async t => {
+  const { chat, store, conv, other, open } = await setupUpload(t)
+  const sent = []
+  const gate = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  globalThis.fetch = async (url, init) => {
+    if (!url.endsWith('/messages') || init.method !== 'POST') return success([])
+    const body = JSON.parse(init.body)
+    sent.push(body)
+    if (sent.length === 1) {
+      started.resolve()
+      await gate.promise
+      return Response.json({ success: false, message: 'Denied' }, { status: 403 })
+    }
+    return success([{ ...body, id: 150 + sent.length, room_id: conv.id, user_id: 7 }])
+  }
+  const first = chat.sendRoomMessage(conv.id, 'same reply', null, 'text', 101)
+  await started.promise
+  await open(other)
+  gate.resolve()
+  assert.equal((await first).success, false)
+  assert.deepEqual(store.getState().messages, [])
+  assert.equal(Object.values(store.getState().pendingSendByRoom[conv.id])[0].kind, 'failed')
+  const [failed] = await open(conv)
+  assert.equal(failed._failed, true)
+  assert.equal(failed.reply_to_id, 101)
+  assert.doesNotMatch(JSON.stringify([...localStorage._map]), /same reply/)
+  await chat.sendRoomMessage(conv.id, failed.message, null, 'text', 102)
+  assert.notEqual(sent[0].client_message_id, sent[1].client_message_id)
+  assert.equal(store.getState().messages.some(m => m.id === failed.id && m._failed), true)
+  await chat.sendRoomMessage(conv.id, failed.message, null, 'text', failed.reply_to_id)
+  assert.equal(sent[0].client_message_id, sent[2].client_message_id)
+  assert.deepEqual(store.getState().pendingSendByRoom, {})
+})
 
 test('an upload survives reselecting the room, background progress, failure and manual cancellation', async t => {
   const { store, chat, conv, other, photo, open } = await setupUpload(t)
@@ -310,7 +407,7 @@ test('retry after a background send failure reuses the uploaded file, encrypted 
 })
 
 test('room history with a renewed file signature confirms a pending upload only once', async t => {
-  const { chat, conv, other, photo, open } = await setupUpload(t)
+  const { store, chat, conv, other, photo, open } = await setupUpload(t)
   chat.addOptimisticMediaMessage(photo)
   await open(other)
   chat.updateMessageUploadState(photo.id, {
@@ -322,6 +419,7 @@ test('room history with a renewed file signature confirms a pending upload only 
   }
   globalThis.fetch = async url => success(url.includes('/rooms/12/messages?') ? [row] : [])
   assert.deepEqual((await open(conv)).map(m => m.id), [124])
+  assert.deepEqual(store.getState().pendingSendByRoom, {})
   await open(other)
   assert.deepEqual((await open(conv)).map(m => m.id), [124])
 })
@@ -390,6 +488,7 @@ test('locked chats hide uploads until unlock and a different account cannot reco
   assert.equal((await open(conv))[0]?._uploadProgress, 91)
   store.setState({ initRealtimeAuth: async () => {} })
   chat.setChatAuth('another-session', { id: 8 })
+  assert.deepEqual(store.getState().pendingSendByRoom, {})
   assert.deepEqual(await open(conv), [])
   chat.setChatAuth('fresh-session', { id: 7 })
   assert.deepEqual(await open(conv), [])

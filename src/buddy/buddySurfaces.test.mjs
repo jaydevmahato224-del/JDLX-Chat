@@ -11,18 +11,27 @@ import {
   computeSurfacePerchSeat,
   computeTargetAwareTooltip,
   computeTargetHighlightBox,
+  computeVibeSeekSeat,
   computeVibeSheetSeat,
+  computeYouTubePopupSeat,
+  doesBoxOverlapRect,
   findDropSurfacePerch,
+  findDropYouTubePopupPerch,
   findHintTarget,
   findProfileDropSpot,
   findVibeSheetDropSpot,
   getProfileSurfaceLinePool,
   getVibeSheetLinePool,
+  getYouTubePopupObstacle,
   isSearchInputElement,
+  isVibeSeekBarVisible,
   pickAutonomousSurface,
+  pickClearRoamX,
+  readSeekBarProgress,
   resolveProfileFieldFocus,
 } from './buddySurfaces.js'
 import { BUDDY_REACTIONS } from './buddyManifest.js'
+import { findDropBubblePerch, pickChatBubblePerch, pickTypingComposerAntic } from './buddyEngine.js'
 
 function mockEl({
   tagName = 'DIV',
@@ -409,8 +418,174 @@ test('computeVibeSheetSeat and findVibeSheetDropSpot keep Buddy clear of control
   assert.equal(onRim?.feature, 'vibe_player_sheet')
   assert.equal(onRim?.y, sheetRect.top - 56 + 8)
 
-  for (const [feature, playing] of [['vibe_player_sheet', true], ['vibe_player_sheet', false], ['vibe_player_art', true], ['vibe_player_queue_hdr', true]]) {
+  for (const [feature, playing] of [['vibe_player_sheet', true], ['vibe_player_sheet', false], ['vibe_player_art', true], ['vibe_player_queue_hdr', true], ['vibe_player_seek', true], ['vibe_player_seek', false]]) {
     const pool = getVibeSheetLinePool(feature, playing)
     assert.ok(Array.isArray(BUDDY_REACTIONS[pool]) && BUDDY_REACTIONS[pool].length > 0, `Missing pool ${pool}`)
   }
+})
+
+test('progress-bar perch tracks live playback position, respects visibility, and clips at scroll header', () => {
+  const viewport = { left: 0, top: 0, w: 1280, h: 720 }
+  const seekRect = { left: 395, right: 885, top: 580, bottom: 602, width: 490, height: 22 }
+
+  // Progress reader handles numeric range attributes, CSS fallback, and clamps cleanly
+  assert.equal(readSeekBarProgress({ min: '0', max: '185', value: '45' }), 45 / 185)
+  assert.equal(readSeekBarProgress({ min: '0', max: '185', value: '999' }), 1)
+  assert.equal(readSeekBarProgress({ min: '0', max: '0', value: '0', style: { getPropertyValue: () => '42.5%' } }), 0.425)
+  assert.equal(readSeekBarProgress({ min: '0', max: '1', value: '0' }), 0)
+
+  // At 0%, Buddy sits cleanly on left edge of progress bar; at 100%, right edge
+  const atStart = computeVibeSeekSeat(seekRect, { progress: 0, viewport, spriteSize: 56 })
+  const atQuarter = computeVibeSeekSeat(seekRect, { progress: 45 / 185, viewport, spriteSize: 56 })
+  const atEnd = computeVibeSeekSeat(seekRect, { progress: 1, viewport, spriteSize: 56 })
+  assert.equal(atStart.anchorMode, 'vibe_player_seek')
+  assert.equal(atStart.x, seekRect.left)
+  assert.ok(atQuarter.x > atStart.x && atQuarter.x < atEnd.x)
+  assert.equal(atEnd.x, seekRect.right - 56)
+
+  // Buddy's feet sit directly above the centered 14px yellow thumb (trackCenterY - 7)
+  const expectedY = Math.round((seekRect.top + seekRect.height / 2) - 7 - 56 * 0.905)
+  assert.equal(atQuarter.y, expectedY)
+  assert.equal(atQuarter.clipTopPx, 0)
+
+  // When scrolled near the top of the sheet body, clipTopPx trims Buddy cleanly behind the tab bar
+  const scrolledSeat = computeVibeSeekSeat(
+    { ...seekRect, top: 380, bottom: 402 },
+    { progress: 0.5, viewport, bounds: { left: 0, right: 1280, top: 360, bottom: 720 }, spriteSize: 56 }
+  )
+  assert.ok(scrolledSeat.clipTopPx > 0)
+
+  // Visibility check rejects hidden Queue-tab seek bar, disconnected node, and scrolled-away bar
+  const visibleSeek = mockEl({
+    tagName: 'INPUT',
+    attrs: { 'data-buddy-surface': 'vibe_player_seek', min: '0', max: '185', value: '45' },
+    rect: seekRect,
+  })
+  const hiddenQueueSeek = mockEl({
+    tagName: 'INPUT',
+    attrs: { 'data-buddy-surface': 'vibe_player_seek', min: '0', max: '185', value: '45' },
+    rect: seekRect,
+    closestMap: { '[hidden]': {} },
+  })
+  const scrolledOutSeek = mockEl({
+    tagName: 'INPUT',
+    attrs: { 'data-buddy-surface': 'vibe_player_seek', min: '0', max: '185', value: '45' },
+    rect: { ...seekRect, top: -40, bottom: -18 },
+  })
+  assert.equal(isVibeSeekBarVisible(visibleSeek, viewport, 720), true)
+  assert.equal(isVibeSeekBarVisible(hiddenQueueSeek, viewport, 720), false)
+  assert.equal(isVibeSeekBarVisible(scrolledOutSeek, viewport, 720), false)
+  assert.equal(isVibeSeekBarVisible({ ...visibleSeek, isConnected: false }, viewport, 720), false)
+
+  // Drop spot prefers visible progress bar and ignores it while hidden
+  const sheetRect = { left: 0, right: 1280, top: 300, bottom: 720, width: 1280, height: 420 }
+  const makeDoc = (seekEl) => {
+    const sheetEl = {
+      ...mockEl({
+        attrs: { 'data-buddy-player-sheet': 'true', 'data-buddy-surface': 'vibe_player_sheet' },
+        rect: sheetRect,
+      }),
+      querySelectorAll: (sel) => (sel === '[data-buddy-surface]' ? [seekEl] : []),
+    }
+    return {
+      querySelector: (sel) => (sel === '[data-buddy-player-sheet="true"]' ? sheetEl : null),
+    }
+  }
+  const onSeek = findVibeSheetDropSpot({ doc: makeDoc(visibleSeek), dropX: 500, dropY: 540, viewport, spriteSize: 56 })
+  assert.equal(onSeek?.feature, 'vibe_player_seek')
+  assert.equal(onSeek?.x, atQuarter.x)
+  assert.equal(onSeek?.y, atQuarter.y)
+  assert.equal(findVibeSheetDropSpot({ doc: makeDoc(hiddenQueueSeek), dropX: 500, dropY: 540, viewport, spriteSize: 56 }), null)
+})
+
+test('YouTube popup player is recognized as an obstacle and perchable card across chat and Vibe', () => {
+  const viewport = { left: 0, top: 0, w: 1280, h: 720 }
+  const frameRect = { left: 904, top: 416, right: 1264, bottom: 618, width: 360, height: 202 }
+  const hostRect = { left: 904, top: 402, right: 1264, bottom: 632, width: 360, height: 230 }
+  const expandedHostRect = { left: 904, top: 365, right: 1264, bottom: 632, width: 360, height: 267 }
+
+  const makeYtDoc = ({ mode = 'floating', surface = 'legacy', chrome = 'hidden', rect = hostRect, frame = frameRect, barHeight = 0 } = {}) => {
+    const frameEl = mockEl({ rect: frame })
+    const barEl = mockEl({ rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.top + barHeight, width: rect.width, height: barHeight } })
+    const hostEl = {
+      ...mockEl({
+        attrs: { 'data-mode': mode, 'data-surface': surface, 'data-chrome': chrome },
+        dataset: { mode, surface, chrome },
+        rect,
+      }),
+      querySelector: (sel) => {
+        if (sel === '.jdlx-yt-frame-wrap') return frameEl
+        if (sel === '.jdlx-yt-bar-collapse') return barEl
+        return null
+      },
+    }
+    return {
+      hostEl,
+      querySelector: (sel) => (sel === '.jdlx-yt-host' ? hostEl : null),
+      querySelectorAll: () => [],
+    }
+  }
+
+  // Collapsed chrome: feet perch right on top of frameRect (zero iframe occlusion, grabber pill clear)
+  const collapsedDoc = makeYtDoc()
+  const obstacle = getYouTubePopupObstacle(collapsedDoc, viewport, 650)
+  assert.ok(obstacle)
+  assert.equal(obstacle.hasVisibleBar, false)
+  assert.equal(obstacle.anchorTop, frameRect.top)
+  const topSeat = computeYouTubePopupSeat(obstacle, { viewport, roomBottom: 650, spriteSize: 56, currentX: 1200 })
+  assert.equal(topSeat.anchorMode, 'top')
+  assert.equal(topSeat.y, Math.round(frameRect.top - Math.round(56 * 0.905)))
+  assert.ok(topSeat.x >= obstacle.grabberCenterX + 32 || topSeat.x + 56 <= obstacle.grabberCenterX - 32)
+  assert.equal(doesBoxOverlapRect({ left: topSeat.x, top: topSeat.y, right: topSeat.x + 56, bottom: topSeat.y + 56 }, frameRect, -6), false)
+
+  // Expanded controls bar: Buddy moves cleanly ABOVE the expanded bar
+  const expandedObs = getYouTubePopupObstacle(makeYtDoc({ chrome: 'visible', rect: expandedHostRect, barHeight: 37 }), viewport, 650)
+  assert.equal(expandedObs.hasVisibleBar, true)
+  const expandedSeat = computeYouTubePopupSeat(expandedObs, { viewport, roomBottom: 650, spriteSize: 56 })
+  assert.equal(expandedSeat.y, Math.round(expandedHostRect.top - Math.round(56 * 0.905)))
+
+  // Dragged near top edge: falls back beside the popup instead of clipping off-screen or hiding behind video
+  const topEdgeObs = getYouTubePopupObstacle(
+    makeYtDoc({ rect: { left: 904, top: 4, right: 1264, bottom: 234, width: 360, height: 230 }, frame: { left: 904, top: 18, right: 1264, bottom: 220, width: 360, height: 202 } }),
+    viewport,
+    650
+  )
+  const besideSeat = computeYouTubePopupSeat(topEdgeObs, { viewport, roomBottom: 650, spriteSize: 56 })
+  assert.equal(besideSeat.anchorMode, 'beside_left')
+  assert.ok(besideSeat.x + 56 <= 904)
+
+  // Fullscreen mode is ignored (managed by fullscreen theater z-layer)
+  assert.equal(getYouTubePopupObstacle(makeYtDoc({ mode: 'fullscreen' }), viewport, 650), null)
+
+  // Manual drop onto popup rim snaps to yt_popup
+  const drop = findDropYouTubePopupPerch(collapsedDoc, { dropX: 1180, dropY: 372, viewport, roomBottom: 650, spriteSize: 56 })
+  assert.equal(drop?.feature, 'yt_popup')
+  assert.equal(drop?.seat.anchorMode, 'top')
+
+  // Roam destination, bubble perch, bubble drop, and typing antic all avoid the popup rect
+  const safeX = pickClearRoamX({ minX: 400, maxX: 1220, floorY: 586, spriteSize: 56, obstacleRect: frameRect, preferredX: 1180 })
+  assert.ok(safeX != null && safeX + 56 <= frameRect.left - 8)
+
+  const containerRect = { left: 390, top: 120, right: 1270, bottom: 650, width: 880, height: 530 }
+  const blockedBubble = { id: 'b1', side: 'right', rect: { left: 980, top: 520, right: 1240, bottom: 580, width: 260, height: 60 } }
+  const clearBubble = { id: 'b2', side: 'left', rect: { left: 420, top: 480, right: 640, bottom: 540, width: 220, height: 60 } }
+  assert.equal(
+    pickChatBubblePerch({ bubbles: [blockedBubble, clearBubble], containerRect, viewportW: 1280, spriteSize: 56, obstacles: [frameRect], rand: () => 0.1 })?.id,
+    'b2'
+  )
+  assert.equal(
+    findDropBubblePerch({ bubbles: [blockedBubble], containerRect, dropX: 1160, dropY: 472, viewportW: 1280, spriteSize: 56, obstacles: [frameRect] }),
+    null
+  )
+  const typing = pickTypingComposerAntic({
+    composerRect: { left: 390, top: 654, right: 1270, bottom: 710, width: 880, height: 56 },
+    roomBottom: 650,
+    viewportW: 1280,
+    spriteSize: 56,
+    obstacles: [frameRect],
+    triggerChance: 1,
+    rand: () => 0.95,
+  })
+  assert.ok(typing && typing.x + 56 <= frameRect.left)
+  assert.ok(Array.isArray(BUDDY_REACTIONS.yt_popup_perch) && BUDDY_REACTIONS.yt_popup_perch.length > 0)
 })

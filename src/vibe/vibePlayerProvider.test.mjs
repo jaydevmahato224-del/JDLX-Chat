@@ -169,6 +169,117 @@ function makeHarness() {
   }
 }
 
+test('desktop PiP keeps one authorized iframe, position, play identity, mute and queue across transfers', async t => {
+  const { ctrl, adapters, streamCalls } = makeHarness()
+  t.after(() => ctrl.destroy())
+  const home = {}, pip = {}
+  ctrl.setYouTubeContainer(home)
+  await ctrl.playTrack(YT_TRACK, [YT_TRACK, YT_TRACK_2])
+  adapters[0].emit('playing')
+  adapters[0].setTime(42)
+  ctrl.setStreamMuted(true)
+  ctrl.setVideoQuality('medium')
+  const before = ctrl.getState()
+  assert.equal(ctrl.transferYouTubeContainer(home, pip), true)
+  assert.equal(adapters[0].destroyed, true)
+  assert.equal(adapters[1].container, pip)
+  assert.equal(adapters[1].muted, true)
+  assert.deepEqual(adapters[1].calls.at(-1), ['load', YT_ID, { startSeconds: 42, autoplay: true }])
+  adapters[0].emit('ended')
+  adapters[1].emit('playing')
+  adapters[1].setTime(63)
+  ctrl.pause()
+  assert.equal(ctrl.transferYouTubeContainer(pip, home, { returning: true }), true)
+  assert.equal(ctrl.transferYouTubeContainer(pip, home), false)
+  assert.equal(adapters[1].destroyed, true)
+  assert.deepEqual(adapters[2].calls.at(-1), ['load', YT_ID, { startSeconds: 63, autoplay: false }])
+  assert.equal(ctrl.getState().status, 'paused')
+  assert.equal(ctrl.getState().queue, before.queue)
+  assert.equal(ctrl.getState().playSession, before.playSession)
+  assert.equal(ctrl.getState().effectiveQuality, 'medium')
+  assert.equal(streamCalls.length, 1)
+})
+
+test('closing PiP during next track authorization mounts only the new video in the main tab', async t => {
+  const { ctrl, adapters } = makeHarness()
+  t.after(() => ctrl.destroy())
+  const home = {}, pip = {}
+  ctrl.setYouTubeContainer(pip)
+  await ctrl.playTrack(YT_TRACK)
+  adapters[0].emit('playing')
+  const next = ctrl.playTrack(YT_TRACK_2)
+  ctrl.transferYouTubeContainer(pip, home, { returning: true })
+  await next
+  assert.equal(adapters[1].container, home)
+  assert.equal(adapters[1].calls.at(-1)[1], YT_ID_2)
+})
+
+test('a paused iframe keeps its video surface but a restored queue needs the regular mini player', async t => {
+  const h = makeHarness()
+  t.after(() => h.ctrl.destroy())
+  h.ctrl.setYouTubeContainer({ id: 'yt-host' })
+  const starting = h.ctrl.playTrack(YT_TRACK)
+  assert.equal(h.ctrl.usesVideoSurface(), true)
+  await starting
+  h.ctrl.pause()
+  assert.equal(h.ctrl.usesVideoSurface(), true)
+  h.ctrl.setRoom({ id: 'shared' })
+  h.ctrl.setRoom(null)
+  assert.equal(h.ctrl.getState().currentTrack.id, YT_TRACK.id)
+  assert.equal(h.ctrl.getState().status, 'paused')
+  assert.equal(h.ctrl.usesVideoSurface(), false)
+  assert.equal(h.streamCalls.length, 1)
+  await h.ctrl.togglePlayPause()
+  assert.equal(h.ctrl.usesVideoSurface(), true)
+  assert.equal(h.streamCalls.length, 2)
+})
+
+test('pausing a slow YouTube switch cannot resume or advance the previous video', async t => {
+  const h = makeHarness()
+  t.after(() => h.ctrl.destroy())
+  h.ctrl.setYouTubeContainer({ id: 'yt-host' })
+  const queue = [YT_TRACK, YT_TRACK_2, B2_TRACK]
+  await h.ctrl.playTrack(YT_TRACK, queue)
+  const adapter = h.adapters[0]
+  adapter.emit('playing')
+  adapter.setTime(89)
+  const switching = h.ctrl.playTrack(YT_TRACK_2, queue)
+  assert.equal(adapter.calls.at(-1)[0], 'pause')
+  adapter.emit('paused', { videoId: YT_ID })
+  adapter.emit('ended', { videoId: YT_ID })
+  assert.equal(h.ctrl.getState().currentTrack, YT_TRACK_2)
+  assert.equal(h.ctrl.getState().currentTime, 0)
+  h.ctrl.pause()
+  await switching
+  await h.ctrl.seekTo(14)
+  assert.equal(h.ctrl.getState().status, 'paused')
+  await h.ctrl.togglePlayPause()
+  assert.equal(h.getAdaptersCreated(), 1)
+  assert.deepEqual(adapter.calls.at(-1), ['load', YT_ID_2, { startSeconds: 14, autoplay: true }])
+  adapter.emit('playing', { videoId: YT_ID_2 })
+  adapter.emit('ended', { videoId: YT_ID })
+  assert.equal(h.ctrl.getState().currentTrack, YT_TRACK_2)
+  assert.equal(h.ctrl.getState().status, 'playing')
+})
+
+test('seeking after the last video ends waits for Play before resuming at the requested position', async t => {
+  const h = makeHarness()
+  t.after(() => h.ctrl.destroy())
+  h.ctrl.setYouTubeContainer({ id: 'yt-host' })
+  await h.ctrl.playTrack(YT_TRACK)
+  const adapter = h.adapters[0]
+  adapter.emit('playing')
+  adapter.getState = () => 'ended'
+  adapter.emit('ended')
+  const count = adapter.calls.length
+  await h.ctrl.seekTo(32)
+  assert.equal(adapter.calls.length, count)
+  assert.equal(h.ctrl.getState().currentTime, 32)
+  assert.equal(h.ctrl.getState().status, 'paused')
+  await h.ctrl.togglePlayPause()
+  assert.deepEqual(adapter.calls.at(-1), ['load', YT_ID, { startSeconds: 32, autoplay: true }])
+})
+
 test('provider switching prevents simultaneous audio, avoids duplicate iframes, and preserves B2', async () => {
   const h = makeHarness()
   const container = { id: 'yt-host' }
@@ -487,7 +598,12 @@ test('VibeYouTubeHost stays null for B2/suspended and keeps >=200x200 visible vi
   const ytSheetHost = renderComponent(mod.Host, {})
   assert.match(ytSheetHost, /data-mode="sheet"/)
   assert.doesNotMatch(ytSheetHost, /Enlarge YouTube player/)
-  assert.match(renderComponent(mod.Sheet, { isLight: false }), /data-provider="youtube"/)
+  assert.doesNotMatch(ytSheetHost, /class="jdlx-yt-bar"|jdlx-yt-resize-footer/)
+  assert.match(ytSheetHost, /class="jdlx-yt-frame-wrap"><div class="jdlx-yt-mount"/)
+  const videoSheet = renderComponent(mod.Sheet, { isLight: false })
+  assert.match(videoSheet, /data-provider="youtube"/)
+  assert.match(videoSheet, /class="vd-player-video-tools"/)
+  assert.match(videoSheet, /aria-label="Minimize player"/)
 
   // Room mode only engages for a YouTube Vibe Together room (not a B2 room).
   mod.useSocial.setState({
@@ -526,7 +642,8 @@ test('VibeYouTubeHost stays null for B2/suspended and keeps >=200x200 visible vi
   }
   assert.match(css, /--yt-glow:/)
   assert.match(css, /box-sizing:\s*border-box/)
-  assert.match(css, /272px/)
+  assert.match(css, /padding-top:\s*calc\(env\(safe-area-inset-top, 0px\) \+ var\(--jdlx-yt-host-height,/)
+  assert.doesNotMatch(css, /max\(\d+px,\s*var\(--jdlx-yt-host-height/)
   assert.match(css, /data-keyboard='true'/)
   assert.match(css, /data-provider='youtube'/)
   assert.match(css, /data-yt-room='true'/)
@@ -693,4 +810,28 @@ test('requestVibeStreamUrl exposes 429 reset time from JSON body and Retry-After
       return true
     }
   )
+})
+
+test('resume selection opens the player at the requested time after fresh authorization for either provider', async t => {
+  for (const track of [YT_TRACK, B2_TRACK]) {
+    const { ctrl, streamCalls, adapters, audio } = makeHarness()
+    t.after(() => ctrl.destroy())
+    ctrl.setYouTubeContainer({})
+    const queue = [YT_TRACK_2, track]
+    await ctrl.openTrack(track, queue, { startSeconds: 47 })
+    assert.equal(streamCalls.length, 1)
+    assert.equal(streamCalls[0].trackId, track.id)
+    assert.equal(ctrl.getState().sheetOpen, true)
+    assert.equal(ctrl.getState().currentIndex, 1)
+    if (track === YT_TRACK) {
+      assert.deepEqual(adapters[0].calls.find(call => call[0] === 'load'),
+        ['load', YT_ID, { startSeconds: 47, autoplay: true }])
+    } else {
+      audio.emit('loadedmetadata')
+      assert.equal(audio.currentTime, 47)
+    }
+    assert.equal(ctrl.getState().currentTime, 47)
+    await ctrl.openTrack(track, queue, { restart: true, startSeconds: 47 })
+    assert.equal(ctrl.getState().currentTime, 0)
+  }
 })

@@ -201,7 +201,12 @@ function clamp(num, min, max) {
 export class YouTubePlayerAdapter {
   constructor({
     container = null,
-    loadApi = () => loadYouTubeIframeApi(),
+    // A Document PiP window has its own postMessage target. Create the
+    // official player in the window that owns its iframe.
+    loadApi = () => loadYouTubeIframeApi({
+      win: container?.ownerDocument?.defaultView,
+      doc: container?.ownerDocument,
+    }),
     createPlayer = defaultCreatePlayer,
     host = YOUTUBE_EMBED_HOST,
     origin = typeof window !== 'undefined' ? window.location?.origin : undefined,
@@ -323,9 +328,10 @@ export class YouTubePlayerAdapter {
       const iframe = this._player?.getIframe?.() || this._container?.querySelector?.('iframe')
       if (!iframe || typeof iframe.getAttribute !== 'function' || typeof iframe.setAttribute !== 'function') return
       const current = String(iframe.getAttribute('allow') || '').trim()
-      if (/\bautoplay\b/i.test(current)) return
-      const required = 'autoplay; encrypted-media; picture-in-picture; fullscreen'
-      iframe.setAttribute('allow', current ? `${required}; ${current}` : required)
+      const present = new Set(current.split(';').map(rule => rule.trim().split(/\s+/)[0]))
+      const missing = ['autoplay', 'encrypted-media', 'picture-in-picture', 'fullscreen']
+        .filter(name => !present.has(name))
+      if (missing.length) iframe.setAttribute('allow', [current, ...missing].filter(Boolean).join('; '))
     } catch { /* ignore unsupported iframe attribute access */ }
   }
 
@@ -336,6 +342,12 @@ export class YouTubePlayerAdapter {
 
   _handleStateChange(event) {
     if (this._destroyed) return
+    // loadVideoById reuses the iframe. A late event from its previous
+    // video must not be relabelled with the newly requested ID.
+    try {
+      const reportedId = event?.target?.getVideoData?.()?.video_id
+      if (reportedId && reportedId !== this._videoId) return
+    } catch { /* video metadata may be unavailable during startup */ }
     const code = event?.data
     if (code !== YT_STATE.PAUSED) this._cancelPendingPause()
     const now = Date.now()
@@ -458,6 +470,7 @@ export class YouTubePlayerAdapter {
 
     const playerVars = {
       ...this._basePlayerVars,
+      controls: 1,
       playsinline: 1,
       rel: 0,
       fs: 1,

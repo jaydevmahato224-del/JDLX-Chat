@@ -15,15 +15,16 @@ test('transient key sync no longer freezes the composer or shows the Refresh key
   // Textarea and text send use the text-specific gate (typing/sending stay
   // available during syncing); attachments/mic keep the stricter gate.
   assert.match(page, /const isTextComposerDisabled = isBlockedConversation \|\| isHardE2eeBlock/)
-  assert.ok((page.match(/disabled=\{isTextComposerDisabled\}/g) || []).length >= 2)
+  assert.ok((page.match(/disabled=\{isTextComposerDisabled(?: \|\| !inputText\.trim\(\))?\}/g) || []).length >= 2)
   assert.match(page, /disabled=\{isComposerSendDisabled\}/)
 })
 
 test('text sent during key sync queues as a pending bubble and flushes through the encrypted send path', () => {
-  assert.match(page, /pendingKeySyncSendsRef/)
+  assert.match(page, /_waitingForKeys: true/)
+  assert.match(page, /const job = getPendingUpload\(waitingForKeys\.id\)/)
   assert.match(page, /addOptimisticMediaMessage\(\{/)
   // Flush effect sends queued entries via the store's normal send path.
-  assert.match(page, /await sendRoomMessage\(next\.roomId, next\.text, null, 'text', next\.replyToId, next\.tempId, next\.clientId, false\)/)
+  assert.match(page, /sendRoomMessage\(msg\.room_id, msg\.message, null, 'text', msg\.reply_to_id, msg\.id, msg\._clientId, false,\s+undefined, msg\.user_id\)/)
   // Hard blocks still fail queued bubbles honestly instead of leaving them pending.
   assert.match(page, /_failReason: e2eeSendBlock\?\.\warning/)
 })

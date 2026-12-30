@@ -128,6 +128,31 @@ def test_chat_registration_and_password_login_flow(client, db):
     assert no_p_res.get_json()['message'] == bad_pw_res.get_json()['message']
 
 
+def test_login_distinguishes_handles_with_digits_from_formatted_phones(client):
+    import chat_routes
+
+    user = {
+        'full_name': 'Sample User', 'username': 'demo_9812345601',
+        'phone': '9812345602', 'password': 'ExamplePass123',
+        'email': 'demo9812345601@example.test',
+    }
+    assert client.post('/api/chat/auth/register', json=user).status_code == 201
+    for identifier, expected_key in (
+        ('@Demo_9812345601', 'user:demo_9812345601'),
+        ('demo_9812345601', 'user:demo_9812345601'),
+        ('+91 98123 45602', 'phone:9812345602'),
+        ('0091-98123-45602', 'phone:9812345602'),
+        ('09812345602', 'phone:9812345602'),
+        (user['email'].upper(), 'email:' + user['email']),
+    ):
+        assert chat_routes._parse_chat_login_identifier(identifier)['acct_key'] == expected_key
+        response = client.post('/api/chat/auth/login', json={
+            'identifier': identifier, 'password': user['password'],
+        })
+        assert response.status_code == 200
+        assert response.get_json()['data']['user']['username'] == user['username']
+
+
 def test_chat_login_recovers_from_transient_turso_stream_failure(client, db, monkeypatch):
     import chat_routes
 

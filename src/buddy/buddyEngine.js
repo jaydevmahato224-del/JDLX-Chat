@@ -125,6 +125,7 @@ export function pickTypingComposerAntic({
   typingLength = 0,
   lastAntic = null,
   triggerChance = 0.58,
+  obstacles = [],
   rand = Math.random,
 } = {}) {
   if (!composerRect || composerRect.width < spriteSize + 44 || composerRect.top < spriteSize + 18) {
@@ -152,6 +153,20 @@ export function pickTypingComposerAntic({
 
   // The peek pose is clipped by the rig itself. Keep its touch target above the input.
   const y = buddyFloorY(Math.min(composerRect.top, roomBottom), spriteSize)
+
+  if (Array.isArray(obstacles) && obstacles.length > 0) {
+    const blockedAt = (candX) => obstacles.some((o) => (
+      o && o.left < candX + spriteSize + 4 && o.right > candX - 4 &&
+      o.top < y + spriteSize + 4 && o.bottom > y - 4
+    ))
+    if (blockedAt(x)) {
+      const candidates = [safeLeft, safeLeft + span * 0.25, safeLeft + span * 0.5, safeLeft + span * 0.75, safeRight]
+        .map((c) => Math.round(Math.max(safeLeft, Math.min(safeRight, c))))
+        .filter((c) => !blockedAt(c))
+      if (candidates.length === 0) return null
+      x = candidates[Math.floor(rand() * candidates.length) % candidates.length]
+    }
+  }
 
   const pose =
     kind === 'composer_funny'
@@ -200,6 +215,7 @@ export function findDropBubblePerch({
   dropY = 0,
   viewportW = 390,
   spriteSize = 34,
+  obstacles = [],
 } = {}) {
   if (!containerRect || !Array.isArray(bubbles) || bubbles.length === 0) return null
   const centerX = dropX + spriteSize / 2
@@ -219,22 +235,30 @@ export function findDropBubblePerch({
     const nearTopOrBody = footY >= r.top - 52 && dropY <= r.bottom + 14
     if (!insideX || !nearTopOrBody) continue
 
+    const clampedX = Math.round(
+      Math.max(
+        containerRect.left + 6,
+        Math.min(
+          Math.min(containerRect.right, viewportW) - spriteSize - 6,
+          Math.max(r.left + 6, Math.min(r.right - spriteSize - 6, dropX))
+        )
+      )
+    )
+    const perchY = Math.round(r.top - spriteSize + 5)
+    if (Array.isArray(obstacles) && obstacles.some((o) => (
+      o && o.left < clampedX + spriteSize + 2 && o.right > clampedX - 2 &&
+      o.top < perchY + spriteSize + 2 && o.bottom > perchY - 2
+    ))) {
+      continue
+    }
+
     const dist = Math.abs(footY - r.top) + Math.abs(centerX - Math.max(r.left, Math.min(r.right, centerX))) * 0.5
     if (dist < bestScore) {
       bestScore = dist
-      const clampedX = Math.round(
-        Math.max(
-          containerRect.left + 6,
-          Math.min(
-            Math.min(containerRect.right, viewportW) - spriteSize - 6,
-            Math.max(r.left + 6, Math.min(r.right - spriteSize - 6, dropX))
-          )
-        )
-      )
       best = {
         id: b.id,
         x: clampedX,
-        y: Math.round(r.top - spriteSize + 5),
+        y: perchY,
         offsetX: clampedX - r.left,
         side: b.side || 'left',
       }
@@ -290,6 +314,7 @@ export function pickChatBubblePerch({
   spriteSize = 32,
   currentBubbleId = null,
   preferNewest = false,
+  obstacles = [],
   rand = Math.random,
 } = {}) {
   if (!containerRect || !Array.isArray(bubbles) || bubbles.length === 0) return null
@@ -319,15 +344,19 @@ export function pickChatBubblePerch({
     )
     const perchY = Math.round(r.top - spriteSize + 5)
 
-    // Ensure no other bubble overlaps the Buddy standing box above this bubble
-    const blocked = bubbles.some((other) => {
+    // Ensure no other bubble or floating overlay (e.g. YouTube popup) overlaps Buddy
+    const blockedByBubble = bubbles.some((other) => {
       if (!other?.rect || other.id === b.id) return false
       const or = other.rect
       const horizOverlap = or.right > perchX + 2 && or.left < perchX + spriteSize - 2
       const vertOverlap = or.bottom > perchY + 4 && or.top < perchY + spriteSize - 4
       return horizOverlap && vertOverlap
     })
-    if (blocked) continue
+    const blockedByObstacle = Array.isArray(obstacles) && obstacles.some((o) => (
+      o && o.right > perchX + 2 && o.left < perchX + spriteSize - 2 &&
+      o.bottom > perchY + 4 && o.top < perchY + spriteSize - 4
+    ))
+    if (blockedByBubble || blockedByObstacle) continue
 
     candidates.push({ id: b.id, x: perchX, y: perchY, side: b.side || 'left', top: r.top })
   }
@@ -378,6 +407,7 @@ export function computeNextHint({
   bypassCooldown = false,
 } = {}) {
   if (!prefs?.enabled || !prefs?.hintsEnabled) return null
+  if (pageMode === 'chat' && signals?.chatInteraction) return null
   if (pageMode === 'quiet') return null
   if (sessionHintCount >= BUDDY_TIMINGS.maxHintsPerSession) return null
   if (!bypassCooldown && lastHintAt > 0 && nowMs - lastHintAt < BUDDY_TIMINGS.hintCooldownMs) {

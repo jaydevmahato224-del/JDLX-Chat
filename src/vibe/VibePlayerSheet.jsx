@@ -10,6 +10,7 @@ import {
   ListMusic,
   Loader2,
   Pause,
+  PictureInPicture2,
   Play,
   Radio,
   RotateCcw,
@@ -24,6 +25,10 @@ import {
   X,
 } from 'lucide-react'
 import VibeArtwork from './VibeArtwork'
+import { DesktopPipButton } from './VibeDesktopPip'
+import { supportsDesktopPip } from './desktopPip'
+import { youtubeHandoffUrl } from './browserPlayback'
+import { isCapacitorNative } from '../config'
 import VibeRelatedSongs from './VibeRelatedSongs'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useSheetSwipeDismiss } from '../hooks/useSheetSwipeDismiss'
@@ -32,8 +37,13 @@ import { formatDisplayArtist } from './vibeHelpers'
 import { formatDurationMs, formatSeconds, getCategoryDisplayLabel } from './vibeApi'
 import { VIBE_PLAYBACK_SPEEDS } from './vibePlayerController'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
+import { registerYouTubeAnchor } from './youtubeLayout'
 
 const SKIP_SECONDS = 15
+
+function registerVideoTools(element) {
+  return registerYouTubeAnchor('sheet-tools', element)
+}
 
 function dismissPlayerSheet() {
   vibePlayer.setSheetOpen(false)
@@ -83,6 +93,8 @@ function SeekBar({ duration, current, durationMs }) {
       <input
         type="range"
         className="jdlx-vibe-seek"
+        data-buddy-seek="true"
+        data-buddy-surface="vibe_player_seek"
         min={0}
         max={duration || 1}
         step={0.5}
@@ -150,6 +162,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
   } = useVibePlayerState()
 
   const [tab, setTab] = useState('player') // player | queue
+  const [pipHelp, setPipHelp] = useState(false)
   const flags = useChatStore((s) => s.featureFlags)
 
   const visible = Boolean(sheetOpen && currentTrack)
@@ -165,16 +178,26 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
     if (!sheetOpen) setTab('player')
   }, [sheetOpen])
 
+  useEffect(() => { setPipHelp(false) }, [sheetOpen, currentTrack?.id])
+
   useEffect(() => {
     dialogRef.current?.querySelector('.jdlx-vibe-sheet-body')?.scrollTo(0, 0)
   }, [currentTrack?.id, dialogRef])
+
+  useLayoutEffect(() => {
+    if (!visible || tab !== 'queue') return
+    const active = dialogRef.current?.querySelector('.jdlx-vibe-queue-item[data-active="true"]')
+    active?.scrollIntoView?.({ block: 'nearest' })
+  }, [visible, tab, currentTrack?.id, dialogRef])
 
   if (!sheetOpen || !currentTrack) return null
 
   const isBusy = status === 'loading' || status === 'buffering' || isRefreshingUrl
   const isPlaying = status === 'playing'
   const isYouTube = currentTrack.playback_provider === 'youtube'
-  const hasVideo = isYouTube && (status !== 'paused' || error || vibePlayer.hasYouTubePlayer())
+  const hasVideo = vibePlayer.usesVideoSurface()
+  const handoffUrl = isYouTube && !offline && !isCapacitorNative() &&
+    !supportsDesktopPip(globalThis.window) && youtubeHandoffUrl(currentTrack, currentTime)
   const safeDuration = duration > 0 ? duration : 0
   const safeCurrent = safeDuration > 0 ? Math.min(safeDuration, Math.max(0, currentTime)) : 0
   const hasPrev = currentIndex > 0 || safeCurrent > 3
@@ -290,7 +313,8 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                 <div className="jdlx-vibe-sheet-meta">
                   <div className="vd-player-tools">
                     {availableUses(flags).length > 0 && <HeartButton id={currentTrack.id} />}
-                    <span className="jdlx-vibe-policy-pill" data-offline={offline} data-kind={isYouTube ? 'video' : 'audio'}>
+                    {hasVideo && <div className="vd-player-video-tools" ref={registerVideoTools} />}
+                    {!hasVideo && <span className="jdlx-vibe-policy-pill" data-offline={offline} data-kind={isYouTube ? 'video' : 'audio'}>
                       {offline ? (
                         <>
                           <WifiOff size={12} strokeWidth={2.1} aria-hidden="true" />
@@ -307,7 +331,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                           <span>Audio · Online only</span>
                         </>
                       )}
-                    </span>
+                    </span>}
                     <TrackMenu track={currentTrack} />
                   </div>
 
@@ -387,7 +411,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                       if (status === 'error') vibePlayer.retryCurrent()
                       else vibePlayer.togglePlayPause()
                     }}
-                    aria-label={isPlaying ? 'Pause' : status === 'error' ? 'Retry' : 'Play'}
+                    aria-label={isPlaying || isBusy ? 'Pause' : status === 'error' ? 'Retry' : 'Play'}
                   >
                     {isBusy ? (
                       <Loader2 size={27} strokeWidth={2.3} className="jdlx-vibe-spin" />
@@ -424,6 +448,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                 </div>
 
                 <div className="jdlx-vibe-utility-row" role="group" aria-label="Playback utilities">
+                  {isPlaying && !currentTrack.social && <DesktopPipButton className="jdlx-vibe-util-pill" label />}
                   <button
                     type="button"
                     className="jdlx-vibe-util-pill"
@@ -463,7 +488,22 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                     <ListEnd size={14} strokeWidth={2.1} aria-hidden="true" />
                     <span>Auto next</span>
                   </button>
+                  {handoffUrl && (
+                    <button type="button" className="jdlx-vibe-util-pill" aria-expanded={pipHelp}
+                      aria-label="Picture-in-picture options" onClick={() => setPipHelp(open => !open)}>
+                      <PictureInPicture2 size={14} aria-hidden="true" /> PiP
+                    </button>
+                  )}
                 </div>
+                {handoffUrl && pipHelp && (
+                  <div className="jdlx-vibe-pip-options">
+                    Tap the video and enter fullscreen using YouTube’s controls. Choose Picture in Picture if available.
+                    Availability depends on your browser and YouTube account.
+                    <a href={handoffUrl} target="_blank" rel="noopener noreferrer" onClick={() => vibePlayer.pause()}>
+                      Open in YouTube at {formatSeconds(currentTime)} ↗
+                    </a>
+                  </div>
+                )}
               </div>
             </div>
             <VibeRelatedSongs track={currentTrack} queue={queue} offline={offline}
@@ -473,9 +513,9 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
           <div className="jdlx-vibe-queue-body" key="queue">
             <div className="jdlx-vibe-queue-header" data-buddy-surface="vibe_player_queue_hdr">
               <div>
-                <span id="jdlx-vibe-queue-title" className="jdlx-vibe-queue-heading">Up next in queue</span>
+                <span id="jdlx-vibe-queue-title" className="jdlx-vibe-queue-heading">Track {currentIndex + 1} of {queue.length}</span>
                 <small className="jdlx-vibe-queue-sub">
-                  {queue.length} {queue.length === 1 ? 'track' : 'tracks'}
+                  {currentIndex + 1 < queue.length ? `${queue.length - currentIndex - 1} up next` : 'End of queue'}
                   {totalQueueMs > 0 ? ` · ${formatDurationMs(totalQueueMs)} total` : ''}
                 </small>
               </div>
@@ -513,6 +553,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                     <button
                       type="button"
                       className="jdlx-vibe-queue-select"
+                      aria-current={isActive ? 'true' : undefined}
                       onClick={() => {
                         vibePlayer.openTrack(item, queue)
                         setTab('player')

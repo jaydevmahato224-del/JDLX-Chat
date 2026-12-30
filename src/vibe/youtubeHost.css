@@ -55,7 +55,6 @@
   --yt-chip-bg: rgba(250, 204, 21, 0.16);
   --yt-chip-ink: #fde047;
   --yt-hover: rgba(255, 255, 255, 0.14);
-  --yt-pill: rgba(255, 255, 255, 0.34);
   --yt-hairline: rgba(255, 255, 255, 0.08);
   box-sizing: border-box;
   position: fixed;
@@ -130,7 +129,6 @@
   --yt-surface-solid: #0b0d11;
   --yt-chip-bg: rgba(250, 204, 21, 0.28);
   --yt-chip-ink: #fde047;
-  --yt-pill: rgba(255, 255, 255, 0.42);
   box-shadow:
     0 22px 44px -18px rgba(15, 23, 42, 0.34),
     0 8px 20px -12px rgba(15, 23, 42, 0.22),
@@ -189,12 +187,6 @@
   to { translate: 0 0; }
 }
 
-/* Keep the video card edges completely borderless with zero black gaps. */
-.jdlx-yt-host[data-chrome='hidden'][data-mode='floating'] .jdlx-yt-frame-wrap,
-.jdlx-yt-host[data-chrome='hidden'][data-mode='dock'][data-surface='vibe'] .jdlx-yt-frame-wrap {
-  border-radius: inherit;
-}
-
 /* Above .mobile-chat-pane (z-index 40) and chat headers (20/30), below VibePage (45) and modals (50+). */
 .jdlx-yt-host[data-mode='dock'][data-surface='room'] {
   z-index: 41;
@@ -208,6 +200,25 @@
   box-shadow:
     0 16px 30px -18px rgba(15, 23, 42, 0.24),
     0 0 24px -14px var(--yt-glow);
+}
+
+/* The video owns the card. The external drag and resize targets sit on the
+ * surrounding chat background, even when the player has keyboard focus. */
+.jdlx-yt-host[data-layout='stacked']:is([data-mode='floating'], [data-mode='dock']):not([data-surface='legacy']) {
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+.jdlx-yt-host[data-mode='floating'],
+.jdlx-yt-host[data-mode='dock'][data-layout='stacked']:is([data-surface='room'], [data-surface='vibe']) {
+  animation: none;
+}
+.jdlx-yt-host[data-mode='floating'] .jdlx-yt-frame-wrap {
+  border-radius: 0 0 16px 16px;
+  box-shadow: 0 10px 26px -10px rgb(0 0 0 / 55%);
+}
+.jdlx-yt-host[data-mode='floating'][data-chrome='hidden'] .jdlx-yt-frame-wrap {
+  border-radius: 16px;
 }
 
 .jdlx-yt-host[data-size='large'][data-surface='legacy'] {
@@ -227,25 +238,29 @@
 
 /* Expanded player mode: elevate SAME DOM container above VibePlayerSheet (z-index 60). */
 .jdlx-yt-host[data-mode='sheet'] {
-  top: max(12px, env(safe-area-inset-top, 0px));
+  top: env(safe-area-inset-top, 0px);
   bottom: auto;
   right: auto;
   left: 50%;
   transform: translateX(-50%);
-  width: min(calc(100vw - 20px), 388px);
-  border-radius: 24px;
+  width: min(100vw, clamp(460px, 68dvh, 720px));
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
   z-index: 65;
 }
 
 /* Listen Together / Vibe Together modal open (z-index 182). */
 .jdlx-yt-host[data-mode='room'] {
-  top: max(12px, env(safe-area-inset-top, 0px));
+  top: env(safe-area-inset-top, 0px);
   bottom: auto;
   right: auto;
   left: 50%;
   transform: translateX(-50%);
-  width: min(calc(100vw - 20px), 368px);
-  border-radius: 24px;
+  width: min(100vw, 460px);
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
   z-index: 190;
 }
 
@@ -538,11 +553,12 @@
   }
 }
 
-/* Offset the sheet backdrops when a YouTube track is active so controls
- * stay visible and tappable beneath the player. */
-.jdlx-vibe-sheet-backdrop[data-provider='youtube'] {
+/* Match the video and any active status message to the pixel. The fallback
+ * is only used before the persistent host has been measured. */
+.jdlx-vibe-sheet-backdrop[data-provider='youtube'],
+.vs-backdrop[data-yt-room='true'] {
   box-sizing: border-box;
-  padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + max(272px, var(--jdlx-yt-host-height, 0px)));
+  padding-top: calc(env(safe-area-inset-top, 0px) + var(--jdlx-yt-host-height, clamp(200px, 56.25vw, 260px)));
   align-items: flex-end;
 }
 
@@ -554,24 +570,16 @@
   min-height: 0;
 }
 
-.vs-backdrop[data-yt-room='true'] {
-  box-sizing: border-box;
-  padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + max(272px, var(--jdlx-yt-host-height, 0px)));
-  align-items: flex-end;
-}
-
 .vs-backdrop[data-yt-room='true'] .vs-sheet {
   max-height: 100%;
 }
 
-/* ── External borderless grabber pill & auto-collapsible chrome bar ──
- * Never overlaps the YouTube iframe. Collapses to a whisper-quiet 16px
- * rounded grabber strip during playback for an iOS-PiP edge-to-edge look. */
+/* Transparent grabber outside the frame. Only the expanded controls paint a background. */
 .jdlx-yt-bar {
   display: flex;
   flex-direction: column;
   width: 100%;
-  background: linear-gradient(180deg, rgba(16, 17, 22, 0.96), #000);
+  container-type: inline-size;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -602,7 +610,8 @@
   width: 36px;
   height: 3.5px;
   border-radius: 999px;
-  background: var(--yt-pill);
+  background: rgb(255 255 255 / 72%);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 28%), 0 1px 4px rgb(0 0 0 / 44%);
   transition: width 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
 }
 
@@ -623,12 +632,19 @@
   min-height: 0;
 }
 
+.jdlx-yt-host .jdlx-yt-bar-collapse-inner {
+  background: linear-gradient(100deg, var(--yt-glow-secondary), transparent), #15161a;
+}
+.jdlx-yt-host[data-mode='floating'] .jdlx-yt-bar-collapse-inner {
+  border-radius: 16px 16px 0 0;
+}
+
 .jdlx-yt-bar-row {
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 32px;
-  padding: 0 6px 5px 10px;
+  min-height: 37px;
+  padding: 0 6px 0 10px;
   font-size: 12px;
   line-height: 1.2;
 }
@@ -639,21 +655,16 @@
   grid-template-rows: 0fr;
 }
 
-/* Reveal effortlessly on desktop hover or keyboard focus. */
+/* Focus inside the iframe must not hold the surrounding controls open. */
 @media (hover: hover) and (pointer: fine) {
-  .jdlx-yt-host[data-chrome='hidden']:hover .jdlx-yt-bar-collapse,
-  .jdlx-yt-host[data-chrome='hidden']:hover .jdlx-yt-vibe-collapse {
-    grid-template-rows: 1fr;
-  }
-
   .jdlx-yt-host[data-chrome='hidden']:hover .jdlx-yt-resize-br::after,
   .jdlx-yt-host[data-chrome='hidden']:hover .jdlx-yt-resize-bl::after {
     border-color: rgba(250, 204, 21, 0.72);
   }
 }
 
-.jdlx-yt-host:focus-within .jdlx-yt-bar-collapse,
-.jdlx-yt-host:focus-within .jdlx-yt-vibe-collapse {
+.jdlx-yt-host:has(button:focus-visible) .jdlx-yt-bar-collapse,
+.jdlx-yt-host:has(button:focus-visible) .jdlx-yt-vibe-collapse {
   grid-template-rows: 1fr;
 }
 
@@ -663,7 +674,7 @@
 }
 
 .jdlx-yt-title {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -757,6 +768,24 @@
   width: 100%;
   height: 100%;
   border: 0;
+}
+
+.jdlx-yt-mount:empty:has(+ .jdlx-yt-pip-return) { height: 0; }
+.jdlx-yt-pip-return {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 100%;
+  font-size: 14px;
+  background: radial-gradient(ellipse at top, var(--yt-glow), transparent 80%), #101115;
+}
+.jdlx-yt-pip-return .jdlx-yt-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
 }
 
 /* ── Split side metadata + transport controls (wide Vibe / wide Room, borderless) ── */
@@ -912,7 +941,6 @@
   justify-content: space-between;
   gap: 8px;
   padding: 8px 12px 10px;
-  background: linear-gradient(180deg, #000, #0b0c10);
   color: #f8fafc;
 }
 
@@ -977,9 +1005,10 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 8px;
+  height: 14px;
   padding: 0 10px;
-  background: #000;
+  background: transparent;
+  pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -988,7 +1017,8 @@
   position: relative;
   flex: 0 0 auto;
   width: 36px;
-  height: 10px;
+  height: 100%;
+  pointer-events: auto;
   touch-action: none;
 }
 
@@ -1008,6 +1038,10 @@
   height: 6px;
   border-bottom: 2px solid rgba(255, 255, 255, 0.24);
   transition: border-color 180ms ease;
+}
+
+.jdlx-yt-host[data-chrome='hidden'] .jdlx-yt-resize::after {
+  border-color: transparent;
 }
 
 .jdlx-yt-host[data-chrome='visible'] .jdlx-yt-resize::after,
@@ -1090,14 +1124,8 @@
     width: min(calc(100vw - 16px), 216px);
   }
 
-  .jdlx-yt-host[data-mode='sheet'],
-  .jdlx-yt-host[data-mode='room'] {
-    top: max(8px, env(safe-area-inset-top, 0px));
-    width: min(calc(100vw - 16px), 372px);
-  }
-
   .jdlx-yt-bar-row {
-    padding: 0 5px 5px 8px;
+    padding: 0 5px 0 8px;
     gap: 2px;
   }
 
@@ -1105,14 +1133,15 @@
     max-width: 110px;
   }
 
-  .jdlx-vibe-sheet-backdrop[data-provider='youtube'],
-  .vs-backdrop[data-yt-room='true'] {
-    padding-top: calc(max(8px, env(safe-area-inset-top, 0px)) + max(270px, var(--jdlx-yt-host-height, 0px)));
-  }
 }
 
 /* Short landscape phones: place expanded player on left, modal sheet on right. */
 @media (max-height: 520px) and (orientation: landscape) {
+  :root {
+    --yt-landscape-left: env(safe-area-inset-left, 0px);
+    --yt-landscape-width: clamp(200px, min(50vw, 112dvh), 100vw - var(--yt-landscape-left) - env(safe-area-inset-right, 0px) - 308px);
+  }
+
   .jdlx-yt-host[data-mode='dock'][data-surface='legacy'] {
     bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
     right: max(8px, env(safe-area-inset-right, 0px));
@@ -1126,36 +1155,27 @@
   .jdlx-yt-host[data-mode='sheet'],
   .jdlx-yt-host[data-mode='room'] {
     top: 50%;
-    left: max(8px, env(safe-area-inset-left, 0px));
+    left: var(--yt-landscape-left);
     right: auto;
     transform: translateY(-50%);
-    width: 248px;
+    width: var(--yt-landscape-width);
   }
 
   .jdlx-vibe-sheet-backdrop[data-provider='youtube'],
   .vs-backdrop[data-yt-room='true'] {
-    padding-top: max(8px, env(safe-area-inset-top, 0px));
-    padding-left: calc(max(8px, env(safe-area-inset-left, 0px)) + 256px);
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-left: calc(var(--yt-landscape-left) + var(--yt-landscape-width));
     align-items: center;
   }
 
-  .jdlx-vibe-sheet-backdrop[data-provider='youtube'] .jdlx-vibe-sheet,
-  .vs-backdrop[data-yt-room='true'] .vs-sheet {
-    max-height: 100%;
+  .jdlx-vibe-sheet-backdrop[data-provider='youtube'] .jdlx-vibe-sheet {
+    padding-left: 0;
   }
 }
 
-/* Compact landscape phones (<= 640px wide): keep 208px player for roomier controls. */
 @media (max-height: 520px) and (max-width: 640px) and (orientation: landscape) {
-  .jdlx-yt-host[data-mode='dock'][data-surface='legacy'],
-  .jdlx-yt-host[data-mode='sheet'],
-  .jdlx-yt-host[data-mode='room'] {
+  .jdlx-yt-host[data-mode='dock'][data-surface='legacy'] {
     width: 208px;
-  }
-
-  .jdlx-vibe-sheet-backdrop[data-provider='youtube'],
-  .vs-backdrop[data-yt-room='true'] {
-    padding-left: calc(max(8px, env(safe-area-inset-left, 0px)) + 216px);
   }
 }
 
@@ -1219,6 +1239,14 @@
   padding: 4px 10px 8px;
   border-top: 1px solid var(--yt-hairline);
 }
+.jdlx-yt-host[data-mode='floating'] .jdlx-yt-quality-row {
+  justify-content: center;
+  gap: 3px;
+  padding: 5px;
+}
+.jdlx-yt-host[data-mode='floating'] .jdlx-yt-quality-chip {
+  padding-inline: 7px;
+}
 
 .jdlx-yt-quality-row-fs {
   position: absolute;
@@ -1249,6 +1277,66 @@
   background: #facc15;
   border-color: #facc15;
   color: #191504;
+}
+
+/* Keep quality, fullscreen and stop in the existing Now Playing action row. */
+.vd-player-video-tools {
+  --yt-ink: var(--vd-text);
+  --yt-hover: var(--vd-hover);
+  --yt-hairline: var(--vd-line);
+  --yt-chip-bg: var(--vd-gold-soft);
+  --yt-chip-ink: var(--vd-gold);
+  flex: 1;
+  min-width: 0;
+  color: var(--vd-text);
+}
+.vd-player-video-tools:first-child:not(:only-child) {
+  margin-left: 36px;
+}
+.vd-player-video-tools .jdlx-yt-bar-row {
+  justify-content: center;
+  gap: 4px;
+  padding: 0;
+}
+.vd-player-video-tools .jdlx-yt-btn {
+  width: 36px;
+  height: 36px;
+  background: var(--vd-hover);
+}
+.vd-player-video-tools .jdlx-yt-btn:hover {
+  background: var(--vd-line);
+}
+.vd-player-video-tools .jdlx-yt-quality-btn {
+  min-height: 34px;
+  padding-inline: 10px;
+  font-size: 12px;
+}
+.vd-player-video-tools .jdlx-yt-quality-btn span:first-child {
+  border-right: 1px solid var(--vd-gold-line);
+  padding-right: 7px;
+  margin-right: 3px;
+}
+.vd-player-video-tools .jdlx-yt-quality-row {
+  justify-content: center;
+  padding: 6px 0;
+}
+.vd-player-video-tools .jdlx-yt-quality-chip {
+  min-height: 32px;
+}
+
+/* Size for the actual card, including a resized float or a narrow split view. */
+@container (max-width: 300px) {
+  .jdlx-yt-host .jdlx-yt-bar-row { gap: 1px; padding-inline: 3px; }
+  .jdlx-yt-host .jdlx-yt-bar-row .jdlx-yt-btn { width: 24px; }
+  .jdlx-yt-host .jdlx-yt-bar-row .jdlx-yt-badge { padding-inline: 3px; }
+  .jdlx-yt-quality-btn { min-width: 0; flex-shrink: 1; }
+  .jdlx-yt-quality-btn svg { flex-shrink: 0; }
+  .jdlx-yt-host .jdlx-yt-quality-btn { padding-inline: 5px; max-width: 75px; }
+  .jdlx-yt-quality-btn span { overflow: hidden; text-overflow: ellipsis; }
+}
+@container (max-width: 230px) {
+  .vd-player-video-tools .jdlx-yt-btn { width: 32px; }
+  .vd-player-video-tools .jdlx-yt-quality-btn { font-size: 11px; padding-inline: 6px; }
 }
 
 /* Android resizes the entire activity for system PiP. Reveal only the

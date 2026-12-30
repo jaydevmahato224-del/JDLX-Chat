@@ -83,6 +83,33 @@ test('validates YouTube video IDs strictly and preserves B2 track normalization'
   assert.equal('youtube_video_id' in badYt, false)
 })
 
+test('a reused iframe cannot report the previous video ending as the new selection', async t => {
+  const player = createFakeYouTubePlayer()
+  let events
+  const adapter = new YouTubePlayerAdapter({
+    container: {},
+    loadApi: async () => ({}),
+    createPlayer: (_YT, _el, options) => {
+      events = options.events
+      return player
+    },
+  })
+  t.after(() => adapter.destroy())
+  const ended = []
+  adapter.on('ended', payload => ended.push(payload.videoId))
+  await adapter.load(VALID_ID)
+  events.onReady()
+  await adapter.load(ALT_ID)
+  player.getVideoData = () => ({ video_id: VALID_ID })
+  events.onStateChange({ data: YT_STATE.ENDED, target: player })
+  assert.deepEqual(ended, [])
+  assert.equal(adapter.getState(), 'loading')
+  player.getVideoData = () => ({ video_id: ALT_ID })
+  events.onStateChange({ data: YT_STATE.PLAYING, target: player })
+  events.onStateChange({ data: YT_STATE.ENDED, target: player })
+  assert.deepEqual(ended, [ALT_ID])
+})
+
 test('YouTubePlayerAdapter implements full lifecycle without side effects', async () => {
   const player = createFakeYouTubePlayer()
   let capturedOptions = null
@@ -125,6 +152,8 @@ test('YouTubePlayerAdapter implements full lifecycle without side effects', asyn
   assert.equal(capturedOptions.playerVars.autoplay, 1)
   assert.equal(capturedOptions.playerVars.start, 15)
   assert.equal(capturedOptions.playerVars.playsinline, 1)
+  assert.equal(capturedOptions.playerVars.controls, 1)
+  assert.equal(capturedOptions.playerVars.fs, 1)
 
   capturedOptions.events.onReady()
   assert.equal(adapter.isReady(), true)
@@ -218,6 +247,21 @@ test('loadYouTubeIframeApi loads script lazily and preserves previous ready call
   const YT = await pending
   assert.equal(YT, win.YT)
   assert.equal(prevCalled, true)
+})
+
+test('uses the iframe owner window and adds the missing PiP permission even with autoplay present', async () => {
+  const player = createFakeYouTubePlayer()
+  let allow = 'autoplay; fullscreen; encrypted-media'
+  player.getIframe = () => ({
+    getAttribute: () => allow,
+    setAttribute: (_, value) => { allow = value },
+  })
+  const YT = { Player: function () { return player } }
+  const container = { ownerDocument: { defaultView: { YT } } }
+  const adapter = new YouTubePlayerAdapter({ container })
+  await adapter.load(VALID_ID)
+  assert.equal(allow, 'autoplay; fullscreen; encrypted-media; picture-in-picture')
+  adapter.destroy()
 })
 
 test('autoplay calls playVideo on ready, skips pre-play unMute, retries once on CUED/UNSTARTED, and sets allow=autoplay', async () => {

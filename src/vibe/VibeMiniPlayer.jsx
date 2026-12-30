@@ -16,24 +16,10 @@ function VibeMiniPlayer({ isLight = false }) {
   const room = useSocial(s => s.room)
   const connection = useSocial(s => s.connection)
   const bar = useRef(null)
-  const lastTap = useRef(null)
   const expand = () => vibePlayer.setSheetOpen(true, {
     bounds: bar.current.getBoundingClientRect(),
     artwork: bar.current.querySelector('.jdlx-vibe-art')?.getBoundingClientRect(),
   })
-  const tap = event => {
-    // Some WebViews emit two single clicks for a double-tap. Keyboard and
-    // assistive activation have detail 0 and should work on the first press.
-    const previous = lastTap.current
-    if (event.detail === 0 || event.detail === 2 ||
-        (previous?.id === currentTrack.id && event.timeStamp - previous.time < 350 &&
-          Math.hypot(event.clientX - previous.x, event.clientY - previous.y) < 32)) {
-      lastTap.current = null
-      expand()
-    } else {
-      lastTap.current = { id: currentTrack.id, time: event.timeStamp, x: event.clientX, y: event.clientY }
-    }
-  }
   if (room?.mode === 'together') return null
   if (room) return (
     <div className="jdlx-vibe-mini-anchor" data-theme={isLight ? 'light' : 'dark'}>
@@ -63,7 +49,7 @@ function VibeMiniPlayer({ isLight = false }) {
     </div>
   )
   if (!currentTrack) return null
-  if (currentTrack.playback_provider === 'youtube') return null
+  if (vibePlayer.usesVideoSurface()) return null
 
   const isBusy = status === 'loading' || status === 'buffering' || isRefreshingUrl
   const isPlaying = status === 'playing'
@@ -93,8 +79,8 @@ function VibeMiniPlayer({ isLight = false }) {
           type="button"
           className="jdlx-vibe-mini-info"
           aria-haspopup="dialog"
-          title="Double-tap to open full player"
-          onClick={tap}
+          title="Open full player"
+          onClick={expand}
           aria-label={`Open player for ${currentTrack.title}`}
         >
           <VibeArtwork src={currentTrack.cover_url} title={currentTrack.title} size="mini" active={isPlaying} />
@@ -137,7 +123,7 @@ function VibeMiniPlayer({ isLight = false }) {
               if (isError) vibePlayer.retryCurrent()
               else vibePlayer.togglePlayPause()
             }}
-            aria-label={isPlaying ? 'Pause' : isError ? 'Retry playback' : 'Play'}
+            aria-label={isPlaying || isBusy ? 'Pause' : isError ? 'Retry playback' : 'Play'}
           >
             {isBusy ? (
               <Loader2 size={18} strokeWidth={2.2} className="jdlx-vibe-spin" aria-hidden="true" />

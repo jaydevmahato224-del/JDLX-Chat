@@ -4,11 +4,32 @@ import {
   buildReactionTargetLabel,
   findAddedReactionEmoji,
   getMediaPreviewCaption,
+  matchesChatRow,
   pickLocalSendStatus,
   resolveChatRowPreview,
 } from './chatListPreview.js'
 
 const PLACEHOLDERS = new Set(['Sent an attachment', 'Sent a photo'])
+
+test('chat search handles groups, nicknames, @handles and incomplete previews', () => {
+  const chat = { other_user: { username: 'Asha_4' }, last_message: { error: true } }
+  assert.equal(matchesChatRow(chat, ' @ASHA_4 '), true)
+  assert.equal(matchesChatRow(chat, '@'), false)
+  assert.equal(matchesChatRow(chat, 'pal', { nickname: 'Pal', locked: true }), true)
+  assert.equal(matchesChatRow({ name: 'Study Group' }, 'study'), true)
+  assert.equal(matchesChatRow(chat, 'object'), false)
+})
+
+test('hidden message content never matches a chat search', () => {
+  const chat = { contact_name: 'Lea', last_message_title: 'Meeting', last_message: 'Lunch' }
+  assert.equal(matchesChatRow(chat, 'Lea', { locked: true }), true)
+  for (const query of ['meeting', 'lunch']) {
+    assert.equal(matchesChatRow(chat, query), true)
+    assert.equal(matchesChatRow(chat, query, { locked: true }), false)
+    assert.equal(matchesChatRow({ ...chat, last_message_type: 'deleted' }, query), false)
+  }
+  assert.equal(matchesChatRow({ last_message: 'enc:v2:unreadable' }, 'unreadable'), false)
+})
 
 test('resolveChatRowPreview enforces strict WhatsApp priority and protects locked rooms', () => {
   const locked = resolveChatRowPreview({

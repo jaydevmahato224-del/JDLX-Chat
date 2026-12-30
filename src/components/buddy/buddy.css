@@ -984,8 +984,11 @@
 }
 .jb-overlay[data-vibe="true"] { z-index: 45; }
 .jb-overlay[data-vibe-sheet="true"] { z-index: 62; }
+.jb-overlay[data-seek-perch="true"] .jb-vibe-eq { bottom: 4px; }
+.jb-overlay[data-yt-perch="true"] .jb-vibe-eq { bottom: 6px; }
 .jb-overlay[data-profile="true"] { z-index: 52; }
 [data-buddy-emerge="behind"] .jb-ground { opacity: 0 !important; }
+[data-buddy-seek-clip="true"] .jb-note { opacity: 0.9; }
 .jdlx-vibe-page[data-expanded="true"]:not([data-player-sheet="true"]) ~ .jb-overlay[data-vibe="true"] { visibility: hidden; }
 
 /* Physics-driven actor: NO CSS transform transition so 60fps rAF stays exact. */
@@ -1022,6 +1025,9 @@
     position: absolute;
     inset: -9px;
     border-radius: 9999px;
+  }
+  .jb-overlay[data-seek-perch="true"] .jb-hitbox::after {
+    inset: -9px -9px 6px -9px;
   }
 }
 

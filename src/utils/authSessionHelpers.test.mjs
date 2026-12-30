@@ -8,6 +8,7 @@ import {
   SERVER_BUSY_ERROR_MESSAGE,
   SESSION_HINT_KEY,
   TIMEOUT_ERROR_MESSAGE,
+  authFailureMessage,
   classifyRefreshFailureStatus,
   consumeLegacyAuthFromStorage,
   createTimeoutError,
@@ -201,6 +202,8 @@ test('Audit #14: sanitizeUsernameInput preserves handles ending in gmail/yahooin
   assert.equal(sanitizeUsernameInput('alice@gmail.com'), 'alice')
   assert.equal(sanitizeUsernameInput('bob.yahoo.in'), 'bob')
   assert.equal(sanitizeUsernameInput('Dev_User_99'), 'dev_user_99')
+  assert.equal(sanitizeUsernameInput(' @Dev_User_99 '), 'dev_user_99')
+  assert.equal(sanitizeUsernameInput('@dev_user_99@example.com'), 'dev_user_99')
 })
 
 test('normalizeFetchAbortError converts browser abort-without-reason into TimeoutError while preserving caller aborts', () => {
@@ -217,6 +220,13 @@ test('normalizeFetchAbortError converts browser abort-without-reason into Timeou
     normalizeFetchAbortError(callerAbort, { timedOut: true, externalAborted: true }),
     callerAbort
   )
+})
+
+test('authentication reports connection failures while retaining timeout and server feedback', () => {
+  assert.match(authFailureMessage(new TypeError('Failed to fetch')), /Check your connection/)
+  assert.equal(authFailureMessage(createTimeoutError()), TIMEOUT_ERROR_MESSAGE)
+  assert.equal(authFailureMessage({ status: 429, message: 'Try again later' }), 'Try again later')
+  assert.equal(authFailureMessage(null, 'Please try again'), 'Please try again')
 })
 
 test('executeAuthSubmission retries once on transient 500 or timeout for idempotent login and surfaces friendly messages', async () => {

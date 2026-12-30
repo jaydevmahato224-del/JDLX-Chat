@@ -315,7 +315,9 @@ export function resolveFloatingGeometry({
     YT_MIN_HEIGHT,
     Math.min(340, bounds.maxY - bounds.minY - chromeHeight - statusHeight),
   )
-  const { frameWidth, frameHeight } = computeFrameDimensions(rawW, {
+  // A width saved in landscape may be wider than the entire portrait screen.
+  // Resolve the available width before deriving height to avoid extra bands.
+  const { frameWidth, frameHeight } = computeFrameDimensions(Math.min(rawW, bounds.maxWidth), {
     maxFrameHeight: keyboardOpen ? YT_MIN_HEIGHT : maxFrameH,
     lockAspect: !keyboardOpen,
   })
@@ -596,6 +598,11 @@ export function extractAmbientPalette(url, isLight = false) {
 const anchorNodes = new Map()
 const anchorListeners = new Set()
 
+// The expanded sheet hosts controls only. It is never a saved docking surface.
+function anchorKey(surface) {
+  return surface === 'sheet-tools' ? surface : normalizeSurface(surface)
+}
+
 function notifyAnchors() {
   for (const fn of anchorListeners) {
     try { fn() } catch { /* isolate listener */ }
@@ -603,7 +610,7 @@ function notifyAnchors() {
 }
 
 export function registerYouTubeAnchor(surface, element) {
-  const key = normalizeSurface(surface)
+  const key = anchorKey(surface)
   if (!key) return () => {}
   if (element) {
     anchorNodes.set(key, element)
@@ -618,7 +625,7 @@ export function registerYouTubeAnchor(surface, element) {
 }
 
 export function getYouTubeAnchor(surface) {
-  const key = normalizeSurface(surface)
+  const key = anchorKey(surface)
   return key ? (anchorNodes.get(key) || null) : null
 }
 

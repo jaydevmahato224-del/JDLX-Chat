@@ -112,7 +112,7 @@ import {
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
 import { getPendingUpload, nextLocalMessageId, pendingMediaForRoom } from '../store/pendingMedia'
-import { pickLocalSendStatus, resolveChatRowPreview } from '../utils/chatListPreview'
+import { matchesChatRow, pickLocalSendStatus, resolveChatRowPreview } from '../utils/chatListPreview'
 import { apiFetch, getMemoryChatToken, refreshChatAccessToken } from '../utils/apiFetch'
 import {
   compressImageForChat,
@@ -796,9 +796,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   // the old behaviour, including the Refresh keys action.
   const isSyncingEncryptionKeys = e2eeSendBlock?.reason === 'syncing_keys'
   const isHardE2eeBlock = Boolean(e2eeSendBlock) && !isSyncingEncryptionKeys
-  const isTextComposerDisabled = isBlockedConversation || isHardE2eeBlock || activeGroupPostRestricted
-  const pendingKeySyncSendsRef = useRef([])
-  const flushingKeySyncSendsRef = useRef(false)
+  const [savingEdit, setSavingEdit] = useState(false)
+  const isTextComposerDisabled = isBlockedConversation || isHardE2eeBlock || activeGroupPostRestricted || savingEdit
 
   // View state: 'list' (WhatsApp chat list) or 'chat' (active room) on small screens
   const [mobileView, setMobileView] = useState('list')
@@ -1875,12 +1874,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (!sortedFriends.length) return []
     const q = conversationFilter.trim().toLowerCase()
     if (!q) return sortedFriends
-    return sortedFriends.filter((fr) => {
-      const display = (getContactDisplayName(fr) || '').toLowerCase()
-      const name = (fr.name || '').toLowerCase()
-      const uname = (fr.username || '').toLowerCase()
-      return display.includes(q) || name.includes(q) || uname.includes(q)
-    })
+    return sortedFriends.filter((fr) => matchesChatRow(
+      { name: fr.name, contact_username: fr.username }, q, { nickname: getContactDisplayName(fr) }
+    ))
   }, [sortedFriends, conversationFilter, getContactDisplayName])
 
   const getFriendForConversation = useCallback((conv) => {
@@ -3129,10 +3125,15 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const [reportReason, setReportReason] = useState('spam')
   const [reportDetails, setReportDetails] = useState('')
   // Messenger actions: reply/quote, edit and floating per-message action menu (WhatsApp style)
-  const [replyTo, setReplyTo] = useState(null)
+  const lockedRoomIds = useChatLockedRoomIds(chatUser?.id)
+  const isActiveChatLocked = Boolean(
+    activeRoomId && lockedRoomIds.has(String(activeRoomId)) && !isChatUnlockedInSession(activeRoomId)
+  )
+  const [draftReply, setReplyTo] = useState(null)
   const [actionMessage, setActionMessage] = useState(null)
   const [actionMessageAnchor, setActionMessageAnchor] = useState(null)
   const [editingId, setEditingId] = useState(null)
+  const replyTo = (editingId || isActiveChatLocked) ? null : draftReply
 
   const handleOpenActionMenu = useCallback((msg, rect = null) => {
     setActionMessage(msg)
@@ -3152,10 +3153,66 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const [requestActionLoading, setRequestActionLoading] = useState(null)
 
   // Messaging state & unsent drafts per room (persisted in encrypted per-user IndexedDB vault)
-  const [inputText, setInputText] = useState('')
+  const [draftText, setInputText] = useState('')
+  const [editText, setEditText] = useState('')
+  const inputText = isActiveChatLocked ? '' : editingId ? editText : draftText
+  const editRequestRef = useRef(null)
+  const recoveredDrafts = useRef(new Map())
+  const draftsReady = useRef(false)
+  const draftsRef = useRef({})
   const [drafts, setDrafts] = useState({})
   const [draftRecovery] = useState(createDraftRecovery)
   const composerOwner = useRef({ userId: chatUser?.id, roomId: activeRoomId })
+
+  const resetEdit = useCallback(() => {
+    editRequestRef.current = null
+    setSavingEdit(false)
+    setEditingId(null)
+    setEditText('')
+  }, [])
+
+  const updateDraft = useCallback((roomId, text) => {
+    if (!roomId) return
+    draftRecovery.cancel(roomId)
+    recoveredDrafts.current.delete(String(roomId))
+    const next = { ...draftsRef.current }
+    const editLog = localVaultEditsRef.current.drafts
+    const hasDraft = Boolean(text && text.trim())
+    if (hasDraft) {
+      next[roomId] = text
+      editLog.set[roomId] = text
+      editLog.deleted.delete(String(roomId))
+    } else {
+      delete next[roomId]
+      delete editLog.set[roomId]
+      editLog.deleted.add(String(roomId))
+    }
+    draftsRef.current = next
+    setDrafts(next)
+    // Until hydration completes, the edit log is merged with the saved
+    // drafts. Writing this partial snapshot could erase other rooms.
+    if (draftPersistTimerRef.current) clearTimeout(draftPersistTimerRef.current)
+    const { uid, identity } = activeVaultRef.current
+    if (!draftsReady.current || !uid || !identity?.privateKey) return
+    const persist = () => {
+      draftPersistTimerRef.current = null
+      const current = activeVaultRef.current
+      if (draftsReady.current && sameId(current.uid, uid) && current.identity === identity) {
+        writeEncryptedVaultEntry(uid, identity, 'drafts', draftsRef.current).catch(() => {})
+      }
+    }
+    if (hasDraft) draftPersistTimerRef.current = setTimeout(persist, 120)
+    else persist()
+  }, [draftRecovery])
+
+  const changeComposerText = (value) => {
+    if (savingEdit) return
+    if (editingId) setEditText(value)
+    else {
+      setInputText(value)
+      updateDraft(activeRoomId, value)
+    }
+  }
 
   useEffect(() => {
     const uid = chatUser?.id || null
@@ -3167,8 +3224,11 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     const userChanged = !uid || (prevUid && !sameId(prevUid, uid))
     const keyChanged = Boolean(prevIdentityKey && identityKey && prevIdentityKey !== identityKey)
 
+    draftsReady.current = false
     if (userChanged || keyChanged) {
       draftRecovery.clear()
+      recoveredDrafts.current.clear()
+      draftsRef.current = {}
       contactVaultStatusRef.current = { uid, identityKey, status: 'idle' }
       localVaultEditsRef.current = {
         contact_custom: { set: {}, deleted: new Set() },
@@ -3244,6 +3304,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
         if (draftsRes.status === 'ok' || draftsRes.status === 'missing') {
           const mergedDrafts = applyVaultMerge(draftsRes.data, edits.drafts)
+          draftsReady.current = true
+          draftsRef.current = mergedDrafts
           setDrafts(mergedDrafts)
           if (Object.keys(edits.drafts.set).length > 0 || edits.drafts.deleted.size > 0) {
             writeEncryptedVaultEntry(uid, identityKeypair, 'drafts', mergedDrafts).catch(() => {})
@@ -3330,22 +3392,16 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       const { roomId: clearedRoomId, uid: eventUid } = event?.detail || {}
       if (!clearedRoomId || (eventUid && chatUser?.id && !sameId(eventUid, chatUser.id))) return
       clearNotices(clearedRoomId)
-      draftRecovery.cancel(clearedRoomId)
+      updateDraft(clearedRoomId, '')
       if (sameId(useChatStore.getState().activeRoomId, clearedRoomId)) {
         seenTimestampsRef.current.clear()
+        resetEdit()
+        handleCloseActionMenu()
+        setReplyTo(null)
+        setInputText('')
+        setMentionCaret(null)
+        if (textareaRef.current) textareaRef.current.style.height = 'auto'
       }
-      setDrafts((prev) => {
-        if (!prev || !(clearedRoomId in prev)) return prev
-        const next = { ...prev }
-        delete next[clearedRoomId]
-        delete localVaultEditsRef.current.drafts.set[clearedRoomId]
-        localVaultEditsRef.current.drafts.deleted.add(String(clearedRoomId))
-        const { uid, identity } = activeVaultRef.current
-        if (uid && identity?.privateKey) {
-          writeEncryptedVaultEntry(uid, identity, 'drafts', next).catch(() => {})
-        }
-        return next
-      })
       setStarredMessages((prev) => {
         if (!prev) return prev
         let removedAny = false
@@ -3369,7 +3425,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
     window.addEventListener('jdlx:chat-room-cleared', handleRoomCleared)
     return () => window.removeEventListener('jdlx:chat-room-cleared', handleRoomCleared)
-  }, [chatUser?.id, draftRecovery, clearNotices])
+  }, [chatUser?.id, updateDraft, clearNotices, resetEdit, handleCloseActionMenu])
 
   // Hidden conversation IDs removed from chat list (persisted in localStorage).
   // Completely independent of friend / unfriend flow.
@@ -3466,9 +3522,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   }, [persistHiddenRoomIds])
 
   const hiddenConversations = useMemo(() => {
-    const hiddenIds = hiddenRoomIdsRef.current
+    const hiddenIds = hiddenRoomIds
     return (conversations || []).filter((c) => !isTeamSystemIdentity(c) && hiddenIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c))
   }, [conversations, hiddenRoomIds, isConversationDeleted])
+
+  useEffect(() => {
+    if (conversationTabFilter === 'hidden' && !hiddenConversations.length) setConversationTabFilter('all')
+  }, [conversationTabFilter, hiddenConversations.length])
 
   const pinnedRoomIdsRef = useRef(pinnedRoomIds)
   pinnedRoomIdsRef.current = pinnedRoomIds
@@ -4183,42 +4243,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
   }, [fetchConversations, fetchFriendsAndRequests, fetchNotifications])
 
-  const updateDraft = useCallback((roomId, text) => {
-    if (!roomId) return
-    draftRecovery.cancel(roomId)
-    setDrafts((prev) => {
-      const next = { ...prev }
-      const editLog = localVaultEditsRef.current.drafts
-      const hasDraft = Boolean(text && text.trim())
-      if (hasDraft) {
-        next[roomId] = text
-        editLog.set[roomId] = text
-        editLog.deleted.delete(String(roomId))
-      } else {
-        delete next[roomId]
-        delete editLog.set[roomId]
-        editLog.deleted.add(String(roomId))
-      }
-      const { uid, identity } = activeVaultRef.current
-      if (uid && identity?.privateKey) {
-        if (draftPersistTimerRef.current) clearTimeout(draftPersistTimerRef.current)
-        if (!hasDraft) {
-          draftPersistTimerRef.current = null
-          writeEncryptedVaultEntry(uid, identity, 'drafts', next).catch(() => {})
-        } else {
-          draftPersistTimerRef.current = setTimeout(() => {
-            draftPersistTimerRef.current = null
-            const cur = activeVaultRef.current
-            if (cur.uid && cur.identity?.privateKey) {
-              writeEncryptedVaultEntry(cur.uid, cur.identity, 'drafts', next).catch(() => {})
-            }
-          }, 120)
-        }
-      }
-      return next
-    })
-  }, [draftRecovery])
-
   const [uploadingImage, setUploadingImage] = useState(false)
   const [isRecording, setIsRecording] = useState(false)
   const [isVoiceLocked, setIsVoiceLocked] = useState(false)
@@ -4231,12 +4255,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const [viewOnceMsg, setViewOnceMsg] = useState(null)
   const viewOnceCloseRef = useRef(null)
   const [videoSendModal, setVideoSendModal] = useState(null)
-  const lockedRoomIds = useChatLockedRoomIds(chatUser?.id)
   const [showChatLockPinSetup, setShowChatLockPinSetup] = useState(false)
   const pendingLockRoomIdRef = useRef(null)
-  const isActiveChatLocked = Boolean(
-    activeRoomId && lockedRoomIds.has(String(activeRoomId)) && !isChatUnlockedInSession(activeRoomId)
-  )
   // A system settings trip can re-lock the app. Do not leave an export
   // action above the PIN gate. Incoming calls remain answerable as before.
   useLayoutEffect(() => {
@@ -4446,8 +4466,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   const handleInsertEmoji = (emoji) => {
     const nextText = (inputText || '') + emoji
-    setInputText(nextText)
-    if (!editingId) updateDraft(activeRoomId, nextText)
+    changeComposerText(nextText)
     adjustTextareaHeight()
     if (textareaRef.current) {
       textareaRef.current.focus()
@@ -4676,8 +4695,18 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     })
   }, [])
 
+  const cancelReply = useCallback(() => {
+    recoveredDrafts.current.delete(String(activeRoomId))
+    setReplyTo(null)
+  }, [activeRoomId])
+
   const handleSwipeReply = useCallback((msg) => {
+    if (savingEdit || isActiveChatLocked || (msg?.room_id != null && !sameId(msg.room_id, activeRoomId))) return
     if (!msg || (typeof msg.id === 'number' && msg.id < 0)) return
+    draftRecovery.cancel(activeRoomId)
+    recoveredDrafts.current.delete(String(activeRoomId))
+    resetEdit()
+    setMentionCaret(null)
     setReplyTo(msg)
     focusComposerForReply()
     // Auto-scroll slightly if at bottom so the reply bar doesn't push latest message out of view
@@ -4690,7 +4719,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         }
       }
     }, 80)
-  }, [focusComposerForReply])
+  }, [focusComposerForReply, resetEdit, savingEdit, activeRoomId, isActiveChatLocked, draftRecovery])
 
   const handleLongPressMessage = useCallback((msg, rect) => {
     triggerHaptic('heavy')
@@ -4706,6 +4735,19 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   }, [])
 
   const [mentionCaret, setMentionCaret] = useState(null)
+  const cancelEdit = useCallback(() => {
+    if (editRequestRef.current) return
+    stopTyping(activeRoomId)
+    resetEdit()
+    setMentionCaret(null)
+    requestAnimationFrame(adjustTextareaHeight)
+  }, [activeRoomId, stopTyping, resetEdit, adjustTextareaHeight])
+
+  const closeChatSearch = useCallback(() => {
+    setIsSearchingChat(false)
+    setChatSearchQuery('')
+    setSelectedSearchId(null)
+  }, [])
   const [mentionIndex, setMentionIndex] = useState(0)
   const mention = groupDetails && !isComposerSendDisabled && mentionCaret != null
     ? groupMention(inputText, mentionCaret, activeGroupMembers, chatUser?.id) : null
@@ -4717,8 +4759,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const chooseMention = member => {
     if (!mention || !member) return
     const { text, caret } = insertMention(inputText, mention, member.username)
-    setInputText(text)
-    updateDraft(activeRoomId, text)
+    changeComposerText(text)
     setMentionCaret(null)
     requestAnimationFrame(() => {
       if (!sameId(activeRoomIdRef.current, activeRoomId)) return
@@ -6359,6 +6400,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       showMobileListMenu,
       showMobileChatMenu,
       actionMessage,
+      isSearchingChat,
+      replyTo,
       editingId,
       showMenu,
       showChatLockPinSetup,
@@ -6443,8 +6486,10 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
     if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
     if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
-    if (s.actionMessage) { setActionMessage(null); return true }
-    if (s.editingId) { setEditingId(null); return true }
+    if (s.actionMessage) { handleCloseActionMenu(); return true }
+    if (s.isSearchingChat) { closeChatSearch(); return true }
+    if (s.editingId && !editRequestRef.current) { cancelEdit(); return true }
+    if (s.replyTo) { cancelReply(); return true }
     if (s.showChatLockPinSetup) {
       pendingLockRoomIdRef.current = null
       setShowChatLockPinSetup(false)
@@ -6456,7 +6501,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
     if (s.showMenu) { setShowMenu(false); return true }
     return false
-  }, [handleClosePreview, cancelConfirmDialog, handleCloseLockedChat])
+  }, [handleClosePreview, cancelConfirmDialog, handleCloseLockedChat, handleCloseActionMenu, closeChatSearch, cancelEdit, cancelReply])
 
   // True while any layer above the chat pane is open. The edge swipe checks
   // this at touchstart (via ref) to decide between "drag pane" and
@@ -6488,7 +6533,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       || s.showNotificationSettings || s.showManageStorageModal
       || s.showNotificationsDrawer || s.showProfileDrawer
       || s.showAddFriendModal || s.showAttachmentTray || s.showEmojiPicker
-      || s.actionMessage || s.editingId || s.showMenu
+      || s.actionMessage || s.isSearchingChat || (s.editingId && !editRequestRef.current) || s.replyTo || s.showMenu
       || s.showChatLockPinSetup || s.isActiveChatLocked
     )
   }, [])
@@ -6513,14 +6558,19 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     const previous = composerOwner.current
     const userId = chatUser?.id
     const sameAccount = String(previous.userId) === String(userId)
-    if (sameAccount && String(previous.roomId) === String(activeRoomId)) return
-    composerOwner.current = { userId, roomId: activeRoomId }
+    if (sameAccount && String(previous.roomId) === String(activeRoomId) && Boolean(previous.locked) === isActiveChatLocked) return
+    composerOwner.current = { userId, roomId: activeRoomId, locked: isActiveChatLocked }
     setInputText(sameAccount && activeRoomId ? (drafts[activeRoomId] || '') : '')
-    setEditingId(null)
+    resetEdit()
     setMentionCaret(null)
-    setReplyTo(null)
+    const recovered = sameAccount && recoveredDrafts.current.get(String(activeRoomId))
+    setReplyTo(recovered?.reply || null)
+    handleCloseActionMenu()
+    setShowAttachmentTray(false)
+    setShowEmojiPicker(false)
+    closeChatSearch()
     requestAnimationFrame(adjustTextareaHeight)
-  }, [activeRoomId, chatUser?.id, drafts, adjustTextareaHeight])
+  }, [activeRoomId, chatUser?.id, drafts, isActiveChatLocked, adjustTextareaHeight, resetEdit, handleCloseActionMenu, closeChatSearch])
 
   // 5. Select a conversation thread
   // Device-audio picker used from the music menu ("Send from device").
@@ -6554,7 +6604,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     notificationVersion.current++
     triggerHaptic('light')
     if (activeRoomId && !sameId(activeRoomId, conv.id)) {
-      if (!editingId && inputText) updateDraft(activeRoomId, inputText)
+      if (!editingId && inputText && inputText !== drafts[activeRoomId]) updateDraft(activeRoomId, inputText)
     }
     const isTeamChat = isTeamSystemIdentity(conv)
     if (isTeamChat) {
@@ -6618,7 +6668,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     // Keep the previous chat and desktop auto-selection out of view while
     // looking up a room that was not in the cached inbox.
     if (tap.home || (tap.roomId && !conv)) {
-      if (activeRoomId && !editingId && inputText) updateDraft(activeRoomId, inputText)
+      if (activeRoomId && !editingId && inputText && inputText !== drafts[activeRoomId]) updateDraft(activeRoomId, inputText)
       setMobileView('list')
       selectConversation(null, { notificationHome: true })
     }
@@ -6679,14 +6729,14 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     handleTap(notificationTap).catch(() => toast.error('Could not open this notification.'))
   })
 
-  // On a cold notification launch the encrypted draft may arrive after the
-  // room. Restore it only while the user hasn't started editing.
+  // The room can open before its saved drafts arrive, including a cold
+  // notification launch. The draft and the edit buffer are independent.
   useEffect(() => {
-    if (sameId(activeRoomId, reconnectOpenedRoomId) && !editingId && !inputText && drafts[activeRoomId]) {
-      setInputText(drafts[activeRoomId])
-      requestAnimationFrame(adjustTextareaHeight)
-    }
-  }, [activeRoomId, reconnectOpenedRoomId, inputText, editingId, drafts, adjustTextareaHeight])
+    if (!activeRoomId || draftText || !drafts[activeRoomId] || !draftsReady.current ||
+        !sameId(activeVaultRef.current.uid, chatUser?.id)) return
+    setInputText(drafts[activeRoomId])
+    requestAnimationFrame(adjustTextareaHeight)
+  }, [activeRoomId, chatUser?.id, draftText, drafts, adjustTextareaHeight])
 
   // 6. Send message in active room
 
@@ -6708,7 +6758,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const handleSendMessage = async (e) => {
     if (e) e.preventDefault()
     const trimmed = inputText.trim()
-    if (!trimmed) return
+    if (!trimmed || isBlockedConversation || isActiveChatLocked || editRequestRef.current) return
 
     triggerHaptic('light')
 
@@ -6736,15 +6786,12 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         view_once: 0,
         view_once_consumed_at: null,
         reply_to_id: queueReplyToId,
+        _waitingForKeys: true,
         created_at: new Date().toISOString(),
         is_read: 0,
         _pending: true,
         _failed: false,
       })
-      const queuedBubble = useChatStore.getState().messages.find((m) => sameId(m.id, tempId))
-      pendingKeySyncSendsRef.current = [...pendingKeySyncSendsRef.current, {
-        roomId: activeRoomId, tempId, clientId: queuedBubble?._clientId || null, text: trimmed, replyToId: queueReplyToId,
-      }]
       stopTyping(activeRoomId)
       setInputText('')
       setReplyTo(null)
@@ -6767,16 +6814,25 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       return
     }
 
-    // If currently editing a previously sent message
     if (editingId) {
-      const targetId = editingId
-      setEditingId(null)
-      setInputText('')
-      updateDraft(activeRoomId, '')
-      if (textareaRef.current) textareaRef.current.style.height = 'auto'
-      const ok = await editMessage(targetId, trimmed)
-      if (ok) toast.success('Message edited')
-      else toast.error('Could not edit message')
+      const request = Symbol()
+      editRequestRef.current = request
+      setSavingEdit(true)
+      stopTyping(activeRoomId)
+      setMentionCaret(null)
+      const ok = await editMessage(editingId, trimmed).catch(() => false)
+      // The user may have switched rooms, cleared this room, or started
+      // another edit while this request was in flight.
+      if (editRequestRef.current !== request || !isConversationMountedRef.current) return
+      editRequestRef.current = null
+      setSavingEdit(false)
+      if (ok) {
+        cancelEdit()
+        toast.success('Message edited')
+      } else {
+        toast.error('Could not edit message. Try saving again.')
+        requestAnimationFrame(() => textareaRef.current?.focus())
+      }
       return
     }
 
@@ -6802,9 +6858,11 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     const state = useChatStore.getState()
     if (!isConversationMountedRef.current || !sameId(state.chatUser?.id, chatUser?.id)) return
     const stillHere = sameId(state.activeRoomId, activeRoomId)
+    if (result.cancelled) return
     if (!result.success) {
       if (canRestore) {
         updateDraft(activeRoomId, trimmed)
+        if (result.tempId) recoveredDrafts.current.set(String(activeRoomId), { id: result.tempId, reply: pendingReply })
         if (stillHere) {
           setInputText((current) => current || trimmed)
           setReplyTo((current) => current || pendingReply)
@@ -6834,10 +6892,18 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       undefined,
       failedMsg.user_id
     )
-    if (res && res.success === false && !res.deduped) {
+    if (!isConversationMountedRef.current || !sameId(useChatStore.getState().chatUser?.id, failedMsg.user_id)) return
+    if (res?.success && !res.deduped && sameId(recoveredDrafts.current.get(String(targetRoomId))?.id, failedMsg.id)) {
+      updateDraft(targetRoomId, '')
+      if (sameId(useChatStore.getState().activeRoomId, targetRoomId)) {
+        setInputText('')
+        setReplyTo((current) => sameId(current?.id, failedMsg.reply_to_id) ? null : current)
+        requestAnimationFrame(adjustTextareaHeight)
+      }
+    } else if (res?.success === false && !res.cancelled) {
       toast.error(res.error || 'Failed to send. Tap Retry.')
     }
-  }, [activeRoomId, sendRoomMessage])
+  }, [activeRoomId, sendRoomMessage, updateDraft, adjustTextareaHeight])
 
   // 7. Image attachment upload & rotation helper
   // Photos and videos send in Original quality by default so fine details stay
@@ -8223,6 +8289,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (payload.files?.length) {
       processSelectedMediaFiles(payload.files, { initialCaption: payload.text || '' })
     } else if (payload.text) {
+      resetEdit()
+      setReplyTo(null)
       setInputText(payload.text)
       updateDraft(targetId, payload.text)
       requestAnimationFrame(() => {
@@ -9358,18 +9426,12 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   // Search-match predicate shared by the All/Hidden tab filters.
   const matchesConversationQuery = useCallback((c, rawQuery = conversationFilter) => {
-    const q = rawQuery.trim().toLowerCase()
-    if (!q) return true
-    const isTeam = isTeamSystemIdentity(c)
-    const customNick = isTeam ? '' : getContactCustomNickname(c)
-    return (
-      (c.contact_name && c.contact_name.toLowerCase().includes(q)) ||
-      (customNick && customNick.toLowerCase().includes(q)) ||
-      (c.contact_username && c.contact_username.toLowerCase().includes(q)) ||
-      (c.last_message_title && c.last_message_title.toLowerCase().includes(q)) ||
-      (c.last_message && c.last_message.toLowerCase().includes(q))
-    )
-  }, [conversationFilter, getContactCustomNickname])
+    if (!rawQuery.trim()) return true
+    return matchesChatRow(c, rawQuery, {
+      nickname: isTeamSystemIdentity(c) ? '' : getContactCustomNickname(c),
+      locked: lockedRoomIds.has(String(c.id)) && !isChatUnlockedInSession(c.id),
+    })
+  }, [conversationFilter, getContactCustomNickname, lockedRoomIds])
 
   const sortByPinned = useCallback((a, b) => {
     const aPinned = !isTeamSystemIdentity(a) && pinnedRoomIds.some((id) => sameId(id, a.id))
@@ -9380,6 +9442,10 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   }, [pinnedRoomIds])
 
   // Filter & sort conversations in left pane (pinned chats on top + tab filter)
+  const visibleConversations = useMemo(() => (conversations || []).filter((c) =>
+    !hiddenRoomIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c)
+  ), [conversations, hiddenRoomIds, isConversationDeleted])
+
   const filteredConversations = useMemo(() => {
     const hiddenTab = conversationTabFilter === 'hidden'
 
@@ -9390,18 +9456,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         .sort(sortByPinned)
     }
 
-    const inbox = [...(conversations || [])]
+    const inbox = [...visibleConversations]
     if (teamUpdatesSummary) {
       const teamTs = teamUpdatesSummary.last_message_at || ''
       const index = inbox.findIndex((c) => (c.last_message_at || c.contact_joined_at || '') < teamTs)
       inbox.splice(index < 0 ? inbox.length : index, 0, teamUpdatesSummary)
     }
-    let list = inbox.filter((c) => {
-      const isTeam = isTeamSystemIdentity(c)
-      if (!isTeam && hiddenRoomIds.some((id) => sameId(id, c.id))) return false
-      if (!isTeam && isConversationDeleted(c)) return false
-      return matchesConversationQuery(c)
-    })
+    let list = inbox.filter((c) => matchesConversationQuery(c))
 
     if (conversationTabFilter === 'unread') {
       list = list.filter((c) => (c.unread_count || 0) > 0)
@@ -9410,19 +9471,17 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
 
     return list.slice().sort(sortByPinned)
-  }, [conversations, teamUpdatesSummary, conversationTabFilter, pinnedRoomIds, hiddenRoomIds, hiddenConversations, matchesConversationQuery, sortByPinned, isConversationDeleted])
+  }, [visibleConversations, teamUpdatesSummary, conversationTabFilter, pinnedRoomIds, hiddenConversations, matchesConversationQuery, sortByPinned])
 
-  const visibleConversationsCount = useMemo(() => {
-    return (conversations || []).filter((c) => !hiddenRoomIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c)).length
-  }, [conversations, hiddenRoomIds, isConversationDeleted])
+  const visibleConversationsCount = visibleConversations.length
 
   const unreadConversationsCount = useMemo(() => {
-    return (conversations || []).filter((c) => (c.unread_count || 0) > 0 && !hiddenRoomIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c)).length + (teamUpdatesSummary?.unread_count > 0 ? 1 : 0)
-  }, [conversations, teamUpdatesSummary, hiddenRoomIds, isConversationDeleted])
+    return visibleConversations.filter((c) => c.unread_count > 0).length + (teamUpdatesSummary?.unread_count > 0 ? 1 : 0)
+  }, [visibleConversations, teamUpdatesSummary])
 
   const pinnedConversationsCount = useMemo(() => {
-    return (conversations || []).filter((c) => pinnedRoomIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c)).length
-  }, [conversations, pinnedRoomIds, isConversationDeleted])
+    return visibleConversations.filter((c) => pinnedRoomIds.some((id) => sameId(id, c.id))).length
+  }, [visibleConversations, pinnedRoomIds])
 
   const hiddenUnreadConversationsCount = useMemo(() => {
     return hiddenConversations.filter((c) => (c.unread_count || 0) > 0).length
@@ -9836,42 +9895,33 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     fetchConversations()
   }, [activeRoomId, fetchRoomMessages, fetchConversations])
 
-  // Flush text queued while encryption keys were syncing (see
-  // handleSendMessage). Runs only once this room's keys are ready; if the
-  // live conversation confirms a hard block, queued bubbles fail honestly
-  // instead of spinning forever (their Retry button resends later).
+  // The session registry owns queued text, just like failed sends. Always
+  // drain the oldest waiting bubble first. Removing it on clear or account
+  // change also removes its eligibility for a future send.
+  const waitingForKeys = useMemo(() => storedMessages.find((m) => m._waitingForKeys && m._pending), [storedMessages])
   useEffect(() => {
-    if (!activeRoomId || isBlockedConversation) return
-    const queue = pendingKeySyncSendsRef.current
-    if (!queue.length) return
-    if (isHardE2eeBlock) {
-      const mine = queue.filter((entry) => sameId(entry.roomId, activeRoomId))
-      if (!mine.length) return
-      pendingKeySyncSendsRef.current = queue.filter((entry) => !sameId(entry.roomId, activeRoomId))
-      mine.forEach((entry) => updateMessageUploadState(entry.tempId, {
-        _pending: false, _failed: true, _failReason: e2eeSendBlock?.warning || 'Encryption key unavailable',
-      }))
+    if (!waitingForKeys || !activeRoomId || isActiveChatLocked) return
+    const job = getPendingUpload(waitingForKeys.id)
+    if (!job || job.busy || !job.message._waitingForKeys || !sameId(job.message.room_id, activeRoomId)
+        || !sameId(job.message.user_id, chatUser?.id)) return
+    const failQueued = () => {
+      if (getPendingUpload(waitingForKeys.id) !== job) return
+      updateMessageUploadState(waitingForKeys.id, {
+        _waitingForKeys: false, _pending: false, _failed: true,
+        _failReason: e2eeSendBlock?.warning || 'Message could not be sent',
+      })
+    }
+    if (isHardE2eeBlock || isBlockedConversation || activeGroupPostRestricted) {
+      failQueued()
       return
     }
-    if (e2eeSendBlock || flushingKeySyncSendsRef.current) return
-    flushingKeySyncSendsRef.current = true
-    ;(async () => {
-      try {
-        for (;;) {
-          const next = pendingKeySyncSendsRef.current.find((entry) => sameId(entry.roomId, activeRoomId))
-          if (!next) break
-          pendingKeySyncSendsRef.current = pendingKeySyncSendsRef.current.filter((entry) => entry !== next)
-          if (!sameId(useChatStore.getState().activeRoomId, activeRoomId)) {
-            pendingKeySyncSendsRef.current = [next, ...pendingKeySyncSendsRef.current]
-            break
-          }
-          await sendRoomMessage(next.roomId, next.text, null, 'text', next.replyToId, next.tempId, next.clientId, false)
-        }
-      } finally {
-        flushingKeySyncSendsRef.current = false
-      }
-    })()
-  }, [activeRoomId, e2eeSendBlock, isHardE2eeBlock, isBlockedConversation, sendRoomMessage, updateMessageUploadState])
+    if (e2eeSendBlock) return
+    job.busy = true
+    const msg = job.message
+    sendRoomMessage(msg.room_id, msg.message, null, 'text', msg.reply_to_id, msg.id, msg._clientId, false,
+      undefined, msg.user_id).catch(failQueued).finally(() => { job.busy = false })
+  }, [waitingForKeys, activeRoomId, chatUser?.id, isActiveChatLocked, e2eeSendBlock, isHardE2eeBlock,
+    isBlockedConversation, activeGroupPostRestricted, sendRoomMessage, updateMessageUploadState])
 
   const handleCloseWallpaperModal = useCallback(() => setShowWallpaperModal(false), [])
   const handleCloseStarredModal = useCallback(() => setShowStarredModal(false), [])
@@ -9904,12 +9954,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       return () => cancelAnimationFrame(frame)
     }
   }, [isSearchingChat, chatSearchQuery, activeSearchId, scrollToMessageId])
-
-  useEffect(() => {
-    setIsSearchingChat(false)
-    setChatSearchQuery('')
-    setSelectedSearchId(null)
-  }, [activeRoomId])
 
   const selectChatTargets = useCallback((query = '') => (conversations || []).filter((c) => {
     if (!c?.id || c.is_system || isTeamSystemIdentity(c)) return false
@@ -10313,19 +10357,25 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     [buddyMessages, chatUser?.id, chatUser?.username]
   )
   const buddyInput = buddyRoomReady && buddyPrefs.enabled ? inputText : ''
-  const buddyRoomEmpty = Boolean(activeRoomId && activeConversation && !messagesLoading &&
+  const buddyRoomEmpty = Boolean(buddyRoomReady && !isActiveChatLocked && !messagesError &&
     Array.isArray(messages) && messages.length === 0)
+  const mobileChatRoom = !isWideViewport && buddyRoomReady
+  const chatInteraction = !isVibeRoute && Boolean(
+    (buddyRoomReady && (isSearchingChat || actionMessage || replyTo || editingId || isRecording || voiceReview || buddyInput.trim())) ||
+    (!mobileChatRoom && conversationFilter.trim())
+  )
   const buddySignals = useMemo(() => {
     const length = buddyInput.trim().length
     return {
       showFirstFriendAction, activeRoomEmpty: buddyRoomEmpty, statusExpanded: showStatusRings,
-      attachmentTrayOpen: showAttachmentTray, alertNudgeMode, isTyping: length > 0,
+      chatInteraction, mobileChatRoom, attachmentTrayOpen: showAttachmentTray,
+      alertNudgeMode: mobileChatRoom ? null : alertNudgeMode, isTyping: length > 0,
       typingLength: Math.min(500, length), typingSweetKind: detectSweetKeywordKind(buddyInput),
       errorTick: buddyErrorTick, celebrateTick: buddyCelebrateTick,
       canSetDefaultHome: Boolean(chatUser?.id), defaultHome,
     }
   }, [showFirstFriendAction, buddyRoomEmpty, showStatusRings, showAttachmentTray, alertNudgeMode,
-    buddyInput, buddyErrorTick, buddyCelebrateTick, chatUser?.id, defaultHome])
+    buddyInput, chatInteraction, mobileChatRoom, buddyErrorTick, buddyCelebrateTick, chatUser?.id, defaultHome])
 
   const renderSharedMediaPanel = (activeConversation) => (
     <div
@@ -10705,7 +10755,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             role="button"
             tabIndex={0}
             aria-label="Open profile and settings"
-            className={`group flex min-w-0 cursor-pointer select-none items-center ${buddyPrefs.enabled && !buddyRoomReady ? 'gap-7' : 'gap-2.5'}`}
+            className={`group flex min-w-0 cursor-pointer select-none items-center ${buddyPrefs.enabled && !buddyRoomReady ? 'gap-9 md:gap-12' : 'gap-2.5'}`}
             title="Open Profile & Settings"
           >
             {/* User Avatar */}
@@ -11280,7 +11330,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   onChange={(e) => setConversationFilter(e.target.value)}
                   aria-label="Search chats or friends"
                   role="searchbox"
-                  className={`h-10 w-full rounded-full border py-0 pl-10 pr-9 text-sm sm:text-xs font-medium transition-all duration-200 focus:outline-none ${
+                  className={`h-10 w-full rounded-full border py-0 pl-10 ${conversationFilter ? 'pr-9' : 'pr-3'} text-sm sm:text-xs font-medium transition-all duration-200 focus:outline-none ${
                     isLight
                       ? 'border-slate-200/70 bg-[#f2f4f7] text-slate-900 placeholder:text-slate-500 hover:bg-[#eceff4] focus:border-amber-500/45 focus:bg-white focus:ring-2 focus:ring-amber-500/15'
                       : 'border-white/[0.06] bg-[#16191f] text-white placeholder:text-zinc-500 hover:bg-[#1a1e25] focus:border-amber-400/40 focus:bg-[#16191f] focus:ring-2 focus:ring-amber-400/15'
@@ -11322,7 +11372,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             </div>
 
             {/* Clean minimal filter pills (All / Hidden / Unread / Pinned / Friends) */}
-            <div className="flex items-center gap-1.5 pt-2.5 select-none overflow-x-auto scrollbar-none touch-scroll">
+            <div className="flex flex-wrap items-center gap-1 pt-2.5 select-none">
               <button
                 type="button"
                 onClick={() => {
@@ -11330,7 +11380,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   setConversationTabFilter('all')
                 }}
                 aria-pressed={conversationTabFilter === 'all'}
-                className={`flex min-h-[31px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1 text-[12px] font-semibold transition-all duration-200 ease-out active:scale-95 ${
+                className={`flex min-h-8 grow cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 py-1 text-[11px] min-[360px]:text-xs font-semibold transition-all duration-200 ease-out active:scale-95 ${
                   conversationTabFilter === 'all'
                     ? isLight
                       ? 'bg-[#101828] text-white shadow-xs'
@@ -11354,7 +11404,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     setConversationTabFilter('hidden')
                   }}
                   aria-pressed={conversationTabFilter === 'hidden'}
-                  className={`flex min-h-[31px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1 text-[12px] font-semibold transition-all duration-200 ease-out active:scale-95 ${
+                  className={`flex min-h-8 grow cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 py-1 text-[11px] min-[360px]:text-xs font-semibold transition-all duration-200 ease-out active:scale-95 ${
                     conversationTabFilter === 'hidden'
                       ? isLight
                         ? 'bg-[#101828] text-white shadow-xs'
@@ -11381,7 +11431,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   setConversationTabFilter('unread')
                 }}
                 aria-pressed={conversationTabFilter === 'unread'}
-                className={`flex min-h-[31px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1 text-[12px] font-semibold transition-all duration-200 ease-out active:scale-95 ${
+                className={`flex min-h-8 grow cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 py-1 text-[11px] min-[360px]:text-xs font-semibold transition-all duration-200 ease-out active:scale-95 ${
                   conversationTabFilter === 'unread'
                     ? isLight
                       ? 'bg-[#101828] text-white shadow-xs'
@@ -11410,7 +11460,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   setConversationTabFilter('pinned')
                 }}
                 aria-pressed={conversationTabFilter === 'pinned'}
-                className={`flex min-h-[31px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1 text-[12px] font-semibold transition-all duration-200 ease-out active:scale-95 ${
+                className={`flex min-h-8 grow cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 py-1 text-[11px] min-[360px]:text-xs font-semibold transition-all duration-200 ease-out active:scale-95 ${
                   conversationTabFilter === 'pinned'
                     ? isLight
                       ? 'bg-[#101828] text-white shadow-xs'
@@ -11435,7 +11485,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   setConversationTabFilter('friends')
                 }}
                 aria-pressed={conversationTabFilter === 'friends'}
-                className={`flex min-h-[31px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1 text-[12px] font-semibold transition-all duration-200 ease-out active:scale-95 ${
+                className={`flex min-h-8 grow cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 py-1 text-[11px] min-[360px]:text-xs font-semibold transition-all duration-200 ease-out active:scale-95 ${
                   conversationTabFilter === 'friends'
                     ? isLight
                       ? 'bg-[#101828] text-white shadow-xs'
@@ -12837,7 +12887,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     type="button"
                     onClick={() => {
                       triggerHaptic('light')
-                      setMobileView('list')
+                      if (!closeTopmostOverlay()) setMobileView('list')
                     }}
                     aria-label="Back to chats"
                     className="ui-icon-btn h-9 w-9 md:hidden shrink-0"
@@ -13108,8 +13158,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     type="button"
                     onClick={() => {
                       triggerHaptic('light')
-                      setIsSearchingChat((prev) => !prev)
-                      if (!isSearchingChat) {
+                      if (isSearchingChat) closeChatSearch()
+                      else {
+                        setIsSearchingChat(true)
                         setTimeout(() => chatSearchInputRef.current?.focus(), 120)
                       }
                     }}
@@ -13196,8 +13247,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                           onClick={() => {
                             triggerHaptic('light')
                             setShowMobileChatMenu(false)
-                            setIsSearchingChat((prev) => !prev)
-                            if (!isSearchingChat) {
+                            if (isSearchingChat) closeChatSearch()
+                            else {
+                              setIsSearchingChat(true)
                               setTimeout(() => chatSearchInputRef.current?.focus(), 140)
                             }
                           }}
@@ -13417,8 +13469,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Escape') {
-                          setIsSearchingChat(false)
-                          setChatSearchQuery('')
+                          closeChatSearch()
                         } else if (e.key === 'Enter') {
                           if (e.shiftKey) handlePrevSearchMatch()
                           else handleNextSearchMatch()
@@ -13493,8 +13544,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     type="button"
                     onClick={() => {
                       triggerHaptic('light')
-                      setIsSearchingChat(false)
-                      setChatSearchQuery('')
+                      closeChatSearch()
                     }}
                     className={`ui-icon-btn h-9 w-9 border transition-colors ${
                       isLight
@@ -14014,7 +14064,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     </div>
                     <button
                       type="button"
-                      onClick={() => setReplyTo(null)}
+                      onClick={cancelReply}
                       className={`p-1.5 rounded-lg shrink-0 transition-colors cursor-pointer ${
                         isLight ? 'hover:bg-slate-200/70 text-slate-500 hover:text-slate-800' : 'hover:bg-white/10 text-zinc-400 hover:text-white'
                       }`}
@@ -14045,17 +14095,14 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                           Editing message
                         </p>
                         <p className="text-[11px] truncate opacity-90 font-medium">
-                          Press Enter or Send to save changes
+                          {savingEdit ? 'Saving changes…' : enterToSend ? 'Press Enter or Save to apply changes' : 'Tap Save to apply changes'}
                         </p>
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        setEditingId(null)
-                        setInputText('')
-                        if (textareaRef.current) textareaRef.current.style.height = 'auto'
-                      }}
+                      onClick={cancelEdit}
+                      disabled={savingEdit}
                       className={`p-1.5 rounded-lg shrink-0 transition-colors cursor-pointer ${
                         isLight ? 'hover:bg-slate-200/70 text-slate-500 hover:text-slate-800' : 'hover:bg-white/10 text-zinc-400 hover:text-white'
                       }`}
@@ -14351,8 +14398,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                         onChange={(e) => {
                           const val = e.target.value
                           trackMention(e.target)
-                          setInputText(val)
-                          updateDraft(activeRoomId, val)
+                          changeComposerText(val)
                           adjustTextareaHeight()
                           if (val.trim()) sendTyping(activeRoomId)
                           else stopTyping(activeRoomId)
@@ -14369,6 +14415,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                             } else chooseMention(mention.choices[mentionIndex] || mention.choices[0])
                             return
                           }
+                          if (e.key === 'Escape' && (editingId || replyTo) && !showEmojiPicker && !showAttachmentTray) {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            if (editingId) cancelEdit()
+                            else cancelReply()
+                            return
+                          }
                           if (e.key === 'Enter' && !e.shiftKey) {
                             if (enterToSend) {
                               e.preventDefault()
@@ -14383,14 +14436,14 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                       />
 
                       {/* Clear text button */}
-                      {inputText && (
+                      {inputText && !savingEdit && (
                         <button
                           type="button"
                           onClick={() => {
                             stopTyping(activeRoomId)
-                            setInputText('')
-                            updateDraft(activeRoomId, '')
-                            adjustTextareaHeight()
+                            changeComposerText('')
+                            setMentionCaret(null)
+                            requestAnimationFrame(adjustTextareaHeight)
                           }}
                           className={`p-1.5 rounded-full opacity-55 hover:opacity-100 transition-opacity shrink-0 self-end mb-1 cursor-pointer ${
                             isLight ? 'text-slate-500 hover:bg-slate-200/60' : 'text-zinc-400 hover:bg-white/10'
@@ -14482,16 +14535,17 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     >
                       <Send className="w-[19px] h-[19px] ml-0.5" />
                     </button>
-                  ) : inputText.trim() ? (
+                  ) : inputText.trim() || editingId ? (
                     <button
                       key="send-text"
                       type="submit"
-                      disabled={isTextComposerDisabled}
-                      title={isHardE2eeBlock ? e2eeSendBlock.warning : 'Send message (Enter)'}
-                      aria-label="Send message"
+                      disabled={isTextComposerDisabled || !inputText.trim()}
+                      title={isHardE2eeBlock ? e2eeSendBlock.warning : editingId ? 'Save changes' : enterToSend ? 'Send message (Enter)' : 'Send message'}
+                      aria-label={editingId ? 'Save changes' : 'Send message'}
+                      aria-busy={savingEdit}
                       className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-[background-color,transform,opacity] zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
-                      <Send className="h-[19px] w-[19px] ml-0.5" />
+                      {savingEdit ? <Loader2 className="h-5 w-5 animate-spin" /> : editingId ? <Check className="h-5 w-5" /> : <Send className="h-[19px] w-[19px] ml-0.5" />}
                     </button>
                   ) : (
                     <button
@@ -16249,9 +16303,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   type="button"
                   onClick={() => {
                     triggerHaptic('light')
-                    setReplyTo(actionMessage)
+                    handleSwipeReply(actionMessage)
                     handleCloseActionMenu()
-                    focusComposerForReply()
                   }}
                   className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
                     isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'
@@ -16340,13 +16393,15 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   type="button"
                   onClick={() => {
                     triggerHaptic('light')
+                    if (editRequestRef.current) return
                     draftRecovery.cancel(activeRoomId)
+                    setMentionCaret(null)
                     setEditingId(actionMessage.id)
-                    setInputText(getMeaningfulMessageText(actionMessage))
+                    setEditText(getMeaningfulMessageText(actionMessage))
                     handleCloseActionMenu()
                     if (textareaRef.current) {
                       textareaRef.current.focus()
-                      adjustTextareaHeight()
+                      requestAnimationFrame(adjustTextareaHeight)
                     }
                   }}
                   className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
@@ -17306,10 +17361,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         }}
         onRequestResendMedia={(msg, senderLabel) => {
           handleClosePreview()
-          if (!msg) return
-          setReplyTo(msg)
+          if (!msg || savingEdit || (msg.room_id != null && !sameId(msg.room_id, activeRoomId))) return
+          handleSwipeReply(msg)
           const requestText = 'This image is unavailable on my device. Could you please send it again?'
-          setInputText((prev) => (prev && prev.trim() ? prev : requestText))
+          if (!draftText.trim()) {
+            setInputText(requestText)
+            updateDraft(activeRoomId, requestText)
+          }
           setTimeout(() => {
             textareaRef.current?.focus?.()
             adjustTextareaHeight?.()

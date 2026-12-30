@@ -22,8 +22,8 @@ let catalogueState
 const catalogueSnapshot = () => {
   const state = getSnapshot()
   if (!catalogueState || Object.keys(catalogueState).some(key => state[key] !== catalogueState[key])) {
-    const { currentTrack, status, offline, isRefreshingUrl, queue, sheetOpen } = state
-    catalogueState = { currentTrack, status, offline, isRefreshingUrl, queue, sheetOpen }
+    const { currentTrack, status, offline, error, isRefreshingUrl, queue, sheetOpen } = state
+    catalogueState = { currentTrack, status, offline, error, isRefreshingUrl, queue, sheetOpen }
   }
   return catalogueState
 }

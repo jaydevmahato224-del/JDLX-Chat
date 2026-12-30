@@ -34,7 +34,13 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueT
     }).then(({ tracks }) => {
       if (!ctrl.signal.aborted) setResult({ key, uid, youtubeEnabled, tracks: new Map(tracks.map(t => [t.id, t])) })
     }).catch(err => {
-      if (!ctrl.signal.aborted) setResult({ key, uid, youtubeEnabled, error: err.message || 'Could not load music.' })
+      if (ctrl.signal.aborted) return
+      // A failed lookup for one new play should not erase previously
+      // resolved listening signals or turn Home into a generic feed.
+      setResult(previous => ({
+        key, uid, youtubeEnabled, error: err.message || 'Could not load music.',
+        tracks: previous?.uid === uid && previous?.youtubeEnabled === youtubeEnabled ? previous.tracks : undefined,
+      }))
     })
     return () => ctrl.abort()
   }, [key, uid, enabled, youtubeEnabled, refresh])
@@ -43,7 +49,7 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueT
   // the entire profile here resets recommendations on every playback change.
   const sameSource = result?.uid === uid && result?.youtubeEnabled === youtubeEnabled
   const current = sameSource && result?.key === key ? result : null
-  const available = current || (enabled && key && sameSource && section === 'home' ? result : null)
+  const available = section === 'home' && enabled && key && sameSource ? result : current?.error ? null : current
   const tracks = useMemo(() => available?.tracks ? ids.map(id => available.tracks.get(id)).filter(Boolean) : [],
     [available, ids])
   return {
@@ -53,6 +59,9 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueT
     loading: Boolean(enabled && key && !current && !tracks.length),
     error: current?.error,
     tracks,
-    retry: () => setRefresh(value => value + 1),
+    retry: () => {
+      setResult(previous => previous && { ...previous, key: null, error: null })
+      setRefresh(value => value + 1)
+    },
   }
 }

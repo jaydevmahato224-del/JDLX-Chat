@@ -115,7 +115,16 @@ test('saved preferences persist per surface independently and re-clamp on viewpo
   assert.ok(geo.left + geo.width <= phoneBounds.maxX)
   assert.ok(geo.top >= phoneBounds.minY)
   assert.ok(geo.top + geo.totalHeight <= phoneBounds.maxY)
-  assert.ok(geo.frameHeight >= YT_MIN_HEIGHT)
+  assert.equal(geo.width, 370)
+  assert.equal(geo.frameHeight, 208)
+  assert.equal(geo.totalHeight, geo.frameHeight + 52)
+
+  const narrow = resolveFloatingGeometry({
+    saved: { width: 520 },
+    bounds: computeFloatingBounds({ viewportW: 320, viewportH: 640 }),
+  })
+  assert.equal(narrow.width, 300)
+  assert.equal(narrow.frameHeight, YT_MIN_HEIGHT)
 })
 
 test('dock geometry adapts across wide Vibe, narrow Vibe, wide room, narrow room, and keyboard', () => {
@@ -177,6 +186,20 @@ test('anchor registry tracks mount/unmount cleanly without leaks', () => {
   assert.equal(getYouTubeAnchor('room'), null)
   assert.equal(hits, 2)
   unsub()
+})
+
+test('changing player sheets preserves the new controls and the separate chat dock', () => {
+  const dock = { id: 'chat' }
+  const tools = { id: 'sheet' }
+  const releaseDock = registerYouTubeAnchor('room', dock)
+  const releaseOld = registerYouTubeAnchor('sheet-tools', { id: 'previous' })
+  const releaseNew = registerYouTubeAnchor('sheet-tools', tools)
+  releaseOld()
+  assert.equal(getYouTubeAnchor('sheet-tools'), tools)
+  releaseNew()
+  assert.equal(getYouTubeAnchor('sheet-tools'), null)
+  assert.equal(getYouTubeAnchor('room'), dock)
+  releaseDock()
 })
 
 test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate VibeChatPlayer disc', async (t) => {
@@ -318,8 +341,9 @@ test('CSS stacking layers keep docked YouTube hosts visible above VibePage and m
   assert.match(ytCss, /@keyframes\s+jdlx-yt-enter/)
   assert.match(ytCss, /prefers-reduced-motion:\s*reduce[\s\S]*animation:\s*none;/)
 
-  // VibePage must not reserve phantom 68px mini-player clearance for solo YouTube tracks.
-  assert.match(vibePageSrc, /hasMiniPlayer\s*=\s*!pair\s*&&\s*Boolean\(room\s*\|\|\s*\(currentTrack\s*\?\s*currentTrack\.playback_provider\s*!==\s*'youtube'\s*:\s*queue\.length\)\)/)
+  // Reserve clearance for the regular controls only when the video surface
+  // is absent, including a paused queue restored after a room ends.
+  assert.match(vibePageSrc, /hasMiniPlayer\s*=\s*!pair\s*&&\s*Boolean\(room\s*\|\|\s*\(currentTrack\s*\?\s*!vibePlayer\.usesVideoSurface\(\)\s*:\s*queue\.length\)\)/)
   assert.match(vibePageSrc, /data-has-player=\{hasMiniPlayer\}/)
 
   // Borderless player invariants: zero hard border, squircle radius, fullscreen layer between sheet (65) and room modal (190).
@@ -388,9 +412,12 @@ test('fullscreen geometry, velocity-aware PiP fling, and gesture classifier beha
   assert.match(hostSrc, /registerNativeBackHandler\(/)
   assert.equal((hostSrc.match(/ev\.type === 'pointercancel'/g) || []).length, 3)
   assert.match(hostSrc, /effectiveChromeVisible \? 51 : 14/)
-  assert.match(hostSrc, /showResizeFooter \? 8 : 0/)
+  assert.match(hostSrc, /showResizeFooter \? 14 : 0/)
+  assert.match(hostSrc, /floatingChromeHeight = .* \+ qualityHeight/)
   assert.match(ytCss, /\.jdlx-yt-grabber-rail\s*\{[\s\S]*?height:\s*14px;/)
-  assert.match(ytCss, /\.jdlx-yt-resize-footer\s*\{[\s\S]*?height:\s*8px;/)
+  assert.match(ytCss, /\.jdlx-yt-resize-footer\s*\{[^}]*height:\s*14px;[^}]*background:\s*transparent;/)
+  assert.match(ytCss, /\.jdlx-yt-host\[data-layout='stacked'\][^{]*\[data-mode='floating'\][^{]*\{[^}]*background:\s*transparent;/)
+  assert.doesNotMatch(ytCss, /\.jdlx-yt-host:focus-within\s+\.jdlx-yt-bar-collapse/)
 
   // Stacked fullscreen flow keeps top/bottom HUD outside iframe on landscape phones & desktop.
   assert.match(hostSrc, /data-fs-flow=/)

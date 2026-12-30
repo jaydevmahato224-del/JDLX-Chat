@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { homeSections, listeningProfile, relatedHint, relatedQuery, relatedQueue, relatedTracks } from '../src/vibe/homeRecommendations.js'
+import {
+  defaultMusicMood, exploreTracks, homeSections, listeningProfile, moodTracks,
+  relatedHint, relatedQuery, relatedQueue, relatedTracks,
+} from '../src/vibe/homeRecommendations.js'
 import { historyTrackIds } from '../src/vibe/vibeHistory.js'
 import { normalizeVibeTrack } from '../src/vibe/vibeHelpers.js'
 import { installDomShims, loadVirtualJsxModule, renderComponent } from './helpers/renderReact.mjs'
@@ -28,6 +31,21 @@ test('related uses the current sound, never the current song, duplicates or a br
   assert.deepEqual(ids(relatedTracks(rap, [other, close, wrong[4]])), [wrong[4].id])
   assert.deepEqual(ids(relatedTracks(make('plain_01', { title: 'Slowed version', genre: '', mood: '' }),
     [make('plain_02', { title: 'Lo-Fi', genre: '', mood: '' }), rap])), ['plain_02'])
+})
+
+test('a broad category cannot turn a soft recording into a rap or party recommendation', () => {
+  const seed = make('soft_seed', { category_slug: 'hip-hop', title: 'Acoustic session' })
+  const candidates = [
+    make('rap_cut1', { title: 'Hip/Hop mix' }),
+    make('rap_cut2', { title: 'हिपहॉप' }),
+    make('dj_cut01', { title: 'डीजे मिक्स' }),
+    make('hard_cut', { mood: 'Aggressive' }),
+    make('plain_01', { artist_name: 'Unknown', mood: null }),
+  ]
+  assert.deepEqual(relatedQuery(seed), { recommend: 'Soft' })
+  assert.deepEqual(relatedTracks(seed, [...candidates, other]), [other])
+  const rows = home([...candidates, other, close], [{ id: seed.id, plays: 1 }], [seed])
+  assert.deepEqual(rows.slice(0, 2).flatMap(row => ids(row.tracks)), [close.id, other.id])
 })
 
 test('a recent soft track excludes older conflicting styles, even for featured songs by the same artist', () => {
@@ -119,6 +137,75 @@ test('Top Picks ranks repeated preferences separately from the current suggestio
   assert.equal(rows[1].tracks[0].id, favourite.id)
 })
 
+test('personalised shelves are stable across upload order, spread artists and avoid unrelated slowed batches', () => {
+  const seed = make('seed_001', { artist_name: 'Vani', title: 'Evening acoustic' })
+  const batch = Array.from({ length: 20 }, (_, i) => make('batch_' + i, {
+    title: 'Mix ' + i + ' (Slowed Reverb)', artist_name: 'New Music Company', is_featured: true,
+  }))
+  const library = Array.from({ length: 28 }, (_, i) => make('tune_' + i, {
+    artist_name: i < 15 ? 'Label Records' : 'Vocalist ' + i,
+  }))
+  const profile = listeningProfile([{ id: seed.id, plays: 4 }], [], [seed])
+  const rank = list => homeSections(list, [], profile).slice(0, 2)
+  const rows = rank([...batch, ...library])
+  assert.deepEqual(rows, rank([...library, ...batch].reverse()))
+  for (const row of rows) {
+    assert.ok(row.tracks.every(track => !track.id.startsWith('batch_')))
+    assert.ok(new Set(row.tracks.map(track => track.artist_name)).size >= 4)
+  }
+  assert.deepEqual(new Set(ids(rows[0].allTracks)), new Set(ids(library)))
+})
+
+test('Home requests both recent and repeated preferences and ranks matching credits above a label', () => {
+  const recent = make('recent_1', { artist_name: 'Mira', title: 'Acoustic session' })
+  const frequent = make('repeat_1', { artist_name: 'Music Company', title: 'Monsoon | Anya Sharma' })
+  const profile = listeningProfile([{ id: recent.id, plays: 1 }, { id: frequent.id, plays: 6 }], [], [recent, frequent])
+  assert.ok(profile.query.mix.includes('mira'))
+  assert.ok(profile.query.mix.includes('anya sharma'))
+  assert.ok(!profile.query.mix.includes('music company'))
+  const published = Array.from({ length: 25 }, (_, i) => make('upload_' + i, {
+    artist_name: 'Music Company', is_featured: true,
+  }))
+  const older = make('older_01', { artist_name: 'Anya Sharma' })
+  const olderTwo = make('older_02', { artist_name: 'Anya Sharma' })
+  const rows = homeSections(published, [older, olderTwo], profile)
+  assert.ok(rows.slice(0, 2).every(row => row.tracks[0].id.startsWith('older_')))
+})
+
+test('Explore prioritises preferences, varies artists, and only appends the new page', () => {
+  const artist = make('newer_01', { artist_name: 'New artist' })
+  const batch = Array.from({ length: 6 }, (_, i) => ({ ...artist, id: 'newer_0' + i }))
+  const tracks = Object.freeze([...batch, rap, other, close, soft])
+  const profile = listeningProfile([{ id: other.id, plays: 4 }], [], [other])
+  const firstPage = exploreTracks(tracks.slice(0, 8), profile, 8)
+  const all = exploreTracks(tracks, profile, 8)
+  assert.equal(new Set(firstPage.slice(0, 3).map(t => t.artist_name)).size, 3)
+  assert.deepEqual(firstPage, all.slice(0, 8))
+  assert.deepEqual(ids(all).sort(), ids(tracks).sort())
+  const hipHop = listeningProfile([{ id: rap.id, plays: 2 }], [], [rap])
+  assert.equal(exploreTracks(tracks, hipHop, 8)[0], rap)
+})
+
+test('the mood shelf respects an active check-in and otherwise follows the latest recognised sound', () => {
+  const profile = listeningProfile([{ id: soft.id, plays: 1 }], [], [soft])
+  assert.equal(defaultMusicMood(profile, 'busy', []), 'focus')
+  assert.equal(defaultMusicMood(profile, 'celebrating', []), 'party')
+  assert.equal(defaultMusicMood(profile, null, [rap]), 'chill')
+  const lofi = make('mix_001', { title: 'Evening Slowed Reverb' })
+  const focus = make('ambient_1', { title: 'Study piano' })
+  const dance = make('dance_01', { title: 'DJ remix' })
+  const long = { ...other, id: 'extended', duration_ms: 950000 }
+  const shared = { ...other, id: 'social_1', social: { use: 'status' } }
+  const pool = Object.freeze([soft, lofi, focus, dance, rap, shared, other, other, long])
+  const get = id => moodTracks(id, pool, profile, new Set([soft.id]))
+  assert.deepEqual(get('chill'), [other, soft])
+  assert.deepEqual(get('lofi'), [lofi])
+  assert.deepEqual(get('focus'), [focus])
+  assert.deepEqual(get('party'), [dance])
+  assert.deepEqual(get('rap'), [rap])
+  assert.deepEqual(get('sad'), [])
+})
+
 test('related selections keep Previous, compatible Next and every manual queue item, without duplicate IDs', () => {
   const previous = make('past_001')
   const state = { queue: [previous, soft, rap, other, close], currentIndex: 1 }
@@ -161,7 +248,9 @@ test('Home renders playable rows in order and respects rooms and private playbac
     inQueue: new Set(), onPlay: assert.fail, playAll: assert.fail, canQueueTrack: () => false,
   }
   const html = renderComponent(app.Home, props)
-  assert.match(html, /Suggested Songs[\s\S]*Top Picks[\s\S]*Play It Again/)
+  assert.match(html, /Suggested Songs[\s\S]*Top Picks[\s\S]*According to Your Mood[\s\S]*Play It Again/)
+  assert.match(html, /aria-label="Music mood"/)
+  assert.match(html, /See all suggestions/)
   assert.match(html, /Play all Suggested Songs/)
   assert.doesNotMatch(html, /hard_00|Rap version/)
   const room = renderComponent(app.Home, { ...props, room: { mode: 'together' }, playAll: null })

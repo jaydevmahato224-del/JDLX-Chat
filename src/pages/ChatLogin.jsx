@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useRef, useCallback } from 'react'
 import { IS_ANDROID_BUILD, IS_PLAY_BUILD } from '../utils/androidDistribution'
 import { resolveDefaultHomeRoute } from '../vibe/vibeNavHelpers'
-import { useNavigate, Link, useSearchParams } from 'react-router-dom'
+import { useNavigate, Link, useSearchParams, useLocation } from 'react-router-dom'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import {
   ShieldCheck,
   Lock,
@@ -39,6 +40,7 @@ import { API_BASE_URL, isCapacitorNative } from '../config'
 import { CHAT_WEBSITE } from '../utils/chatWebsite'
 import { apiFetch, prepareChatSignIn } from '../utils/apiFetch'
 import {
+  authFailureMessage,
   executeAuthSubmission,
   mapOAuthErrorMessage,
   parseOAuthCallbackParams,
@@ -61,6 +63,8 @@ import toast from 'react-hot-toast'
 
 const OAUTH_VERIFIER_KEY = 'jdlx_chat_oauth_verifier'
 const OAUTH_WEB_VERIFIER_KEY = 'jdlx_chat_oauth_web_verifier'
+const TermsAndConditions = lazy(() => import('./TermsAndConditions'))
+const PrivacyPolicy = lazy(() => import('./PrivacyPolicy'))
 
 function base64Url(bytes) {
   let binary = ''
@@ -129,6 +133,20 @@ function IdentifierKindIcon({ kind, className }) {
   return <User className={className} />
 }
 
+function moveChoice(event) {
+  if (event.altKey || event.metaKey || event.ctrlKey) return
+  const { key, currentTarget, target } = event
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) return
+  const choices = Array.from(currentTarget.querySelectorAll('button:enabled'))
+  const index = choices.indexOf(target)
+  if (index < 0) return
+  event.preventDefault()
+  const delta = key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 1
+  const next = key === 'Home' ? 0 : key === 'End' ? choices.length - 1 : (index + delta + choices.length) % choices.length
+  choices[next].focus()
+  choices[next].click()
+}
+
 function PasswordInputField({
   id,
   label,
@@ -155,6 +173,9 @@ function PasswordInputField({
           id={id}
           type={showPassword ? 'text' : 'password'}
           autoComplete={autoComplete}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           aria-label={label}
           placeholder={placeholder}
           value={value}
@@ -193,10 +214,11 @@ function PasswordStrengthIndicator({ password, isLight }) {
   return (
     <div className="space-y-2 pt-1">
       {/* Live requirement pills so mobile users see rules before tapping submit */}
-      <div className="flex flex-wrap gap-1.5">
+      <div className="flex flex-wrap gap-1.5" aria-label="Password requirements">
         {checklist.map((item) => (
           <span
             key={item.label}
+            aria-label={item.label + (item.ok ? ' met' : ' required')}
             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
               item.ok
                 ? isLight
@@ -235,7 +257,7 @@ function PasswordStrengthIndicator({ password, isLight }) {
               />
             ))}
           </div>
-          <p className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+          <p aria-live="polite" className={`text-[11px] ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
             {strength.hint}
           </p>
         </div>
@@ -246,6 +268,7 @@ function PasswordStrengthIndicator({ password, isLight }) {
 
 export default function ChatLogin() {
   const navigate = useNavigate()
+  const location = useLocation()
   const [searchParams] = useSearchParams()
   // In-app entry point for signed-in users: /login?change-password=1 opens the
   // change-password tab instead of bouncing them straight back to /chat.
@@ -284,7 +307,16 @@ export default function ChatLogin() {
     loading,
     acceptTerms,
     termsAccepted,
-  } = useChatStore(useShallow((state) => state))
+  } = useChatStore(useShallow((state) => ({
+    chatToken: state.chatToken, chatUser: state.chatUser, chatTheme: state.chatTheme,
+    resolvedChatTheme: state.resolvedChatTheme, officialChatName: state.officialChatName,
+    officialChatLogo: state.officialChatLogo, registrationEnabled: state.registrationEnabled,
+    fetchChatBranding: state.fetchChatBranding, toggleChatTheme: state.toggleChatTheme,
+    loginWithPassword: state.loginWithPassword, registerWithPassword: state.registerWithPassword,
+    changeChatPassword: state.changeChatPassword, checkUsernameAvailability: state.checkUsernameAvailability,
+    completeGoogleSignup: state.completeGoogleSignup, setChatAuth: state.setChatAuth,
+    loading: state.loading, acceptTerms: state.acceptTerms, termsAccepted: state.termsAccepted,
+  })))
 
   useEffect(() => {
     fetchChatBranding()
@@ -309,12 +341,13 @@ export default function ChatLogin() {
     }
   }, [])
 
-  // Already signed in (e.g. invite link or recovered native/cookie session):
-  // go straight to chat/terms unless explicitly changing password.
+  // Let registration finish accepting terms before picking the destination.
+  const submittingRef = useRef(false)
+  const [submitting, setSubmitting] = useState(false)
   useEffect(() => {
-    if (!chatToken || !chatUser?.id || wantsPasswordChange) return
+    if (!chatToken || !chatUser?.id || wantsPasswordChange || submitting) return
     navigate(termsAccepted ? resolveDefaultHomeRoute(chatUser?.id) : '/terms', { replace: true })
-  }, [chatToken, chatUser?.id, wantsPasswordChange, termsAccepted, navigate])
+  }, [chatToken, chatUser?.id, wantsPasswordChange, termsAccepted, submitting, navigate])
 
   const isIOS = isIOSDevice()
   const isLight = resolvedChatTheme === 'light'
@@ -332,7 +365,10 @@ export default function ChatLogin() {
   }, [showIosThemeNotice])
 
   // Tab mode: 'welcome' | 'signin' | 'register' | 'changepassword' (default: 'welcome')
-  const [authMode, setAuthMode] = useState('welcome')
+  const [authMode, setAuthMode] = useState(() => {
+    if (!wantsPasswordChange) return 'welcome'
+    return chatToken ? 'changepassword' : 'signin'
+  })
   const [errorMsg, setErrorMsg] = useState('')
   // Google OAuth phase: null | 'opening' | 'verifying' | 'finishing'
   const [googleAuthPhase, setGoogleAuthPhase] = useState(() => (
@@ -345,7 +381,8 @@ export default function ChatLogin() {
   useEffect(() => {
     if (!wantsPasswordChange) return
     setAuthMode(chatToken ? 'changepassword' : 'signin')
-  }, [wantsPasswordChange, chatToken])
+    if (!chatToken) navigate('/login', { replace: true })
+  }, [wantsPasswordChange, chatToken, navigate])
 
   const cardRef = useRef(null)
   const errorRef = useRef(null)
@@ -354,9 +391,9 @@ export default function ChatLogin() {
   // A validation error must never render above the user's current scroll
   // position on the long registration form. Bring it into view when it appears.
   useEffect(() => {
-    if (!errorMsg) return
+    if (!errorMsg || submitting) return
     errorRef.current?.scrollIntoView({ block: 'center' })
-  }, [errorMsg])
+  }, [errorMsg, submitting])
 
   // Switching between Sign in and Create account should show the new form from
   // the top instead of preserving the previous form's scroll offset.
@@ -399,21 +436,40 @@ export default function ChatLogin() {
   const [cpShowNew, setCpShowNew] = useState(false)
   const [cpShowConfirm, setCpShowConfirm] = useState(false)
 
+  const isGoogleOpening = googleAuthPhase === 'opening'
+  const isGoogleCallbackPending = googleAuthPhase === 'verifying' || googleAuthPhase === 'finishing'
+  const authActionBusy = submitting || loading || Boolean(googleAuthPhase)
+
+  // Keep drafts (including Google signup) in this component only. Only the
+  // policy name goes into browser history, so Back restores the same form.
+  const policy = authMode === 'register' && location.state?.signupPolicy
+  const PolicyPage = policy === '/terms' ? TermsAndConditions : policy === '/privacy' ? PrivacyPolicy : null
+  const closePolicy = () => navigate(-1)
+  const policyRef = useDialogA11y(Boolean(PolicyPage), closePolicy)
+  const readPolicy = (event, path) => {
+    if (authMode !== 'register' || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    if (!authActionBusy) navigate('#signup-' + path.slice(1), { state: { signupPolicy: path } })
+  }
+
+  useEffect(() => {
+    const root = document.documentElement
+    root.dataset.loginSurface = PolicyPage || isGoogleCallbackPending || showIosThemeNotice
+      ? 'dialog' : authMode === 'welcome' ? 'welcome' : 'form'
+    return () => { delete root.dataset.loginSurface }
+  }, [PolicyPage, authMode, isGoogleCallbackPending, showIosThemeNotice])
+
+  useEffect(() => {
+    setShowLoginPassword(false)
+    setShowRegPassword(false)
+    setCpShowCurrent(false)
+    setCpShowNew(false)
+    setCpShowConfirm(false)
+  }, [authMode, PolicyPage])
+
   // React StrictMode replays mount effects; a handoff code is single-use, so
   // make sure only the first invocation attempts the exchange.
   const oauthHandoffHandledRef = useRef(false)
-
-  // On Android APK, hardware Back from Sign in / Create account returns smoothly to Welcome.
-  useEffect(() => {
-    if (!isCapacitorNative()) return undefined
-    if (googleAuthPhase === 'verifying' || googleAuthPhase === 'finishing') return undefined
-    if ((authMode !== 'signin' && authMode !== 'register') || googleSignupTicket || wantsPasswordChange) return undefined
-    return registerNativeBackHandler(() => {
-      setAuthMode('welcome')
-      setErrorMsg('')
-      return true
-    })
-  }, [authMode, googleSignupTicket, wantsPasswordChange, googleAuthPhase])
 
   // Reset inline Google button spinner if the user navigates back from Google via bfcache.
   useEffect(() => {
@@ -430,16 +486,6 @@ export default function ChatLogin() {
   const detectedLoginType = getIdentifierType(loginIdentifier)
   const cpPasswordsMatch = cpConfirmPassword.length > 0 && cpNewPassword === cpConfirmPassword
   const cpPasswordsMismatch = cpConfirmPassword.length > 0 && cpNewPassword !== cpConfirmPassword
-
-  const switchAuthMode = (nextMode) => {
-    if (nextMode === 'register' && registrationClosed) {
-      setAuthMode('signin')
-      setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
-      return
-    }
-    setAuthMode(nextMode)
-    setErrorMsg('')
-  }
 
   const handlePhoneChange = (e) => {
     setErrorMsg('')
@@ -462,6 +508,68 @@ export default function ChatLogin() {
     usernameCheckSeqRef.current += 1
   }, [])
 
+  const resetSignup = useCallback(() => {
+    clearTimeout(debounceTimerRef.current)
+    usernameCheckSeqRef.current += 1
+    setUsernameStatus({ checking: false, available: null, message: '' })
+    setGoogleSignupTicket('')
+    setRegFullName('')
+    setRegEmail('')
+    setRegUsername('')
+    setRegPhone('')
+    setRegGender('')
+    setRegPassword('')
+    setShowRegPassword(false)
+    setTermsAgreed(false)
+  }, [])
+
+  const switchAuthMode = useCallback((nextMode) => {
+    if (authActionBusy) return
+    if (googleSignupTicket && nextMode !== 'register') resetSignup()
+    setAuthMode(nextMode === 'register' && registrationClosed ? 'signin' : nextMode)
+    setErrorMsg('')
+  }, [authActionBusy, googleSignupTicket, registrationClosed, resetSignup])
+
+  // Branding may arrive after someone has already tapped Create account.
+  useEffect(() => {
+    if (registrationClosed && authMode === 'register' && !submitting) {
+      resetSignup()
+      setAuthMode('signin')
+      setErrorMsg('')
+    }
+  }, [registrationClosed, authMode, submitting, resetSignup])
+
+  useEffect(() => {
+    if (!isCapacitorNative() || showIosThemeNotice) return undefined
+    if (PolicyPage) return registerNativeBackHandler(() => { navigate(-1); return true })
+    if (authActionBusy) return registerNativeBackHandler(() => true)
+    if ((authMode !== 'signin' && authMode !== 'register') || wantsPasswordChange) return undefined
+    return registerNativeBackHandler(() => {
+      switchAuthMode(googleSignupTicket ? 'signin' : 'welcome')
+      return true
+    })
+  }, [authMode, googleSignupTicket, wantsPasswordChange, authActionBusy, switchAuthMode, PolicyPage, navigate, showIosThemeNotice])
+
+  const beginGoogleSignup = useCallback((ticket) => {
+    const payload = parseGoogleTicket(ticket)
+    setGoogleAuthPhase(null)
+    resetSignup()
+    setErrorMsg('')
+    if (useChatStore.getState().registrationEnabled === false) {
+      setAuthMode('signin')
+      return
+    }
+    if (typeof payload?.email !== 'string' || !payload.email.trim()) {
+      setAuthMode('signin')
+      setErrorMsg('Could not read the Google sign-up details. Please try again.')
+      return
+    }
+    setGoogleSignupTicket(ticket)
+    setRegFullName(typeof payload.name === 'string' ? payload.name : '')
+    setRegEmail(payload.email.trim())
+    setAuthMode('register')
+  }, [resetSignup])
+
   // 1. Consume Google OAuth redirect parameters if returning from Google
   useEffect(() => {
     try {
@@ -478,18 +586,7 @@ export default function ChatLogin() {
       if (parsed.type === 'none') return
 
       if (parsed.type === 'google_signup') {
-        const ticketPayload = parseGoogleTicket(parsed.ticket)
-        Promise.resolve().then(() => {
-          setGoogleAuthPhase(null)
-          setGoogleSignupTicket(parsed.ticket)
-          if (useChatStore.getState().registrationEnabled === false) {
-            setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
-          } else {
-            setAuthMode('register')
-          }
-          setRegFullName(ticketPayload?.name || '')
-          setRegEmail(ticketPayload?.email || '')
-        })
+        beginGoogleSignup(parsed.ticket)
         if (parsed.stripUrl) {
           window.history.replaceState(window.history.state || {}, document.title, window.location.pathname)
         }
@@ -526,11 +623,10 @@ export default function ChatLogin() {
               /* ignore */
             }
             toast.success(`Welcome to ${chatBrandName}, ${data.user?.name || 'User'}!`, { icon: '💬' })
-            navigate(resolveDefaultHomeRoute(data.user?.id), { replace: true })
           })
           .catch((e) => {
             setGoogleAuthPhase(null)
-            setErrorMsg(e.message || 'Could not complete Google sign-in. Please try again.')
+            setErrorMsg(authFailureMessage(e, 'Could not complete Google sign-in. Please try again.'))
           })
         return
       }
@@ -547,10 +643,11 @@ export default function ChatLogin() {
     } catch (e) {
       console.warn('OAuth callback parse error in ChatLogin:', e)
     }
-  }, [navigate, setChatAuth, chatBrandName])
+  }, [setChatAuth, chatBrandName, beginGoogleSignup])
 
   // 1b. Native Google OAuth returns from a Chrome Custom Tab through
   // `jdlxchat://auth?code=...` (code only, never the session token).
+  const lastNativeCallback = useRef(null)
   useEffect(() => {
     if (!isCapacitorNative()) return undefined
     let listener = null
@@ -558,7 +655,7 @@ export default function ChatLogin() {
     ;(async () => {
       try {
         const { App } = await import('@capacitor/app')
-        const handledCodes = new Set()
+        if (!active) return
         const handleUrl = async ({ url }) => {
           let parsed
           try {
@@ -566,7 +663,9 @@ export default function ChatLogin() {
           } catch {
             return
           }
-          if (parsed.protocol !== 'jdlxchat:' || parsed.hostname !== 'auth') return
+          if (!active || parsed.protocol !== 'jdlxchat:' || parsed.hostname !== 'auth') return
+          if (lastNativeCallback.current === url && !parsed.searchParams.has('error')) return
+          lastNativeCallback.current = url
           try {
             const { Browser } = await import('@capacitor/browser')
             await Browser.close()
@@ -574,6 +673,7 @@ export default function ChatLogin() {
             /* tab may already be closed */
           }
 
+          if (!active) return
           const code = parsed.searchParams.get('code')
           const ticket = parsed.searchParams.get('google_signup')
           const error = parsed.searchParams.get('error')
@@ -584,56 +684,51 @@ export default function ChatLogin() {
             return
           }
           if (ticket) {
-            const payload = parseGoogleTicket(ticket)
-            setGoogleAuthPhase(null)
-            setGoogleSignupTicket(ticket)
-            if (useChatStore.getState().registrationEnabled === false) {
-              setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
-            } else {
-              setAuthMode('register')
-            }
-            setRegFullName(payload?.name || '')
-            setRegEmail(payload?.email || '')
-            if (useChatStore.getState().registrationEnabled !== false) setErrorMsg('')
+            beginGoogleSignup(ticket)
             return
           }
           if (!code) return
-          if (handledCodes.has(code)) return
-          handledCodes.add(code)
 
-          const verifier = localStorage.getItem(OAUTH_VERIFIER_KEY)
+          let verifier
+          try {
+            verifier = localStorage.getItem(OAUTH_VERIFIER_KEY)
+            localStorage.removeItem(OAUTH_VERIFIER_KEY)
+          } catch {
+            verifier = null
+          }
           if (!verifier) {
             setGoogleAuthPhase(null)
             setErrorMsg('Google sign-in session expired. Please try again.')
             return
           }
-          localStorage.removeItem(OAUTH_VERIFIER_KEY)
           setErrorMsg('')
           setGoogleAuthPhase('verifying')
           try {
             const data = await exchangeOAuthHandoff(code, verifier)
+            if (!active) return
             if (!data?.chat_token || !data?.user?.id) {
               throw new Error('Invalid sign-in response. Please try again.')
             }
             const { chat_token, user } = data
             setGoogleAuthPhase('finishing')
             setChatAuth(chat_token, user, null)
-            toast.success(`Welcome to ${chatBrandName}, ${user.name || 'User'}!`, { icon: '💬' })
-            navigate(resolveDefaultHomeRoute(user.id), { replace: true })
+            if (wantsPasswordChange) navigate('/login', { replace: true })
+            const brand = useChatStore.getState().officialChatName || 'JDLX Chat'
+            toast.success(`Welcome to ${brand}, ${user.name || 'User'}!`, { icon: '💬' })
           } catch (e) {
             setGoogleAuthPhase(null)
-            setErrorMsg(e.message || 'Could not complete Google sign-in. Please try again.')
+            setErrorMsg(authFailureMessage(e, 'Could not complete Google sign-in. Please try again.'))
           }
         }
 
         // The OS may have killed the app while the Custom Tab was open.
-        const launch = await App.getLaunchUrl()
-        if (launch?.url) await handleUrl(launch)
         const sub = await App.addListener('appUrlOpen', handleUrl)
         if (!active) {
           sub.remove().catch(() => {})
         } else {
           listener = sub
+          const launch = await App.getLaunchUrl()
+          if (active && launch?.url && !lastNativeCallback.current) await handleUrl(launch)
         }
       } catch (e) {
         console.warn('Native OAuth listener failed:', e)
@@ -645,7 +740,7 @@ export default function ChatLogin() {
         listener.remove().catch(() => {})
       }
     }
-  }, [navigate, setChatAuth, chatBrandName])
+  }, [setChatAuth, beginGoogleSignup, navigate, wantsPasswordChange])
 
   // Username live sanitizer: strips email domains safely when `@` or `.tld` is pasted
   const handleUsernameChange = (inputVal) => {
@@ -672,7 +767,11 @@ export default function ChatLogin() {
       const res = await checkUsernameAvailability(clean)
       // A newer keystroke has superseded this check; drop the stale response.
       if (usernameCheckSeqRef.current !== requestId) return
-      if (res && res.available) {
+      if (res?.available && res.sanitized && res.sanitized !== clean) {
+        setUsernameStatus({
+          checking: false, available: false, message: `Please use @${res.sanitized} as your handle.`,
+        })
+      } else if (res && res.available) {
         setUsernameStatus({ checking: false, available: true, message: `@${clean} is available!` })
       } else if (res && res.available === false) {
         setUsernameStatus({
@@ -692,14 +791,27 @@ export default function ChatLogin() {
     }, 350)
   }
 
-  // Handle Sign In submission (Username or Mobile Number + Password)
-  const handleSignInSubmit = async (e) => {
+  // A second Enter / tap can arrive before React disables the submit button.
+  const submitOnce = (submit) => async (e) => {
     e.preventDefault()
+    if (authActionBusy || submittingRef.current) return
+    submittingRef.current = true
+    setSubmitting(true)
     setErrorMsg('')
+    try {
+      await submit()
+    } catch {
+      setErrorMsg('Could not complete this request. Please try again.')
+    } finally {
+      submittingRef.current = false
+      setSubmitting(false)
+    }
+  }
 
+  const handleSignInSubmit = submitOnce(async () => {
     const cleanIdentifier = loginIdentifier.trim()
     if (!cleanIdentifier) {
-      setErrorMsg('Please enter your Username or Mobile Number.')
+      setErrorMsg('Please enter your username, email or mobile number.')
       return
     }
 
@@ -711,16 +823,14 @@ export default function ChatLogin() {
     const result = await loginWithPassword(cleanIdentifier, loginPassword)
     if (result.success) {
       toast.success(`Welcome back, ${result.user?.name || 'User'}!`)
-      navigate(resolveDefaultHomeRoute(result.user?.id), { replace: true })
+      if (wantsPasswordChange) navigate(resolveDefaultHomeRoute(result.user?.id), { replace: true })
     } else {
       setErrorMsg(result.error || 'Login failed. Please check your credentials.')
     }
-  }
+  })
 
   // Handle Registration submission
-  const handleRegisterSubmit = async (e) => {
-    e.preventDefault()
-    setErrorMsg('')
+  const handleRegisterSubmit = submitOnce(async () => {
     if (registrationClosed) {
       setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
       return
@@ -736,8 +846,8 @@ export default function ChatLogin() {
       return
     }
 
-    if (!cleanUsername || cleanUsername.length < 3) {
-      setErrorMsg('Username must be at least 3 characters long.')
+    if (cleanUsername.length < 3 || cleanUsername.length > 30 || !/[a-z]/.test(cleanUsername)) {
+      setErrorMsg('Use 3–30 characters for your username and include at least one letter.')
       return
     }
 
@@ -772,7 +882,7 @@ export default function ChatLogin() {
 
     const passwordPolicyError = getPasswordPolicyError(regPassword)
     if (passwordPolicyError) {
-      setErrorMsg(`${passwordPolicyError} Use 8+ characters with an uppercase letter, a lowercase letter and a number.`)
+      setErrorMsg(passwordPolicyError)
       return
     }
 
@@ -804,17 +914,14 @@ export default function ChatLogin() {
       toast.success(googleSignupTicket
         ? `Google account ready! Welcome to ${chatBrandName}, @${cleanUsername}!`
         : `Account created! Welcome to ${chatBrandName}, @${cleanUsername}!`)
-      navigate('/chat', { replace: true })
+      if (wantsPasswordChange) navigate('/chat', { replace: true })
     } else {
       setErrorMsg(result.error || 'Registration failed. Please check your information.')
     }
-  }
+  })
 
   // Handle Change Password submission (authenticated user changes own password)
-  const handleChangePasswordSubmit = async (e) => {
-    e.preventDefault()
-    setErrorMsg('')
-
+  const handleChangePasswordSubmit = submitOnce(async () => {
     if (!cpCurrentPassword) {
       setErrorMsg('Please enter your current password.')
       return
@@ -838,7 +945,7 @@ export default function ChatLogin() {
 
     const pwPolicyErr = getPasswordPolicyError(cpNewPassword)
     if (pwPolicyErr) {
-      setErrorMsg(`${pwPolicyErr} Use 8+ characters with an uppercase letter, a lowercase letter and a number.`)
+      setErrorMsg(pwPolicyErr)
       return
     }
 
@@ -859,13 +966,13 @@ export default function ChatLogin() {
     } else {
       setErrorMsg(result.error || 'Password change failed. Please try again.')
     }
-  }
+  })
 
   // Login with Google — flows through backend Google OAuth for chat_users identity.
   // Inside the APK this MUST run in a Chrome Custom Tab: Google blocks embedded
   // WebViews, so the app sends a PKCE challenge and receives a one-time code.
   const handleGoogleLogin = async () => {
-    if (googleAuthPhase === 'opening' || googleAuthPhase === 'verifying' || googleAuthPhase === 'finishing') return
+    if (authActionBusy || submittingRef.current) return
     setErrorMsg('')
     setGoogleAuthPhase('opening')
     const backendOrigin = (API_BASE_URL || 'http://localhost:5000/api').replace(/\/api\/?$/, '')
@@ -916,10 +1023,7 @@ export default function ChatLogin() {
   const isNativeApp = isCapacitorNative() || (
     typeof document !== 'undefined' && document.documentElement.classList.contains('jdlx-native-apk')
   )
-  const isGoogleOpening = googleAuthPhase === 'opening'
-  const isGoogleCallbackPending = googleAuthPhase === 'verifying' || googleAuthPhase === 'finishing'
   const isGoogleFinishing = googleAuthPhase === 'finishing'
-  const authActionBusy = loading || isGoogleOpening
   const showGoogleSection = authMode !== 'changepassword' && authMode !== 'welcome' && !googleSignupTicket
 
   const compositeBoxClass = (extra = '') =>
@@ -929,8 +1033,9 @@ export default function ChatLogin() {
         : 'border-white/[0.1] bg-white/[0.04] focus-within:border-[#facc15] focus-within:ring-[3px] focus-within:ring-amber-400/15'
     } ${extra}`
 
-  return (
+  return (<>
     <div
+      inert={Boolean(PolicyPage)}
       data-theme={isLight ? 'light' : 'dark'}
       className={`jdlx-login-canvas app-scroll-root relative w-full font-sans select-text transition-colors duration-200 ${
         isLight ? 'text-slate-900' : 'official-chat-dark dark text-white'
@@ -1421,14 +1526,16 @@ export default function ChatLogin() {
               </div>
             </section>
           ) : (
-          <div
+          <fieldset
             ref={cardRef}
-            className="jdlx-auth-enter relative w-full min-w-0 scroll-mt-16"
+            disabled={authActionBusy}
+            aria-busy={authActionBusy}
+            className="jdlx-auth-enter relative m-0 w-full min-w-0 scroll-mt-16 border-0 p-0"
           >
             {/* Native inline top bar inside form column (no sticky page header) */}
             <div className="mb-5">
               <div className="mb-5 flex h-10 items-center justify-between gap-2 pr-12 sm:pr-0">
-                {!wantsPasswordChange && !googleSignupTicket ? (
+                {!(wantsPasswordChange && chatToken) && !googleSignupTicket ? (
                   <button
                     type="button"
                     onClick={() => switchAuthMode('welcome')}
@@ -1538,6 +1645,7 @@ export default function ChatLogin() {
             {/* Tactile Segmented Mode Switcher */}
             <div
               role="tablist"
+              onKeyDown={moveChoice}
               aria-label="Account actions"
               className={`mb-4 grid ${chatToken ? (registrationClosed ? 'grid-cols-2' : 'grid-cols-3') : (registrationClosed ? 'grid-cols-1' : 'grid-cols-2')} gap-1.5 rounded-2xl p-1.5 ${
                 isLight ? 'bg-slate-100/90' : 'bg-white/[0.05]'
@@ -1547,7 +1655,7 @@ export default function ChatLogin() {
                 type="button"
                 role="tab"
                 aria-selected={authMode === 'signin'}
-                aria-pressed={authMode === 'signin'}
+                tabIndex={authMode === 'signin' ? 0 : -1}
                 onClick={() => switchAuthMode('signin')}
                 className={`flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-1.5 py-2 sm:px-2 whitespace-nowrap ${
                   chatToken ? 'text-[11px] min-[390px]:text-xs' : 'text-xs'
@@ -1568,7 +1676,7 @@ export default function ChatLogin() {
                 type="button"
                 role="tab"
                 aria-selected={authMode === 'register'}
-                aria-pressed={authMode === 'register'}
+                tabIndex={authMode === 'register' ? 0 : -1}
                 onClick={() => switchAuthMode('register')}
                 className={`flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-1.5 py-2 sm:px-2 whitespace-nowrap ${
                   chatToken ? 'text-[11px] min-[390px]:text-xs' : 'text-xs'
@@ -1590,7 +1698,7 @@ export default function ChatLogin() {
                   type="button"
                   role="tab"
                   aria-selected={authMode === 'changepassword'}
-                  aria-pressed={authMode === 'changepassword'}
+                  tabIndex={authMode === 'changepassword' ? 0 : -1}
                   onClick={() => switchAuthMode('changepassword')}
                   className={`flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-1.5 py-2 sm:px-2 whitespace-nowrap text-[11px] min-[390px]:text-xs font-semibold transition-all ${
                     authMode === 'changepassword'
@@ -1673,7 +1781,7 @@ export default function ChatLogin() {
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck="false"
-                      placeholder="@username, email or 10-digit mobile"
+                      placeholder="@username, email or mobile"
                       value={loginIdentifier}
                       onChange={(e) => {
                         if (errorMsg) setErrorMsg('')
@@ -1689,7 +1797,11 @@ export default function ChatLogin() {
                     {loginIdentifier && (
                       <button
                         type="button"
-                        onClick={() => setLoginIdentifier('')}
+                        onClick={(event) => {
+                          setLoginIdentifier('')
+                          setErrorMsg('')
+                          event.currentTarget.form?.querySelector('#login-identifier')?.focus()
+                        }}
                         aria-label="Clear username, email or mobile"
                         className={`ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
                           isLight ? 'text-slate-400 hover:bg-slate-100 hover:text-slate-700' : 'text-zinc-400 hover:bg-white/[0.08] hover:text-white'
@@ -1940,6 +2052,8 @@ export default function ChatLogin() {
                         inputMode="text"
                         autoComplete="off"
                         aria-label="Unique username handle"
+                        aria-invalid={usernameStatus.available === false}
+                        aria-describedby={usernameStatus.message ? 'handle-status' : undefined}
                         autoCapitalize="none"
                         autoCorrect="off"
                         spellCheck="false"
@@ -1968,8 +2082,9 @@ export default function ChatLogin() {
 
                     {usernameStatus.message && (
                       <p
+                        id="handle-status"
                         aria-live="polite"
-                        className={`text-[11px] font-medium transition-all ${
+                        className={`break-words text-[11px] font-medium transition-all ${
                           usernameStatus.available === true
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : usernameStatus.available === false
@@ -1997,6 +2112,7 @@ export default function ChatLogin() {
                     </div>
                     <div
                       role="radiogroup"
+                      onKeyDown={moveChoice}
                       aria-labelledby="reg-gender-label"
                       className={`grid grid-cols-2 gap-2 rounded-xl ${
                         errorMsg === 'Please select your gender.' ? 'ring-2 ring-rose-500/60 p-1' : ''
@@ -2009,6 +2125,7 @@ export default function ChatLogin() {
                             key={opt.value}
                             type="button"
                             role="radio"
+                            tabIndex={selected || (!regGender && opt === GENDER_OPTIONS[0]) ? 0 : -1}
                             aria-checked={selected}
                             onClick={() => {
                               if (errorMsg) setErrorMsg('')
@@ -2116,7 +2233,6 @@ export default function ChatLogin() {
                         title="Enter a 10-digit Indian mobile number"
                         aria-label="Indian mobile number"
                         autoComplete="tel-national"
-                        maxLength={11}
                         placeholder="98765 43210"
                         value={formatIndianPhone(regPhone)}
                         onChange={handlePhoneChange}
@@ -2160,11 +2276,7 @@ export default function ChatLogin() {
                 {googleSignupTicket && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setGoogleSignupTicket('')
-                      setRegEmail('')
-                      switchAuthMode('signin')
-                    }}
+                    onClick={() => switchAuthMode('signin')}
                     className={`w-full py-1 text-center text-[11.5px] font-medium hover:underline ${
                       isLight ? 'text-slate-600' : 'text-zinc-400'
                     }`}
@@ -2202,7 +2314,7 @@ export default function ChatLogin() {
                     I agree to the{' '}
                     <Link
                       to="/terms"
-                      onClick={(e) => e.stopPropagation()}
+                      onClick={(e) => readPolicy(e, '/terms')}
                       className="font-semibold underline underline-offset-2 hover:text-amber-500"
                     >
                       Terms &amp; Conditions
@@ -2210,7 +2322,7 @@ export default function ChatLogin() {
                     and{' '}
                     <Link
                       to="/privacy"
-                      onClick={(e) => e.stopPropagation()}
+                      onClick={(e) => readPolicy(e, '/privacy')}
                       className="font-semibold underline underline-offset-2 hover:text-amber-500"
                     >
                       Privacy Policy
@@ -2309,7 +2421,7 @@ export default function ChatLogin() {
                 <span>Encrypted messaging · Private and secure</span>
               </div>
             </div>
-          </div>
+          </fieldset>
           )}
 
           {/* Web-only Official Android APK Promo Card (strictly hidden inside Android/native APK & Play builds) */}
@@ -2362,6 +2474,7 @@ export default function ChatLogin() {
               <Link
                 key={item.to}
                 to={item.to}
+                onClick={item.to === '/terms' || item.to === '/privacy' ? (e) => readPolicy(e, item.to) : undefined}
                 className={`inline-flex min-h-[26px] items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                   isLight
                     ? 'text-slate-500 hover:bg-slate-200/60 hover:text-slate-900'
@@ -2397,5 +2510,19 @@ export default function ChatLogin() {
         isLight={isLight}
       />
     </div>
-  )
+    {PolicyPage && (
+      <div role="dialog" aria-modal="true" tabIndex={-1} ref={policyRef}
+        aria-label={policy === '/terms' ? 'Terms & Conditions' : 'Privacy Policy'}
+        className="fixed inset-0 z-50">
+        <Suspense fallback={
+          <div className="flex h-full items-center justify-center gap-3 bg-zinc-950 text-white">
+            <Loader2 className="h-5 w-5 animate-spin" role="status" aria-label="Loading document" />
+            <button type="button" onClick={closePolicy}>Back to registration</button>
+          </div>
+        }>
+          <PolicyPage onReturnToSignup={closePolicy} />
+        </Suspense>
+      </div>
+    )}
+  </>)
 }

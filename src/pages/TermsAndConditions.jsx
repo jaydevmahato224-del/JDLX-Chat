@@ -94,11 +94,12 @@ We may update these Terms from time to time. We will post the revised Terms here
 For questions about these Terms, contact us at ${DEFAULT_SUPPORT_EMAIL}. Grievance Officer details are published in our Grievance Redressal Policy.
 `
 
-export default function TermsAndConditions() {
+export default function TermsAndConditions({ onReturnToSignup }) {
   const supportEmail = useChatStore((s) => s.supportEmail) || DEFAULT_SUPPORT_EMAIL
   const defaultContentWithEmail = DEFAULT_TERMS.replaceAll(DEFAULT_SUPPORT_EMAIL, supportEmail)
   return (
     <LegalPolicyPage
+      onReturnToSignup={onReturnToSignup}
       title="Terms & Conditions"
       subtitle={(brand) => `By using ${brand}`}
       icon={ShieldCheck}

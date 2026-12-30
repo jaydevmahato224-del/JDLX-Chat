@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ChevronDown,
   Expand,
@@ -7,7 +8,7 @@ import {
   Minimize2,
   MonitorUp,
   Pause,
-  PictureInPicture2,
+  Move,
   Pin,
   Play,
   RotateCcw,
@@ -15,6 +16,7 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Square,
   Volume2,
   X,
 } from 'lucide-react'
@@ -22,7 +24,8 @@ import { openMusic, resumeRoom, setRoomVideoQuality, useSocial } from './socialS
 import { useVibeCatalogueState, useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { YT_QUALITY_LEVELS, formatYouTubeQuality, isValidYouTubeVideoId } from './youtubePlayerAdapter'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
-import { useVibePictureInPicture } from './useVibePictureInPicture'
+import { useDesktopVibePip, useVibePictureInPicture } from './useVibePictureInPicture'
+import { DesktopPipButton, DesktopPipContent } from './VibeDesktopPip'
 import {
   DEFAULT_AMBIENT_DARK,
   DEFAULT_AMBIENT_LIGHT,
@@ -155,6 +158,50 @@ export const VibeYouTubeSlot = memo(function VibeYouTubeSlot({ surface }) {
   return <div ref={ref} className="jdlx-yt-slot" data-yt-slot={surface} aria-hidden="true" />
 })
 
+// Only the controls move into the dialog's action row. The playing iframe
+// stays mounted even while the lazy chat sheet opens, closes or changes tab.
+function VideoBar({ inSheet, onHover, children, ...props }) {
+  const tools = useSyncExternalStore(
+    subscribeYouTubeAnchors, () => getYouTubeAnchor('sheet-tools'), () => null
+  )
+  // An immediate hover reveal moves the rail out from under a click or drag.
+  // Give pointer-down precedence and leave touch entirely to the tap handler.
+  const hoverTimer = useRef()
+  const cancelHover = useCallback(() => clearTimeout(hoverTimer.current), [])
+  useEffect(() => cancelHover, [cancelHover, onHover, inSheet])
+  const bar = (
+    <div className="jdlx-yt-bar" {...props}
+      onPointerEnter={(event) => {
+        if (!onHover || event.buttons || event.pointerType !== 'mouse' || !window.matchMedia?.('(hover: hover)')?.matches) return
+        hoverTimer.current = setTimeout(onHover, 220)
+      }}
+      onPointerDownCapture={cancelHover}
+      onPointerLeave={cancelHover}
+    >
+      {children}
+    </div>
+  )
+  if (!inSheet) return bar
+  return tools && createPortal(bar, tools)
+}
+
+// Both the status and quality rows can wrap on narrow cards. Measure them
+// only while present, including when switching between the sheet and a float.
+function useStripHeight() {
+  const [height, setHeight] = useState(0)
+  const ref = useCallback((element) => {
+    const measure = () => setHeight(Math.ceil(element.getBoundingClientRect().height))
+    measure()
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null
+    observer?.observe(element)
+    return () => {
+      observer?.disconnect()
+      setHeight(0)
+    }
+  }, [])
+  return [ref, height]
+}
+
 /**
  * Single persistent, policy-compliant YouTube iframe viewport host.
  *
@@ -189,6 +236,7 @@ function VibeYouTubeHost({
     queue,
     currentIndex,
     isRefreshingUrl,
+    offline,
     videoQuality = 'auto',
     effectiveQuality = 'auto',
     autoDowngraded = false,
@@ -205,7 +253,8 @@ function VibeYouTubeHost({
   const hostRef = useRef(null)
   const bodyRef = useRef(null)
   const mountRef = useRef(null)
-  const statusBarRef = useRef(null)
+  const [statusBarRef, statusHeight] = useStripHeight()
+  const [qualityRowRef, qualityHeight] = useStripHeight()
   const dragStateRef = useRef(null)
   const resizeStateRef = useRef(null)
   const fsGestureRef = useRef(null)
@@ -234,7 +283,6 @@ function VibeYouTubeHost({
   }))
   const [viewport, setViewport] = useState(readViewportMetrics)
   const [anchorBox, setAnchorBox] = useState(null)
-  const [statusHeight, setStatusHeight] = useState(0)
   const [scrolledOut, setScrolledOut] = useState(false)
   const [interacting, setInteracting] = useState(null) // null | 'drag' | 'resize' | 'fs-swipe'
   const [gliding, setGliding] = useState(false)
@@ -244,16 +292,18 @@ function VibeYouTubeHost({
   const showPrompt = Boolean(error && (status === 'paused' || status === 'error'))
   const isBuffering = status === 'buffering' || status === 'loading'
   const isPlaying = status === 'playing'
+  const desktopPip = useDesktopVibePip(mountRef,
+    Boolean(currentTrack && !suspended && !roomState && !currentTrack.social),
+    isActiveYouTubeTrack(currentTrack))
   // End/Leave restores a paused solo queue without an iframe. Never reserve
   // an empty viewport for it. Keep loading, buffering and retry controls usable.
   const showPaused = status === 'paused' && vibePlayer.hasYouTubePlayer() &&
-    (activeSurface !== 'list' || fullscreenOpen || sheetVisible || roomModal || floatAfterSheet)
+    (activeSurface !== 'list' || fullscreenOpen || sheetVisible || roomModal || floatAfterSheet || desktopPip)
   const isYouTube = isActiveYouTubeTrack(currentTrack) &&
     (isPlaying || isBuffering || showPrompt || showPaused)
   const isBusy = isBuffering || isRefreshingUrl
   const hasPrev = currentIndex > 0
   const hasNext = currentIndex + 1 < (queue?.length || 0)
-  const hasStatusStrip = showPrompt || isBuffering || mutedByAutoplay
   const qualityBadge = videoQuality === 'auto'
     ? (autoDowngraded && effectiveQuality !== 'auto' ? `Auto · ${formatYouTubeQuality(effectiveQuality)}` : 'Auto')
     : formatYouTubeQuality(videoQuality)
@@ -321,10 +371,12 @@ function VibeYouTubeHost({
       setChromeVisible(false)
       return undefined
     }
-    if (!isPlaying || showPrompt || qualityOpen || interacting === 'drag' || interacting === 'resize') {
+    if (!isPlaying || showPrompt || qualityOpen) {
       setChromeVisible(true)
       return undefined
     }
+    // Freeze the current size for the entire gesture, including hidden controls.
+    if (interacting) return undefined
     if (chromeVisible && typeof window !== 'undefined') {
       chromeTimerRef.current = window.setTimeout(() => {
         chromeTimerRef.current = 0
@@ -429,15 +481,14 @@ function VibeYouTubeHost({
     }
   }, [suspended, isYouTube, status])
 
-  // Register the persistent DOM node as soon as the host mounts for a YouTube track.
+  // A mixed queue can start a video directly inside an existing PiP window.
+  // The controller already owns the right node during an explicit transfer.
+  const pipFrame = desktopPip?.moved ? desktopPip.frame : null
   useLayoutEffect(() => {
-    if (!isYouTube || suspended) return undefined
-    const el = mountRef.current
-    if (!el) return undefined
-    vibePlayer.setYouTubeContainer(el)
-    return () => {
-      vibePlayer.setYouTubeContainer(null)
-    }
+    if (isYouTube && !suspended) vibePlayer.setYouTubeContainer(pipFrame || mountRef.current)
+  }, [isYouTube, suspended, pipFrame])
+  useLayoutEffect(() => {
+    if (isYouTube && !suspended) return () => vibePlayer.setYouTubeContainer(null)
   }, [isYouTube, suspended])
 
   // Dynamic ambient lighting sampled from permitted track artwork/thumbnail.
@@ -480,25 +531,6 @@ function VibeYouTubeHost({
       vv?.removeEventListener('scroll', update)
     }
   }, [isYouTube])
-
-  // Measure optional status/error strip height so frame geometry stays exact.
-  useLayoutEffect(() => {
-    if (!isYouTube || suspended || !hasStatusStrip) {
-      setStatusHeight(0)
-      return undefined
-    }
-    const el = statusBarRef.current
-    if (!el) return undefined
-    const measure = () => {
-      const h = Math.ceil(el.getBoundingClientRect().height)
-      setStatusHeight(h)
-    }
-    measure()
-    if (typeof ResizeObserver !== 'function') return undefined
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [isYouTube, suspended, hasStatusStrip, error, status])
 
   // Resolve requested mode for this screen.
   const desiredBaseMode = floatAfterSheet && !roomState ? 'floating' : activeSurface === 'list'
@@ -604,12 +636,12 @@ function VibeYouTubeHost({
   }, [viewport, topClearancePx, bottomClearancePx, keyboardOpen])
 
   // Resolve whether external chrome bars should be expanded or collapsed to borderless pill.
-  const effectiveChromeVisible = !activeSurface || chromeVisible || qualityOpen || !isPlaying || showPrompt || interacting === 'drag' || interacting === 'resize'
+  const effectiveChromeVisible = !activeSurface || chromeVisible || qualityOpen || !isPlaying || showPrompt
+  const headerHeight = effectiveChromeVisible ? 51 : 14
 
   // Compute docked geometry when docked inside an active surface anchor.
   const dockGeometry = useMemo(() => {
     if (!activeSurface || !anchorBox || desiredBaseMode !== 'dock') return null
-    const headerH = effectiveChromeVisible ? 51 : 14
     const transportH = activeSurface === 'vibe' && effectiveChromeVisible ? 50 : 0
     return computeDockGeometry({
       surface: activeSurface,
@@ -618,11 +650,11 @@ function VibeYouTubeHost({
       slotTop: anchorBox.top,
       keyboardOpen,
       statusHeight,
-      headerHeight: headerH,
+      headerHeight,
       transportHeight: transportH,
       preferredWidth: activeSurface === 'list' ? null : savedPref?.width ?? null,
     })
-  }, [activeSurface, anchorBox, desiredBaseMode, viewport.vh, keyboardOpen, statusHeight, savedPref?.width, effectiveChromeVisible])
+  }, [activeSurface, anchorBox, desiredBaseMode, viewport.vh, keyboardOpen, statusHeight, savedPref?.width, headerHeight, effectiveChromeVisible])
 
   // Determine final effective display mode:
   // room > fullscreen > sheet > floating > dock
@@ -834,8 +866,8 @@ function VibeYouTubeHost({
     const el = hostRef.current
     if (!el) return undefined
     const syncHeight = () => {
-      const h = Math.ceil(el.getBoundingClientRect().height)
-      if (h > 0) rootStyle.setProperty('--jdlx-yt-host-height', `${h + 10}px`)
+      const h = el.getBoundingClientRect().height
+      if (h > 0) rootStyle.setProperty('--jdlx-yt-host-height', `${h}px`)
     }
     syncHeight()
     let observer = null
@@ -851,7 +883,7 @@ function VibeYouTubeHost({
 
   // Compute floating & fullscreen geometries.
   const showResizeFooter = Boolean(activeSurface && mode === 'floating' && !keyboardOpen)
-  const floatingChromeHeight = (showResizeFooter ? 8 : 0) + (effectiveChromeVisible ? 51 : 14)
+  const floatingChromeHeight = headerHeight + (showResizeFooter ? 14 : 0) + qualityHeight
   const floatingGeo = useMemo(() => {
     if (mode !== 'floating') return null
     const savedWidth = size === 'large'
@@ -1336,10 +1368,13 @@ function VibeYouTubeHost({
     window.addEventListener('pointercancel', onEnd)
   }, [activeSurface, mode, floatingBounds, floatingChromeHeight, statusHeight, commitSurfacePref])
 
-  if (!isYouTube || suspended) return null
+  const pipContent = desktopPip && <DesktopPipContent session={desktopPip} />
+  if (!isYouTube || suspended) return pipContent
 
   const canDockOnSurface = Boolean(activeAnchorEl)
   const isSplitLayout = Boolean(isDockedInSlot && dockGeometry?.layout === 'split')
+  const compactFloat = mode === 'floating' && floatingGeo.width < 275
+  const pipButton = soloVideo && (isPlaying || desktopPip) && <DesktopPipButton />
 
   // Compute GPU-composited transform positioning & exact iframe dimensions (zero CSS guesswork).
   const hostStyle = {
@@ -1353,11 +1388,6 @@ function VibeYouTubeHost({
   if (mode === 'fullscreen' && fullscreenGeo) {
     frameWrapStyle.width = `${fullscreenGeo.frameWidth}px`
     frameWrapStyle.height = `${fullscreenGeo.frameHeight}px`
-  } else if (mode === 'sheet' || mode === 'room') {
-    const capW = mode === 'sheet' ? 388 : 368
-    const boxW = Math.max(YT_MIN_WIDTH, Math.min(viewport.vw - 20, capW))
-    frameWrapStyle.width = '100%'
-    frameWrapStyle.height = `${Math.max(YT_MIN_HEIGHT, Math.round((boxW * 9) / 16))}px`
   } else if (mode === 'floating' && floatingGeo) {
     hostStyle.left = '0px'
     hostStyle.top = '0px'
@@ -1474,6 +1504,7 @@ function VibeYouTubeHost({
             </span>
           </div>
           <div className="jdlx-yt-fs-actions">
+            {pipButton}
             <button
               type="button"
               className="jdlx-yt-quality-btn"
@@ -1529,10 +1560,11 @@ function VibeYouTubeHost({
 
       {/* Top borderless grabber pill & auto-collapsible chrome bar (never overlaps iframe) */}
       {!isSplitLayout && mode !== 'fullscreen' && (
-        <div
-          className="jdlx-yt-bar"
+        <VideoBar
+          inSheet={mode === 'sheet'}
           data-drag-handle={activeSurface && mode !== 'sheet' && mode !== 'room' ? 'true' : undefined}
           onPointerDown={handleDragStart}
+          onHover={!sheetVisible && !interacting ? showChromeBriefly : undefined}
         >
           {activeSurface && mode !== 'sheet' && mode !== 'room' && (
             <div
@@ -1546,11 +1578,12 @@ function VibeYouTubeHost({
           <div className="jdlx-yt-bar-collapse">
             <div className="jdlx-yt-bar-collapse-inner">
               <div className="jdlx-yt-bar-row">
-                <span className="jdlx-yt-badge">YT</span>
-                {mode === 'sheet' || mode === 'room' ?
-                  <span className="jdlx-yt-title" title={currentTrack.title} dir="auto">{currentTrack.title}</span> :
+                {mode !== 'sheet' && !compactFloat && <span className="jdlx-yt-badge">YT</span>}
+                {mode === 'room' && <span className="jdlx-yt-title" title={currentTrack.title} dir="auto">{currentTrack.title}</span>}
+                {mode !== 'sheet' && mode !== 'room' && (
                   <button type="button" className="jdlx-yt-title text-start" title={currentTrack.title}
-                    dir="auto" aria-label={`Open player for ${currentTrack.title}`} onClick={openQueue}>{currentTrack.title}</button>}
+                    dir="auto" aria-label={`Open player for ${currentTrack.title}`} onClick={openQueue}>{currentTrack.title}</button>
+                )}
 
                 <button
                   type="button"
@@ -1560,8 +1593,9 @@ function VibeYouTubeHost({
                   title="Video quality (auto-lowers on slow internet)"
                   onClick={() => setQualityOpen((v) => !v)}
                 >
+                  {mode === 'sheet' && <span>{offline ? 'Offline' : 'YouTube'}</span>}
                   <SlidersHorizontal size={12} aria-hidden="true" />
-                  <span>{qualityBadge}</span>
+                  {!compactFloat && <span>{qualityBadge}</span>}
                 </button>
 
                 {canDockOnSurface && mode === 'floating' && (
@@ -1575,6 +1609,7 @@ function VibeYouTubeHost({
                     <Pin size={14} aria-hidden="true" />
                   </button>
                 )}
+                {mode !== 'sheet' && !compactFloat && pipButton}
                 {activeSurface && mode === 'dock' && (
                   <button
                     type="button"
@@ -1583,7 +1618,7 @@ function VibeYouTubeHost({
                     title="Float player"
                     onClick={switchToFloat}
                   >
-                    <PictureInPicture2 size={14} aria-hidden="true" />
+                    <Move size={14} aria-hidden="true" />
                   </button>
                 )}
                 {(mode === 'floating' || (!activeSurface && mode === 'dock')) && (
@@ -1606,32 +1641,33 @@ function VibeYouTubeHost({
                     title="Fullscreen view"
                     onClick={() => toggleFullscreen(true)}
                   >
-                    <Maximize2 size={14} aria-hidden="true" />
+                    <Maximize2 size={mode === 'sheet' ? 17 : 14} aria-hidden="true" />
                   </button>
                 )}
-                {mode !== 'room' && (
+                {mode !== 'room' && mode !== 'sheet' && (
                   <button
                     type="button"
                     className="jdlx-yt-btn"
-                    aria-label={sheetVisible ? 'Minimize player' : 'Open player queue'}
-                    title={sheetVisible ? 'Minimize player' : 'Queue & details'}
+                    aria-label="Open player queue"
+                    title="Queue & details"
                     onClick={openQueue}
                   >
-                    {sheetVisible ? <Minimize2 size={14} aria-hidden="true" /> : <MonitorUp size={14} aria-hidden="true" />}
+                    <MonitorUp size={14} aria-hidden="true" />
                   </button>
                 )}
                 <button
                   type="button"
                   className="jdlx-yt-btn"
                   aria-label="Close YouTube player"
-                  title="Close player"
+                  title={mode === 'sheet' ? 'Stop playback' : 'Close player'}
                   onClick={closePlayer}
                 >
-                  <X size={15} aria-hidden="true" />
+                  {mode === 'sheet' ? <Square size={14} fill="currentColor" aria-hidden="true" /> : <X size={15} aria-hidden="true" />}
                 </button>
               </div>
               {qualityOpen && (
-                <div className="jdlx-yt-quality-row" role="group" aria-label="Video quality">
+                <div ref={mode === 'floating' ? qualityRowRef : undefined}
+                  className="jdlx-yt-quality-row" role="group" aria-label="Video quality">
                   {YT_QUALITY_LEVELS.map((level) => (
                     <button
                       key={level.value}
@@ -1647,13 +1683,17 @@ function VibeYouTubeHost({
               )}
             </div>
           </div>
-        </div>
+        </VideoBar>
       )}
 
       {/* Permanent body depth so mountRef iframe never unmounts or reloads across mode switches */}
       <div ref={bodyRef} className={mode === 'fullscreen' ? 'jdlx-yt-fs-stage' : 'jdlx-yt-body'}>
         <div className="jdlx-yt-frame-wrap" style={frameWrapStyle}>
           <div ref={mountRef} className="jdlx-yt-mount" />
+          {desktopPip?.moved && <div className="jdlx-yt-pip-return">
+            Playing in picture-in-picture
+            <DesktopPipButton className="jdlx-yt-action" returning />
+          </div>}
         </div>
 
         {isSplitLayout && mode !== 'fullscreen' && (
@@ -1676,6 +1716,7 @@ function VibeYouTubeHost({
                 )}
               </div>
               <div className="jdlx-yt-side-modes">
+                {pipButton}
                 <button
                   type="button"
                   className="jdlx-yt-quality-btn"
@@ -1703,7 +1744,7 @@ function VibeYouTubeHost({
                   title="Switch to floating player"
                   onClick={switchToFloat}
                 >
-                  <PictureInPicture2 size={15} aria-hidden="true" />
+                  <Move size={15} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
@@ -1983,6 +2024,7 @@ function VibeYouTubeHost({
           />
         </div>
       )}
+      {pipContent}
     </aside>
   )
 }

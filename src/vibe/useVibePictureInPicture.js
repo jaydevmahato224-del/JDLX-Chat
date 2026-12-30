@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
+import toast from 'react-hot-toast'
+import { bindDesktopPip } from './desktopPip'
 import { isCapacitorNative } from '../config'
 import { syncNativeVibePip } from '../utils/callNative'
 import { useSocial } from './socialStore'
@@ -85,4 +87,16 @@ export function useVibePictureInPicture(mountRef, playing, mode) {
     window.addEventListener('jdlx:vibe-video-hidden', pauseHiddenVideo)
     return () => window.removeEventListener('jdlx:vibe-video-hidden', pauseHiddenVideo)
   }, [])
+}
+
+export function useDesktopVibePip(mountRef, enabled, video) {
+  const [session, setSession] = useState(null)
+  useLayoutEffect(() => {
+    if (!enabled) return
+    return bindDesktopPip({
+      win: window, player: vibePlayer, mountRef, onChange: setSession,
+      onError: () => toast.error('Could not open picture-in-picture. Check browser permissions.'),
+    })
+  }, [mountRef, enabled])
+  return enabled && session ? { ...session, video, moved: video && session.ready } : null
 }

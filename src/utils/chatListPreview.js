@@ -32,6 +32,21 @@ function isRawEncryptedText(value) {
   )
 }
 
+// Search the same information the row is allowed to expose. A locked
+// preview must not be discoverable by trying different search terms.
+export function matchesChatRow(conv, query, { nickname = '', locked = false } = {}) {
+  const q = String(query ?? '').trim().toLowerCase()
+  if (!q) return true
+  const includes = (value) => typeof value === 'string' && value.toLowerCase().includes(q)
+  if ([nickname, conv.contact_name, conv.name, conv.other_user?.name].some(includes)) return true
+  const handle = q.replace(/^@/, '')
+  if (handle && [conv.contact_username, conv.other_user?.username].some(
+    (value) => typeof value === 'string' && value.toLowerCase().includes(handle)
+  )) return true
+  if (locked || conv.last_message_type === 'deleted') return false
+  return [conv.last_message_title, conv.last_message].some((value) => includes(value) && !isRawEncryptedText(value))
+}
+
 function truncateSnippet(text, maxLen = 24) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim()
   if (!clean) return ''

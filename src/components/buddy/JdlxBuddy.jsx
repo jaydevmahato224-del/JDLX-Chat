@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import JdlxBuddySvg from './JdlxBuddySvg'
-import { useVibeCatalogueState } from '../../vibe/useVibePlayerStore'
+import { useVibeCatalogueState, vibePlayer } from '../../vibe/useVibePlayerStore'
 import { isCapacitorNative } from '../../config'
 import { collectVisibleBubbles, oncePerFrame, watchBuddyVisibility } from '../../buddy/buddyRuntime'
 import { triggerHaptic } from '../../utils/haptics'
@@ -50,8 +50,12 @@ import {
   computeSurfacePerchSeat,
   computeTargetAwareTooltip,
   computeTargetHighlightBox,
+  computeVibeSeekSeat,
   computeVibeSheetSeat,
+  computeYouTubePopupSeat,
+  doesBoxOverlapRect,
   findDropSurfacePerch,
+  findDropYouTubePopupPerch,
   findHintTarget,
   findProfileDropSpot,
   findVibeSheetDropSpot,
@@ -59,10 +63,14 @@ import {
   getProfileSurfaceLinePool,
   getSearchContainerElement,
   getVibeSheetLinePool,
+  getYouTubePopupObstacle,
   isElementVisibleForBuddy,
   isSearchInputElement,
+  isVibeSeekBarVisible,
   measureProfileMetaRight,
   pickAutonomousSurface,
+  pickClearRoamX,
+  readSeekBarProgress,
   resolveProfileFieldFocus,
   resolveScrollContainer,
 } from '../../buddy/buddySurfaces'
@@ -132,6 +140,8 @@ function findBubbleElement(container, bubbleId) {
 
 function roomEntry(container, rect, size, animate) {
   const obstacles = collectVisibleBubbles(container, rect).map(b => b.rect)
+  const ytObstacle = container?.ownerDocument ? getYouTubePopupObstacle(container.ownerDocument, readViewportMetrics(), rect.bottom) : null
+  if (ytObstacle) obstacles.push(ytObstacle.activeRect)
   const disc = container?.parentElement?.querySelector('.vcd-slot[data-placement="floating"] .vcd-toggle')
   const preferRight = animate && Math.random() < 0.5
   const preferHeader = !animate || Math.random() < 0.5
@@ -195,7 +205,8 @@ function JdlxBuddy({
   const pageVisible = usePageVisible(native)
   const { status: vibeStatus, currentTrack, queue, sheetOpen: vibeSheetRawOpen } = useVibeCatalogueState()
   const vibeTrackId = currentTrack?.id ?? null
-  const vibeSheetOpen = Boolean(isVibeMode && vibeSheetRawOpen && currentTrack && !profileOpen)
+  const vibeSheetOpen = Boolean(vibeSheetRawOpen && currentTrack && !profileOpen && !isQuietMode && !isLoginMode)
+  const isYouTubePopupWatch = Boolean(currentTrack?.playback_provider === 'youtube' && !vibeSheetOpen && !profileOpen && !isQuietMode && !isLoginMode)
   const vibeAudioDock = isVibeMode && Boolean(currentTrack ? currentTrack.playback_provider !== 'youtube' : queue?.length)
 
   const enabled = Boolean(prefs?.enabled)
@@ -293,7 +304,9 @@ function JdlxBuddy({
   const profileAnchorRef = useRef(null) // { anchorMode, avatarEl, cardEl, metaEl, dialogEl }
   const vibeSheetOpenRef = useRef(vibeSheetOpen)
   vibeSheetOpenRef.current = vibeSheetOpen
-  const vibeSheetAnchorRef = useRef(null) // { el, sheetEl, feature, offsetX }
+  const vibeSheetAnchorRef = useRef(null) // { el, sheetEl, feature, offsetX, lastProgress }
+  const scrubbingSeekRef = useRef(false)
+  const lastSeekJumpRef = useRef(0)
   const prevProfileTabRef = useRef(profileTab)
   const prevCostumeIdRef = useRef(prefs?.costumeId || 'classic_gold')
   const typingAnticRef = useRef(null) // { kind, pose, ratioX, linePool }
@@ -476,6 +489,64 @@ function JdlxBuddy({
     if (!actor) return
     if (actor.style.clipPath) actor.style.clipPath = ''
     if (actor.dataset.buddyEmerge) delete actor.dataset.buddyEmerge
+    if (actor.dataset.buddySeekClip) delete actor.dataset.buddySeekClip
+  }, [])
+
+  const applySeekClip = useCallback((clipTop) => {
+    const actor = actorRef.current
+    const body = bodyRef.current
+    if (!actor || !body) return
+    const clipPx = Math.max(0, Math.round(clipTop - body.y))
+    if (clipPx > 0) {
+      actor.style.clipPath = `inset(${clipPx}px -999px -999px -999px)`
+      actor.dataset.buddySeekClip = 'true'
+    } else if (actor.dataset.buddySeekClip) {
+      actor.style.clipPath = ''
+      delete actor.dataset.buddySeekClip
+    }
+  }, [])
+
+  const setSeekPerchAttr = useCallback((active) => {
+    const overlay = overlayRef.current
+    if (!overlay) return
+    if (active) {
+      if (overlay.dataset.seekPerch !== 'true') overlay.dataset.seekPerch = 'true'
+    } else if (overlay.dataset.seekPerch) {
+      delete overlay.dataset.seekPerch
+    }
+  }, [])
+
+  const setYtPerchAttr = useCallback((active) => {
+    const overlay = overlayRef.current
+    if (!overlay) return
+    if (active) {
+      if (overlay.dataset.ytPerch !== 'true') overlay.dataset.ytPerch = 'true'
+    } else if (overlay.dataset.ytPerch) {
+      delete overlay.dataset.ytPerch
+    }
+  }, [])
+
+  const lastYtSpeechAtRef = useRef(0)
+
+  const resolveVisibleVibeSeekTarget = useCallback(() => {
+    if (typeof document === 'undefined') return null
+    const sheetEl = document.querySelector('[data-buddy-player-sheet="true"]')
+    const seekEl = sheetEl?.querySelector?.('[data-buddy-seek="true"]') || null
+    if (!sheetEl || !seekEl) return null
+    const vv = readViewportMetrics()
+    const floor = vv.top + vv.h
+    if (!isVibeSeekBarVisible(seekEl, vv, floor)) return null
+    const rect = seekEl.getBoundingClientRect()
+    const bounds = getElementClipBounds(seekEl, vv, floor)
+    const progress = readSeekBarProgress(seekEl)
+    const seat = computeVibeSeekSeat(rect, {
+      progress,
+      viewport: vv,
+      bounds,
+      spriteSize: spriteSizeRef.current,
+    })
+    if (!seat) return null
+    return { sheetEl, seekEl, rect, bounds, progress, seat }
   }, [])
 
   const applyAvatarClip = useCallback((avatarTop) => {
@@ -861,7 +932,7 @@ function JdlxBuddy({
           }
         }
         if (perchedBubbleRef.current) syncPerchRef.current?.()
-        if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current) {
+        if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || vibeSheetAnchorRef.current) {
           const anchor = guideTargetRef.current || perchedSurfaceRef.current
           if (anchor?.anchorMode === 'beside_left') body.facing = 'right'
           else if (anchor?.anchorMode === 'beside_right') body.facing = 'left'
@@ -929,7 +1000,7 @@ function JdlxBuddy({
       'scrollRehop', 'typingSay', 'typingLeave', 'typingSlow', 'typingAntic', 'returnAfterToss',
       'wallPeekWait', 'wallPeekWalk', 'headerSlip', 'climbDelay', 'climbResume', 'climbFade',
       'speech', 'reaction', 'hintOpen', 'hintClose', 'searchBlur', 'searchResultCheck', 'surfaceSay',
-      'profileWait']) clearTimer(key)
+      'profileWait', 'vibeSheetWait']) clearTimer(key)
     dragRef.current = null
     isThrownRef.current = false
     perchedBubbleRef.current = null
@@ -938,6 +1009,9 @@ function JdlxBuddy({
     searchSessionRef.current = null
     profileEmergeRef.current = null
     profileAnchorRef.current = null
+    scrubbingSeekRef.current = false
+    setSeekPerchAttr(false)
+    setYtPerchAttr(false)
     clearProfileClip()
     setSearchActive(false)
     setHighlightTarget(null)
@@ -967,7 +1041,7 @@ function JdlxBuddy({
     setPersonaPose('peek')
     setParticles([])
     setImpactRings([])
-  }, [activeRoomKey, pageMode, isBottomLedgeMode, enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop, applyBodyDom, clearTimer, clearProfileClip])
+  }, [activeRoomKey, pageMode, isBottomLedgeMode, enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop, applyBodyDom, clearTimer, clearProfileClip, setSeekPerchAttr, setYtPerchAttr])
 
   // Jump cleanly to a visible chat bubble top edge (or safe chat-room bottom ledge)
   const hopToChatRoomSpot = useCallback(({ preferNewest = false, quiet = false } = {}) => {
@@ -980,6 +1054,8 @@ function JdlxBuddy({
     const cRect = container.getBoundingClientRect()
     if (cRect.width < 120 || cRect.height < 120) return false
 
+    const vv = readViewportMetrics()
+    const ytObstacle = getYouTubePopupObstacle(document, vv, layoutRef.current.roomBottom)
     const bubbles = collectVisibleBubbles(container, cRect)
     const perch = pickChatBubblePerch({
       bubbles,
@@ -988,11 +1064,14 @@ function JdlxBuddy({
       spriteSize: sz,
       currentBubbleId: perchedBubbleRef.current?.id || null,
       preferNewest,
+      obstacles: ytObstacle ? [ytObstacle.activeRect] : [],
     })
 
     if (perch) {
+      setYtPerchAttr(false)
       const targetEl = findBubbleElement(container, perch.id)
       const targetRect = targetEl?.getBoundingClientRect()
+      perchedSurfaceRef.current = null
       perchedBubbleRef.current = {
         id: perch.id,
         offsetX: targetRect ? perch.x - targetRect.left : 14,
@@ -1017,25 +1096,49 @@ function JdlxBuddy({
       return true
     }
 
-    // Fallback: sit / stroll on open chat room ledge above composer
+    // Fallback: sit / stroll on open chat room ledge above composer, clear of any YouTube popup!
     perchedBubbleRef.current = null
     const floorY = Math.round(cRect.bottom - sz - 8)
-    const ledgeX = Math.round(
-      clamp(
-        cRect.left + 16 + Math.random() * Math.max(20, cRect.width - sz - 36),
-        cRect.left + 10,
-        cRect.right - sz - 10
-      )
-    )
+    const minLedgeX = Math.round(cRect.left + 10)
+    const maxLedgeX = Math.round(Math.max(minLedgeX, cRect.right - sz - 10))
+    const rawLedgeX = Math.round(clamp(cRect.left + 16 + Math.random() * Math.max(20, cRect.width - sz - 36), minLedgeX, maxLedgeX))
+    const ledgeX = ytObstacle
+      ? pickClearRoamX({ minX: minLedgeX, maxX: maxLedgeX, floorY, spriteSize: sz, obstacleRect: ytObstacle.activeRect, preferredX: rawLedgeX })
+      : rawLedgeX
+    if (ledgeX == null && ytObstacle && ytObstacle.mode !== 'dock_list') {
+      const seat = computeYouTubePopupSeat(ytObstacle, { viewport: vv, roomBottom: layoutRef.current.roomBottom, spriteSize: sz, currentX: body.x })
+      if (seat) {
+        perchedSurfaceRef.current = {
+          el: ytObstacle.el,
+          scroller: null,
+          kind: 'grid_card',
+          feature: 'yt_popup',
+          offsetX: seat.offsetX,
+          anchorMode: seat.anchorMode,
+          avoidTopRightPx: 0,
+        }
+        setYtPerchAttr(seat.anchorMode === 'top')
+        onShelfRef.current = true
+        setOnShelf(true)
+        setPersonaPose(vibeStatus === 'playing' ? 'idle' : 'sit_perch')
+        launchJumpTo(body, seat.x, seat.y, { arcHeight: 28, floorYAfter: seat.y, crouchSec: 0.05 })
+        startPhysicsLoop()
+        return true
+      }
+    }
+    setYtPerchAttr(false)
+    perchedSurfaceRef.current = null
+    const finalX = ledgeX ?? rawLedgeX
     onShelfRef.current = true
     setOnShelf(true)
     setPersonaPose(quiet ? 'peek' : 'sit_perch')
-    launchJumpTo(body, ledgeX, floorY, { arcHeight: 28, floorYAfter: floorY, crouchSec: 0.07 })
+    launchJumpTo(body, finalX, floorY, { arcHeight: 28, floorYAfter: floorY, crouchSec: 0.07 })
     startPhysicsLoop()
     return true
-  }, [messagesContainerRef, motionEnabled, startPhysicsLoop, sayFromPool, clearTimer])
+  }, [messagesContainerRef, motionEnabled, vibeStatus, setYtPerchAttr, startPhysicsLoop, sayFromPool, clearTimer])
 
   const getSurfaceLinePool = useCallback((feature, el = null) => {
+    if (feature === 'yt_popup') return 'yt_popup_perch'
     if (feature === 'vibe_track') {
       if (el?.dataset?.playing === 'true') return 'grid_vibe_playing'
       if (el?.dataset?.provider === 'youtube') return 'grid_vibe_video'
@@ -1081,6 +1184,7 @@ function JdlxBuddy({
     if (isGuide) guideTargetRef.current = record
     else perchedSurfaceRef.current = record
 
+    setYtPerchAttr(!isGuide && surface.feature === 'yt_popup' && (surface.seat.anchorMode || 'top') === 'top')
     onShelfRef.current = true
     setOnShelf(true)
     if (!isGuide && !searchActiveRef.current) setPersonaPose(quiet ? 'sit_perch' : pose)
@@ -1122,7 +1226,7 @@ function JdlxBuddy({
       }, motionEnabled ? 580 : 120)
     }
     return true
-  }, [motionEnabled, startPhysicsLoop, applyBodyDom, syncSpotlightDom, getSurfaceLinePool, sayFromPool, clearTimer])
+  }, [motionEnabled, setYtPerchAttr, startPhysicsLoop, applyBodyDom, syncSpotlightDom, getSurfaceLinePool, sayFromPool, clearTimer])
 
   const hopToAnyGridCard = useCallback(({ preferCurrentTrack = false, speak = false, quiet = false } = {}) => {
     if (typeof document === 'undefined' || !motionEnabled || isQuietMode || isLoginMode) return false
@@ -1152,6 +1256,27 @@ function JdlxBuddy({
     if (!body || body.dragging || body.stunState !== 'none') return
     if (searchActiveRef.current || guideTargetRef.current) return
     if (vibeSheetOpenRef.current) {
+      const seekTarget = resolveVisibleVibeSeekTarget()
+      if (seekTarget) {
+        vibeSheetAnchorRef.current = {
+          el: seekTarget.seekEl,
+          sheetEl: seekTarget.sheetEl,
+          feature: 'vibe_player_seek',
+          offsetX: seekTarget.seat.offsetX,
+          lastProgress: seekTarget.progress,
+        }
+        onShelfRef.current = true
+        setOnShelf(true)
+        setSeekPerchAttr(true)
+        setPersonaPose(vibeStatus === 'playing' ? 'idle' : (vibeStatus === 'loading' || vibeStatus === 'buffering') ? 'think' : 'sit_perch')
+        launchJumpTo(body, seekTarget.seat.x, seekTarget.seat.y, {
+          arcHeight: Math.min(44, Math.max(18, Math.abs(body.y - seekTarget.seat.y) * 0.22)),
+          floorYAfter: seekTarget.seat.y,
+          crouchSec: 0.05,
+        })
+        startPhysicsLoop()
+        return
+      }
       const sheetEl = document.querySelector('[data-buddy-player-sheet="true"]')
       const sheetRect = sheetEl?.getBoundingClientRect?.() || null
       if (sheetRect) {
@@ -1162,9 +1287,11 @@ function JdlxBuddy({
           spriteSize: spriteSizeRef.current,
         })
         if (dest) {
-          vibeSheetAnchorRef.current = { el: sheetEl, sheetEl, feature: dest.anchorMode, offsetX: dest.offsetX }
+          vibeSheetAnchorRef.current = { el: sheetEl, sheetEl, feature: dest.anchorMode, offsetX: dest.offsetX, lastProgress: 0 }
           onShelfRef.current = true
           setOnShelf(true)
+          setSeekPerchAttr(false)
+          clearProfileClip()
           setPersonaPose('sit_perch')
           launchJumpTo(body, dest.x, dest.y, {
             arcHeight: Math.min(44, Math.max(20, Math.abs(body.y - dest.y) * 0.2)),
@@ -1201,6 +1328,26 @@ function JdlxBuddy({
       return
     }
     if (chatRoomActiveRef.current && roamingEnabled) {
+      const vv = readViewportMetrics()
+      const ytObstacle = getYouTubePopupObstacle(document, vv, layoutRef.current.roomBottom)
+      if (ytObstacle && ytObstacle.mode !== 'dock_list' && doesBoxOverlapRect(
+        { left: body.x, top: body.y, right: body.x + spriteSizeRef.current, bottom: body.y + spriteSizeRef.current },
+        ytObstacle.activeRect,
+        4
+      )) {
+        const seat = computeYouTubePopupSeat(ytObstacle, { viewport: vv, roomBottom: layoutRef.current.roomBottom, spriteSize: spriteSizeRef.current, currentX: body.x })
+        if (seat) {
+          perchedBubbleRef.current = null
+          perchedSurfaceRef.current = { el: ytObstacle.el, scroller: null, kind: 'grid_card', feature: 'yt_popup', offsetX: seat.offsetX, anchorMode: seat.anchorMode, avoidTopRightPx: 0 }
+          setYtPerchAttr(seat.anchorMode === 'top')
+          onShelfRef.current = true
+          setOnShelf(true)
+          setPersonaPose(vibeStatus === 'playing' ? 'idle' : 'sit_perch')
+          launchJumpTo(body, seat.x, seat.y, { arcHeight: 28, floorYAfter: seat.y, crouchSec: 0 })
+          startPhysicsLoop()
+          return
+        }
+      }
       hopToChatRoomSpot()
       return
     }
@@ -1235,7 +1382,7 @@ function JdlxBuddy({
     const body = bodyRef.current
     const lay = layoutRef.current
     const sz = spriteSizeRef.current
-    if (!body || !motionEnabled || body.dragging || isThrownRef.current || climbRef.current || body.stunState !== 'none') {
+    if (!body || !motionEnabled || body.dragging || isThrownRef.current || climbRef.current || body.stunState !== 'none' || perchedSurfaceRef.current?.feature === 'yt_popup') {
       return false
     }
     const topY = Math.max(8, lay.roomTop + 4)
@@ -1697,33 +1844,104 @@ function JdlxBuddy({
       // 3. Autonomous / manually dropped grid card perch (Vibe cards, Spotlight, Info cards, etc.)
       const perch = perchedSurfaceRef.current
       if (!perch?.el) {
-        // 3b. VibePlayerSheet anchor: stay glued to player sheet rim / artwork / controls / queue header
+        // 3b. VibePlayerSheet anchor: dance directly on the visible progress bar
+        // (tracking the live thumb position & clipping behind sticky tabs while
+        // scrolling), or fall back to the sheet rim when hidden/scrolled away.
         const va = vibeSheetAnchorRef.current
         if (vibeSheetOpenRef.current && va) {
           const sheetEl = va.sheetEl?.isConnected ? va.sheetEl : document.querySelector('[data-buddy-player-sheet="true"]')
           const sheetRect = sheetEl?.getBoundingClientRect?.() || null
           if (!sheetRect) return
-          const targetEl = va.el?.isConnected && isElementVisibleForBuddy(va.el, { minWidth: sz + 8, minHeight: 20 })
+
+          const canAutoSeek = va.feature === 'vibe_player_seek' || va.feature === 'vibe_player_sheet'
+          const seekTarget = canAutoSeek ? resolveVisibleVibeSeekTarget() : null
+          if (seekTarget) {
+            const { seekEl, bounds, progress, seat } = seekTarget
+            const prevProgress = Number.isFinite(va.lastProgress) ? va.lastProgress : progress
+            const nextFacing = progress < prevProgress - 0.002 ? 'left' : progress > prevProgress + 0.002 ? 'right' : body.facing
+            const switchedToSeek = va.feature !== 'vibe_player_seek'
+            vibeSheetAnchorRef.current = {
+              el: seekEl,
+              sheetEl,
+              feature: 'vibe_player_seek',
+              offsetX: seat.offsetX,
+              lastProgress: progress,
+            }
+            setSeekPerchAttr(true)
+            if (switchedToSeek) {
+              setPersonaPose(vibeStatus === 'playing' ? 'idle' : (vibeStatus === 'loading' || vibeStatus === 'buffering') ? 'think' : 'sit_perch')
+            }
+            if (lastFacingRef.current !== nextFacing) {
+              body.facing = nextFacing
+              lastFacingRef.current = nextFacing
+              setFacing(nextFacing)
+            }
+            body.floorY = seat.y
+            const dx = Math.abs(seat.x - body.x)
+            const nowMs = Date.now()
+            if (
+              body.onGround &&
+              body.moveMode === 'idle' &&
+              motionEnabled &&
+              !scrubbingSeekRef.current &&
+              (switchedToSeek || (dx > 48 && nowMs - lastSeekJumpRef.current > 240))
+            ) {
+              lastSeekJumpRef.current = nowMs
+              clearProfileClip()
+              launchJumpTo(body, seat.x, seat.y, {
+                arcHeight: Math.min(42, Math.max(16, Math.abs(body.y - seat.y) * 0.25 + dx * 0.08)),
+                floorYAfter: seat.y,
+                crouchSec: 0.04,
+              })
+              startPhysicsLoop()
+            } else if (body.onGround && body.moveMode !== 'jump_arc') {
+              if (Math.abs(body.x - seat.x) > 0.5 || Math.abs(body.y - seat.y) > 0.5) {
+                body.x = seat.x
+                body.y = seat.y
+                body.floorY = seat.y
+                applyBodyDom()
+              }
+              applySeekClip(bounds.top)
+            }
+            return
+          }
+
+          setSeekPerchAttr(false)
+          clearProfileClip()
+          const targetEl = va.feature !== 'vibe_player_seek' && va.el?.isConnected && isElementVisibleForBuddy(va.el, { minWidth: sz + 8, minHeight: 20 })
             ? va.el
             : sheetEl
           const targetRect = targetEl.getBoundingClientRect()
           const targetFeature = targetEl === sheetEl ? 'vibe_player_sheet' : va.feature
+          const switchedFromSeek = va.feature === 'vibe_player_seek'
           const seat = computeVibeSheetSeat(targetRect, {
             feature: targetFeature,
-            preferX: targetRect.left + (Number.isFinite(va.offsetX) ? va.offsetX : 18),
+            preferX: switchedFromSeek ? null : targetRect.left + (Number.isFinite(va.offsetX) ? va.offsetX : 18),
             viewport: vv,
             spriteSize: sz,
           })
+          vibeSheetAnchorRef.current = {
+            el: targetEl,
+            sheetEl,
+            feature: targetFeature,
+            offsetX: seat?.offsetX ?? 0,
+            lastProgress: va.lastProgress ?? 0,
+          }
           if (seat && body.onGround && body.moveMode === 'idle') {
-            if (Math.abs(body.x - seat.x) > 0.5 || Math.abs(body.y - seat.y) > 0.5) {
+            if (switchedFromSeek && motionEnabled) {
+              setPersonaPose('sit_perch')
+              launchJumpTo(body, seat.x, seat.y, {
+                arcHeight: Math.min(46, Math.max(20, Math.abs(body.y - seat.y) * 0.22)),
+                floorYAfter: seat.y,
+                crouchSec: 0.04,
+              })
+              startPhysicsLoop()
+            } else if (Math.abs(body.x - seat.x) > 0.5 || Math.abs(body.y - seat.y) > 0.5) {
               body.x = seat.x
               body.y = seat.y
               body.floorY = seat.y
               applyBodyDom()
             }
-          }
-          if (targetEl !== va.el) {
-            vibeSheetAnchorRef.current = { el: sheetEl, sheetEl, feature: 'vibe_player_sheet', offsetX: seat?.offsetX ?? 0 }
           }
           return
         }
@@ -1821,6 +2039,52 @@ function JdlxBuddy({
         }
         return
       }
+      if (perch.feature === 'yt_popup') {
+        const ytObstacle = getYouTubePopupObstacle(document, vv, roomBottom)
+        if (!ytObstacle || ytObstacle.mode === 'dock_list') {
+          perchedSurfaceRef.current = null
+          setYtPerchAttr(false)
+          if (chatRoomActiveRef.current) hopToChatRoomSpot({ quiet: true })
+          else if (roamingEnabled && !isQuietMode && !isLoginMode) {
+            if (!hopToAnyGridCard({ preferCurrentTrack: vibeStatus === 'playing', quiet: true })) {
+              returnAfterTossRef.current?.()
+            }
+          }
+          return
+        }
+        const seat = computeYouTubePopupSeat(ytObstacle, {
+          preferX: ytObstacle.frameRect.left + (Number.isFinite(perch.offsetX) ? perch.offsetX : 16),
+          viewport: vv,
+          roomBottom,
+          spriteSize: sz,
+          currentX: body.x,
+        })
+        if (!seat) return
+        perchedSurfaceRef.current = {
+          ...perch,
+          el: ytObstacle.el,
+          offsetX: seat.offsetX,
+          anchorMode: seat.anchorMode,
+        }
+        setYtPerchAttr(seat.anchorMode === 'top')
+        if (lastFacingRef.current !== seat.facing) {
+          body.facing = seat.facing
+          lastFacingRef.current = seat.facing
+          setFacing(seat.facing)
+        }
+        if (body.onGround && body.moveMode !== 'jump_arc') {
+          if (Math.abs(body.y - seat.y) > 20 && motionEnabled && ytObstacle.el.dataset?.interacting !== 'drag') {
+            launchJumpTo(body, seat.x, seat.y, { arcHeight: 20, floorYAfter: seat.y, crouchSec: 0 })
+            startPhysicsLoop()
+          } else if (Math.abs(body.x - seat.x) > 0.5 || Math.abs(body.y - seat.y) > 0.5) {
+            body.x = seat.x
+            body.y = seat.y
+            body.floorY = seat.y
+            applyBodyDom()
+          }
+        }
+        return
+      }
       if (!perch.el.isConnected || !isElementVisibleForBuddy(perch.el, { minWidth: sz + 16, minHeight: 28 })) {
         perchedSurfaceRef.current = null
         if (roamingEnabled && !isQuietMode && !isLoginMode && !chatRoomActiveRef.current) {
@@ -1855,7 +2119,7 @@ function JdlxBuddy({
     const scheduleSurface = oncePerFrame(syncActiveAnchor)
     syncSurfaceRef.current = scheduleSurface
     const onAnyScroll = () => {
-      if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileAnchorRef.current) {
+      if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileAnchorRef.current || vibeSheetAnchorRef.current) {
         scheduleSurface()
       }
     }
@@ -1867,7 +2131,7 @@ function JdlxBuddy({
       syncSurfaceRef.current = null
       scheduleSurface.cancel()
     }
-  }, [enabled, suppressed, pageVisible, roamingEnabled, isQuietMode, isLoginMode, vibeStatus, motionEnabled, hopToAnyGridCard, applyBodyDom, syncSpotlightDom, startPhysicsLoop])
+  }, [enabled, suppressed, pageVisible, roamingEnabled, isQuietMode, isLoginMode, vibeStatus, motionEnabled, hopToAnyGridCard, hopToChatRoomSpot, applyBodyDom, applySeekClip, clearProfileClip, resolveVisibleVibeSeekTarget, setSeekPerchAttr, setYtPerchAttr, syncSpotlightDom, startPhysicsLoop])
 
   // Profile & Settings modal: Buddy pops out from BEHIND the profile image with
   // real spring physics + clip-path mask, waves, and leaps onto a clear spot!
@@ -2071,40 +2335,271 @@ function JdlxBuddy({
     return undefined
   }, [profileOpen, profileTab, enabled, suppressed, pageVisible, motionEnabled, startProfileAvatarEmerge, clearProfileClip, applyBodyDom, startPhysicsLoop, sayFromPool])
 
-  // Hop smoothly onto VibePlayerSheet's rim when the full player opens, and return on close.
+  // Dance directly on top of VibePlayerSheet's progress bar while it is visible
+  // (tracking live playback/scrub ticks with zero React re-renders), fall back to
+  // the sheet rim on Queue/scroll-out, and return smoothly when the sheet closes.
   useEffect(() => {
+    clearTimer('vibeSheetWait')
     if (!vibeSheetOpen || !enabled || suppressed || !pageVisible) {
+      setSeekPerchAttr(false)
+      setYtPerchAttr(false)
+      clearProfileClip()
+      scrubbingSeekRef.current = false
+      const staleSheet = document.querySelector?.('[data-buddy-player-sheet="true"]')
+      if (staleSheet?.dataset?.buddySeekStage) delete staleSheet.dataset.buddySeekStage
       if (vibeSheetAnchorRef.current) {
         vibeSheetAnchorRef.current = null
         if (enabled && !suppressed && pageVisible && !profileOpenRef.current) {
           onShelfRef.current = false
           setOnShelf(false)
-          if (isVibeMode) returnAfterTossRef.current?.()
+          if (isVibeMode || !chatRoomActiveRef.current) returnAfterTossRef.current?.()
+          else hopToChatRoomSpot({ quiet: true })
         }
       }
       return undefined
     }
+
     let cancelled = false
-    const rafId = requestAnimationFrame(() => {
+    let observer = null
+    let sheetRo = null
+    let mountedSheet = null
+    let attempts = 0
+    const scheduleSeekSync = oncePerFrame(() => {
+      if (!cancelled && vibeSheetOpenRef.current) syncSurfaceRef.current?.()
+    })
+
+    const attachAndAnchor = () => {
       if (cancelled || !vibeSheetOpenRef.current) return
       const sheetEl = document.querySelector('[data-buddy-player-sheet="true"]')
-      const sheetRect = sheetEl?.getBoundingClientRect?.() || null
+      if (!sheetEl) {
+        // VibeChatSheet lazy-loads VibePlayerSheet on /chat — wait briefly.
+        if (attempts < 24) {
+          attempts += 1
+          timersRef.current.vibeSheetWait = setTimeout(attachAndAnchor, 50)
+        }
+        return
+      }
+      mountedSheet = sheetEl
+      if (sheetEl.dataset.buddySeekStage !== 'true') {
+        sheetEl.dataset.buddySeekStage = 'true'
+      }
+      if (typeof MutationObserver === 'function' && !observer) {
+        observer = new MutationObserver(() => scheduleSeekSync())
+        observer.observe(sheetEl, { attributes: true, attributeFilter: ['data-tab'] })
+      }
+      if (typeof ResizeObserver === 'function' && !sheetRo) {
+        sheetRo = new ResizeObserver(scheduleSeekSync)
+        sheetRo.observe(sheetEl)
+        const sheetBody = sheetEl.querySelector?.('.jdlx-vibe-sheet-body')
+        if (sheetBody) sheetRo.observe(sheetBody)
+        if (sheetEl.parentElement) sheetRo.observe(sheetEl.parentElement)
+      }
+
       const body = bodyRef.current
-      if (!sheetRect || !body || body.dragging || body.stunState !== 'none') return
+      if (!body || body.dragging || body.stunState !== 'none') return
       perchedSurfaceRef.current = null
       perchedBubbleRef.current = null
       guideTargetRef.current = null
+
+      const seekTarget = resolveVisibleVibeSeekTarget()
+      if (seekTarget) {
+        vibeSheetAnchorRef.current = {
+          el: seekTarget.seekEl,
+          sheetEl,
+          feature: 'vibe_player_seek',
+          offsetX: seekTarget.seat.offsetX,
+          lastProgress: seekTarget.progress,
+        }
+        onShelfRef.current = true
+        setOnShelf(true)
+        setSeekPerchAttr(true)
+        setPersonaPose(vibeStatus === 'playing' ? 'idle' : (vibeStatus === 'loading' || vibeStatus === 'buffering') ? 'think' : 'sit_perch')
+        body.facing = seekTarget.seat.facing
+        if (lastFacingRef.current !== seekTarget.seat.facing) {
+          lastFacingRef.current = seekTarget.seat.facing
+          setFacing(seekTarget.seat.facing)
+        }
+        if (motionEnabled) {
+          clearProfileClip()
+          launchJumpTo(body, seekTarget.seat.x, seekTarget.seat.y, {
+            arcHeight: Math.min(48, Math.max(18, Math.abs(body.y - seekTarget.seat.y) * 0.25)),
+            floorYAfter: seekTarget.seat.y,
+            crouchSec: 0.05,
+          })
+          startPhysicsLoop()
+        } else {
+          body.x = seekTarget.seat.x
+          body.y = seekTarget.seat.y
+          body.floorY = seekTarget.seat.y
+          applyBodyDom()
+          applySeekClip(seekTarget.bounds.top)
+        }
+        if (Math.random() < 0.72) {
+          sayFromPool(getVibeSheetLinePool('vibe_player_seek', vibeStatus === 'playing'), 2400)
+        }
+      } else {
+        const sheetRect = sheetEl.getBoundingClientRect()
+        const vv = readViewportMetrics()
+        const seat = computeVibeSheetSeat(sheetRect, {
+          feature: 'vibe_player_sheet',
+          viewport: vv,
+          spriteSize: spriteSizeRef.current,
+        })
+        if (!seat) return
+        vibeSheetAnchorRef.current = { el: sheetEl, sheetEl, feature: seat.anchorMode, offsetX: seat.offsetX, lastProgress: 0 }
+        onShelfRef.current = true
+        setOnShelf(true)
+        setSeekPerchAttr(false)
+        setPersonaPose('sit_perch')
+        body.facing = seat.facing
+        if (lastFacingRef.current !== seat.facing) {
+          lastFacingRef.current = seat.facing
+          setFacing(seat.facing)
+        }
+        if (motionEnabled) {
+          launchJumpTo(body, seat.x, seat.y, {
+            arcHeight: Math.min(48, Math.max(18, Math.abs(body.y - seat.y) * 0.25)),
+            floorYAfter: seat.y,
+            crouchSec: 0.05,
+          })
+          startPhysicsLoop()
+        } else {
+          body.x = seat.x
+          body.y = seat.y
+          body.floorY = seat.y
+          applyBodyDom()
+        }
+        if (Math.random() < 0.7) {
+          sayFromPool(getVibeSheetLinePool(seat.anchorMode, vibeStatus === 'playing'), 2400)
+        }
+      }
+      // Re-sync after the player sheet's 420ms expand animation settles.
+      timersRef.current.vibeSheetWait = setTimeout(() => {
+        timersRef.current.vibeSheetWait = null
+        scheduleSeekSync()
+      }, 450)
+    }
+
+    const onSeekPointerDown = (e) => {
+      if (e.target?.matches?.('[data-buddy-seek="true"]')) {
+        scrubbingSeekRef.current = true
+        scheduleSeekSync()
+      }
+    }
+    const onSeekPointerEnd = () => {
+      if (!scrubbingSeekRef.current) return
+      scrubbingSeekRef.current = false
+      scheduleSeekSync()
+    }
+    const onSeekInput = (e) => {
+      if (e.target?.matches?.('[data-buddy-seek="true"]')) scheduleSeekSync()
+    }
+
+    const unsubscribePlayer = vibePlayer.subscribe(scheduleSeekSync)
+    document.addEventListener('pointerdown', onSeekPointerDown, true)
+    document.addEventListener('pointerup', onSeekPointerEnd, true)
+    document.addEventListener('pointercancel', onSeekPointerEnd, true)
+    document.addEventListener('input', onSeekInput, true)
+    document.addEventListener('change', onSeekInput, true)
+    const rafId = requestAnimationFrame(attachAndAnchor)
+
+    return () => {
+      cancelled = true
+      cancelAnimationFrame(rafId)
+      clearTimer('vibeSheetWait')
+      scheduleSeekSync.cancel()
+      observer?.disconnect()
+      sheetRo?.disconnect()
+      unsubscribePlayer()
+      document.removeEventListener('pointerdown', onSeekPointerDown, true)
+      document.removeEventListener('pointerup', onSeekPointerEnd, true)
+      document.removeEventListener('pointercancel', onSeekPointerEnd, true)
+      document.removeEventListener('input', onSeekInput, true)
+      document.removeEventListener('change', onSeekInput, true)
+      scrubbingSeekRef.current = false
+      if (mountedSheet?.dataset?.buddySeekStage) delete mountedSheet.dataset.buddySeekStage
+      setSeekPerchAttr(false)
+      setYtPerchAttr(false)
+      clearProfileClip()
+    }
+  }, [vibeSheetOpen, enabled, suppressed, pageVisible, isVibeMode, motionEnabled, applyBodyDom, applySeekClip, clearProfileClip, clearTimer, hopToChatRoomSpot, resolveVisibleVibeSeekTarget, setSeekPerchAttr, startPhysicsLoop, sayFromPool]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Recognize the floating/docked YouTube popup video player card so Buddy
+  // never hides behind it: hops immediately onto its top rim (zero iframe
+  // occlusion) when overlapped, and rides along at 60fps during drag/resize.
+  useEffect(() => {
+    if (!isYouTubePopupWatch || !enabled || suppressed || !pageVisible) {
+      setYtPerchAttr(false)
+      if (perchedSurfaceRef.current?.feature === 'yt_popup') {
+        perchedSurfaceRef.current = null
+        if (enabled && !suppressed && pageVisible && !profileOpenRef.current && !vibeSheetOpenRef.current) {
+          if (chatRoomActiveRef.current) hopToChatRoomSpot({ quiet: true })
+          else if (isVibeMode) returnAfterTossRef.current?.()
+        }
+      }
+      return undefined
+    }
+
+    let cancelled = false
+    let mo = null
+    let ro = null
+    let retryTimer = null
+    let settleTimer = null
+    let observedEl = null
+    let attempts = 0
+
+    const syncYtCard = () => {
+      if (cancelled || profileOpenRef.current || vibeSheetOpenRef.current || searchSessionRef.current || guideTargetRef.current) return
+      const body = bodyRef.current
+      if (!body || body.dragging || isThrownRef.current || body.stunState !== 'none') return
       const vv = readViewportMetrics()
-      const seat = computeVibeSheetSeat(sheetRect, {
-        feature: 'vibe_player_sheet',
+      const roomBottom = layoutRef.current.roomBottom
+      const sz = spriteSizeRef.current
+      const ytObstacle = getYouTubePopupObstacle(document, vv, roomBottom)
+      if (!ytObstacle || ytObstacle.mode === 'dock_list') {
+        setYtPerchAttr(false)
+        if (perchedSurfaceRef.current?.feature === 'yt_popup') {
+          perchedSurfaceRef.current = null
+          if (chatRoomActiveRef.current) hopToChatRoomSpot({ quiet: true })
+          else if (isVibeMode && roamingEnabled) returnAfterTossRef.current?.()
+        }
+        return
+      }
+
+      if (perchedSurfaceRef.current?.feature === 'yt_popup') {
+        syncSurfaceRef.current?.()
+        return
+      }
+
+      const buddyBox = { left: body.x, top: body.y, right: body.x + sz, bottom: body.y + sz }
+      if (!doesBoxOverlapRect(buddyBox, ytObstacle.activeRect, 4)) return
+
+      // Buddy is hidden behind (or overlapping) the popup video card — hop clear onto its top rim!
+      const seat = computeYouTubePopupSeat(ytObstacle, {
         viewport: vv,
-        spriteSize: spriteSizeRef.current,
+        roomBottom,
+        spriteSize: sz,
+        currentX: body.x,
       })
       if (!seat) return
-      vibeSheetAnchorRef.current = { el: sheetEl, sheetEl, feature: seat.anchorMode, offsetX: seat.offsetX }
+      perchedBubbleRef.current = null
+      typingAnticRef.current = null
+      wallPeekRef.current = false
+      climbRef.current = null
+      setClimbProp(null)
+      perchedSurfaceRef.current = {
+        el: ytObstacle.el,
+        scroller: null,
+        kind: 'grid_card',
+        feature: 'yt_popup',
+        offsetX: seat.offsetX,
+        anchorMode: seat.anchorMode,
+        avoidTopRightPx: 0,
+      }
+      setYtPerchAttr(seat.anchorMode === 'top')
       onShelfRef.current = true
       setOnShelf(true)
-      setPersonaPose('sit_perch')
+      setPersonaPose(vibeStatus === 'playing' ? 'idle' : 'sit_perch')
       body.facing = seat.facing
       if (lastFacingRef.current !== seat.facing) {
         lastFacingRef.current = seat.facing
@@ -2112,9 +2607,9 @@ function JdlxBuddy({
       }
       if (motionEnabled) {
         launchJumpTo(body, seat.x, seat.y, {
-          arcHeight: Math.min(48, Math.max(18, Math.abs(body.y - seat.y) * 0.25)),
+          arcHeight: Math.min(36, Math.max(14, Math.abs(body.y - seat.y) * 0.2)),
           floorYAfter: seat.y,
-          crouchSec: 0.05,
+          crouchSec: 0,
         })
         startPhysicsLoop()
       } else {
@@ -2123,15 +2618,69 @@ function JdlxBuddy({
         body.floorY = seat.y
         applyBodyDom()
       }
-      if (Math.random() < 0.7) {
-        sayFromPool(getVibeSheetLinePool(seat.anchorMode, vibeStatus === 'playing'), 2400)
+      const now = Date.now()
+      if (now - lastYtSpeechAtRef.current > 15_000) {
+        lastYtSpeechAtRef.current = now
+        sayFromPool('yt_popup_perch', 2200)
       }
-    })
+    }
+
+    const scheduleYtSync = oncePerFrame(syncYtCard)
+    const scheduleSettle = () => {
+      scheduleYtSync()
+      if (settleTimer) clearTimeout(settleTimer)
+      settleTimer = setTimeout(() => {
+        settleTimer = null
+        scheduleYtSync()
+      }, 330)
+    }
+
+    const attach = () => {
+      if (cancelled) return
+      const el = document.querySelector('.jdlx-yt-host')
+      if (!el) {
+        if (attempts < 24) {
+          attempts += 1
+          retryTimer = setTimeout(attach, 80)
+        }
+        return
+      }
+      observedEl = el
+      if (typeof MutationObserver === 'function' && !mo) {
+        mo = new MutationObserver(scheduleSettle)
+        mo.observe(el, {
+          attributes: true,
+          attributeFilter: ['style', 'data-mode', 'data-surface', 'data-chrome', 'data-interacting'],
+        })
+      }
+      if (typeof ResizeObserver === 'function' && !ro) {
+        ro = new ResizeObserver(scheduleYtSync)
+        ro.observe(el)
+        const frame = el.querySelector?.('.jdlx-yt-frame-wrap')
+        if (frame) ro.observe(frame)
+        const bar = el.querySelector?.('.jdlx-yt-bar-collapse')
+        if (bar) ro.observe(bar)
+      }
+      syncYtCard()
+      // Recheck right after any 300ms dock/floating glide or room slide-in settles.
+      settleTimer = setTimeout(() => {
+        settleTimer = null
+        if (!cancelled && observedEl?.isConnected) syncYtCard()
+      }, 380)
+    }
+
+    attach()
+    window.addEventListener('resize', scheduleYtSync, { passive: true })
     return () => {
       cancelled = true
-      cancelAnimationFrame(rafId)
+      if (retryTimer) clearTimeout(retryTimer)
+      if (settleTimer) clearTimeout(settleTimer)
+      scheduleYtSync.cancel()
+      mo?.disconnect()
+      ro?.disconnect()
+      window.removeEventListener('resize', scheduleYtSync)
     }
-  }, [vibeSheetOpen, enabled, suppressed, pageVisible, isVibeMode, motionEnabled, applyBodyDom, startPhysicsLoop, sayFromPool]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isYouTubePopupWatch, enabled, suppressed, pageVisible, chatRoomActive, activeRoomKey, isVibeMode, roamingEnabled, motionEnabled, vibeStatus, setYtPerchAttr, hopToChatRoomSpot, applyBodyDom, startPhysicsLoop, sayFromPool])
 
   // Celebrate joyfully with a spin-hop & sparkles when the user switches Buddy's outfit!
   const currentCostumeId = prefs?.costumeId || 'classic_gold'
@@ -2691,6 +3240,8 @@ function JdlxBuddy({
       const compEl = composerRef?.current
       if (!curBody || !compEl || curBody.dragging || isThrownRef.current || curBody.stunState !== 'none') return
       const compRect = compEl.getBoundingClientRect()
+      const vv = readViewportMetrics()
+      const ytObstacle = getYouTubePopupObstacle(document, vv, layoutRef.current.roomBottom)
       const antic = pickTypingComposerAntic({
         composerRect: compRect,
         roomBottom: layoutRef.current.roomBottom,
@@ -2699,6 +3250,7 @@ function JdlxBuddy({
         typingLength,
         lastAntic: lastTypingAnticRef.current,
         triggerChance: 0.62,
+        obstacles: ytObstacle ? [ytObstacle.activeRect] : [],
       })
       if (!antic) {
         typingCooldownRef.current = Date.now() + 7200
@@ -3126,15 +3678,16 @@ function JdlxBuddy({
     const viewportBottom = vv.top + viewportH
     // CSS resolves the browser and Capacitor system bar insets to one length.
     const safeInset = overlayRef.current ? parseFloat(getComputedStyle(overlayRef.current).bottom) || 0 : 0
-    const navRect = !profileOpen && bottomNavVisible ? document.querySelector('.jdlx-vibe-nav-anchor')?.getBoundingClientRect() : null
-    const msgRect = !profileOpen && chatRoomActive ? messagesContainerRef?.current?.getBoundingClientRect() : null
-    const composerRect = !profileOpen && chatRoomActive ? composerRef?.current?.getBoundingClientRect() : null
+    const fullOverlayOpen = profileOpen || vibeSheetOpen
+    const navRect = !fullOverlayOpen && bottomNavVisible ? document.querySelector('.jdlx-vibe-nav-anchor')?.getBoundingClientRect() : null
+    const msgRect = !fullOverlayOpen && chatRoomActive ? messagesContainerRef?.current?.getBoundingClientRect() : null
+    const composerRect = !fullOverlayOpen && chatRoomActive ? composerRef?.current?.getBoundingClientRect() : null
     const playBottom = buddyPlayBottom({
       viewportBottom,
       safeInset,
-      spacer: profileOpen ? 0 : Math.max(0, Number(adSpacerPx) || 0),
+      spacer: fullOverlayOpen ? 0 : Math.max(0, Number(adSpacerPx) || 0),
       navTop: navRect?.height ? navRect.top : undefined,
-      messagesBottom: msgRect?.bottom ?? (!profileOpen && chatRoomActive ? viewportBottom - 72 : undefined),
+      messagesBottom: msgRect?.bottom ?? (!fullOverlayOpen && chatRoomActive ? viewportBottom - 72 : undefined),
       composerTop: composerRect?.top,
     })
 
@@ -3147,7 +3700,7 @@ function JdlxBuddy({
       const scroll = isVibeMode && document.querySelector('.jdlx-vibe-scroll')
       const dockClearance = (scroll && parseFloat(getComputedStyle(scroll).marginBottom)) ||
         (viewportW >= 768 ? 82 : 91) + (vibeAudioDock ? 68 : 0)
-      const roomBottom = isVibeMode ? Math.min(playBottom, viewportBottom - dockClearance - 4) : playBottom
+      const roomBottom = (isVibeMode && !vibeSheetOpen) ? Math.min(playBottom, viewportBottom - dockClearance - 4) : playBottom
       const mobileLoginTop = isLoginMode && viewportW < 920
       const floorY = mobileLoginTop ? vv.top + 14 : Math.max(vv.top + 6, buddyFloorY(roomBottom, sz))
       const minX = vv.left + (mobileLoginTop ? 16 : 12)
@@ -3220,7 +3773,7 @@ function JdlxBuddy({
       viewportH,
     }
     syncLayout(next)
-  }, [syncLayout, isBottomLedgeMode, isLoginMode, isVibeMode, vibeAudioDock, isQuietMode, adSpacerPx, bottomNavVisible, profileOpen, anchorRef, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, composerRef, isWideViewport, chatRoomActive])
+  }, [syncLayout, isBottomLedgeMode, isLoginMode, isVibeMode, vibeAudioDock, vibeSheetOpen, isQuietMode, adSpacerPx, bottomNavVisible, profileOpen, anchorRef, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, composerRef, isWideViewport, chatRoomActive])
 
   useLayoutEffect(() => {
     if (!enabled || suppressed || !pageVisible) return undefined
@@ -3260,7 +3813,7 @@ function JdlxBuddy({
       window.visualViewport?.removeEventListener?.('scroll', scheduleLayout)
       ro?.disconnect()
     }
-  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, activeRoomKey, keyboardOpen, isWideViewport, isVibeMode, measureLayout, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, composerRef, bottomNavVisible])
+  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, activeRoomKey, keyboardOpen, isWideViewport, isVibeMode, vibeSheetOpen, measureLayout, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, composerRef, bottomNavVisible])
 
   // Keep body anchored cleanly at perch / bottom ledge (never overrides thrown/stunned/guided/searching/profile Buddy!)
   useLayoutEffect(() => {
@@ -3335,6 +3888,7 @@ function JdlxBuddy({
     activeRoomKey,
     enabled,
     profileOpen,
+    vibeSheetOpen,
     layout,
     messagesContainerRef,
     isBottomLedgeMode,
@@ -3364,16 +3918,16 @@ function JdlxBuddy({
       motionEnabled &&
       !isQuietMode &&
       !profileOpen &&
-      !vibeSheetOpen &&
+      !(vibeSheetOpen && !isPlayingVibe) &&
       !isAsleep &&
       !activeHint &&
       !searchActive &&
       !celebrating &&
       !reaction &&
       !signals?.isTyping &&
-      !(isChatMode && !chatRoomActive && (!roamingEnabled || !layout.canRoam)) &&
-      !(chatRoomActive && !roamingEnabled) &&
-      !(isBottomLedgeMode && !roamingEnabled && !isPlayingVibe)
+      !(isChatMode && !chatRoomActive && !vibeSheetOpen && (!roamingEnabled || !layout.canRoam)) &&
+      !(chatRoomActive && !vibeSheetOpen && !roamingEnabled) &&
+      !(isBottomLedgeMode && !vibeSheetOpen && !roamingEnabled && !isPlayingVibe)
 
     if (!canPerform) {
       if (enabled && !suppressed && pageVisible && motionEnabled && !profileOpen && isChatMode && !chatRoomActive && !layout.canRoam && !isAsleep && !activeHint && !searchActive && !celebrating && !reaction) {
@@ -3421,9 +3975,33 @@ function JdlxBuddy({
           return
         }
 
+        // On the music player sheet, keep Buddy dancing in place on top of the
+        // progress bar and cycle choreography without wandering off the bar.
+        if (vibeSheetOpen) {
+          if (isPlayingVibe && vibeSheetAnchorRef.current?.feature === 'vibe_player_seek') {
+            vibeRoutineIdxRef.current += 1
+            const next = VIBE_STAGE_STATES[vibeRoutineIdxRef.current % VIBE_STAGE_STATES.length]
+            setVibeRoutine(next)
+            emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 3)
+          }
+          scheduleNext()
+          return
+        }
+
         // Chat Room mode: mix sitting/expressing on bubbles, pacing, & playful header slip + rope climb!
         if (chatRoomActive) {
           if (climbRef.current || wallPeekRef.current) {
+            scheduleNext()
+            return
+          }
+          // When dancing on the floating YouTube popup card, stay right on top
+          // of it cycling dance moves instead of hopping down behind the player!
+          if (perchedSurfaceRef.current?.feature === 'yt_popup') {
+            if (isPlayingVibe) {
+              vibeRoutineIdxRef.current += 1
+              setVibeRoutine(VIBE_STAGE_STATES[vibeRoutineIdxRef.current % VIBE_STAGE_STATES.length])
+              emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 3)
+            }
             scheduleNext()
             return
           }
@@ -3441,14 +4019,25 @@ function JdlxBuddy({
               startPhysicsLoop()
             }
           } else {
-            // Hop down to chat-room bottom ledge and think_walk / run / slide!
+            // Hop down to chat-room bottom ledge and think_walk / run / slide (clear of YouTube popup)!
             perchedBubbleRef.current = null
             const floorY = buddyFloorY(lay.roomBottom, spriteSizeRef.current)
-            const destX = pickNextRoamX({
+            const minRoomX = Math.max(8, lay.roomLeft + 10)
+            const maxRoomX = Math.max(16, Math.min(lay.viewportW - spriteSizeRef.current - 8, lay.roomRight - spriteSizeRef.current - 10))
+            const ytObstacle = getYouTubePopupObstacle(document, readViewportMetrics(), lay.roomBottom)
+            const rawDestX = pickNextRoamX({
               currentX: body.x,
-              minX: Math.max(8, lay.roomLeft + 10),
-              maxX: Math.max(16, Math.min(lay.viewportW - spriteSizeRef.current - 8, lay.roomRight - spriteSizeRef.current - 10)),
+              minX: minRoomX,
+              maxX: maxRoomX,
             })
+            const destX = ytObstacle
+              ? pickClearRoamX({ minX: minRoomX, maxX: maxRoomX, floorY, spriteSize: spriteSizeRef.current, obstacleRect: ytObstacle.activeRect, preferredX: rawDestX })
+              : rawDestX
+            if (destX == null) {
+              hopToChatRoomSpot({ quiet: true })
+              scheduleNext()
+              return
+            }
             if (Math.abs(body.y - floorY) > 12) {
               setPersonaPose('idle')
               launchJumpTo(body, destX, floorY, { arcHeight: 34, floorYAfter: floorY, crouchSec: 0.08 })
@@ -3493,7 +4082,7 @@ function JdlxBuddy({
             }
           }
 
-          if (routine === 'vibe_shuffle' && roamingEnabled && lay.canRoam) {
+          if (routine === 'vibe_shuffle' && roamingEnabled && lay.canRoam && perchedSurfaceRef.current?.feature !== 'yt_popup') {
             perchedSurfaceRef.current = null
             const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
             const move = Math.random() < 0.4 ? 'slide' : (Math.random() < 0.5 ? 'hop_skip' : 'walk')
@@ -3625,6 +4214,7 @@ function JdlxBuddy({
     signals?.isTyping,
     vibeEnabled,
     vibeStatus,
+    vibeSheetOpen,
     isVibeMode,
     pageMode,
     hopToChatRoomSpot,
@@ -3674,6 +4264,14 @@ function JdlxBuddy({
     if (!highlightTarget) return
     syncSpotlightDom()
   }, [highlightTarget, layout, spriteSize, syncSpotlightDom])
+
+  // Keep Buddy's reactions, but get a tip out of the way when the user
+  // starts working with a message or searching the inbox.
+  useEffect(() => {
+    if (!isChatMode || !signals?.chatInteraction || !activeHint) return
+    clearTimer('hintClose')
+    setActiveHint(null)
+  }, [isChatMode, signals?.chatInteraction, activeHint, clearTimer])
 
   // The parent creates a fresh signals object on every render. Only restart
   // the delay if the selected hint or its screen actually changes.
@@ -3790,8 +4388,11 @@ function JdlxBuddy({
       perchedBubbleRef.current = null
       perchedSurfaceRef.current = null
       guideTargetRef.current = null
+      vibeSheetAnchorRef.current = null
       profileEmergeRef.current = null
       profileAnchorRef.current = null
+      setSeekPerchAttr(false)
+      setYtPerchAttr(false)
       clearProfileClip()
       typingAnticRef.current = null
       body.dragging = true
@@ -3840,7 +4441,7 @@ function JdlxBuddy({
     if (Math.abs(d.vx) > 20) body.facing = d.vx < 0 ? 'left' : 'right'
     applyBodyDom()
     startPhysicsLoop()
-  }, [motionEnabled, getFullArenaBounds, resetActivity, sayFromPool, emitParticles, startPhysicsLoop, applyBodyDom, clearTimer, clearProfileClip])
+  }, [motionEnabled, getFullArenaBounds, resetActivity, sayFromPool, emitParticles, startPhysicsLoop, applyBodyDom, clearTimer, clearProfileClip, setSeekPerchAttr, setYtPerchAttr])
 
   const finishDrag = useCallback((e) => {
     const d = dragRef.current
@@ -3860,6 +4461,55 @@ function JdlxBuddy({
     const shakeIntensity = Math.min(1, d.shakeCount / 4)
     const releaseSpeed = Math.hypot(d.vx, d.vy)
 
+    // Gentle manual drop onto the floating/docked YouTube popup video player card
+    if (releaseSpeed < 260 && shakeIntensity < 0.55 && !isQuietMode && !isLoginMode && !searchSessionRef.current && !profileOpenRef.current && !vibeSheetOpenRef.current) {
+      const sz = spriteSizeRef.current
+      const vv = readViewportMetrics()
+      const ytDrop = findDropYouTubePopupPerch(document, {
+        dropX: body.x,
+        dropY: body.y,
+        viewport: vv,
+        roomBottom: layoutRef.current.roomBottom,
+        spriteSize: sz,
+      })
+      if (ytDrop) {
+        isThrownRef.current = false
+        body.dragging = false
+        body.stunState = 'none'
+        body.stunTimer = 0
+        perchedBubbleRef.current = null
+        typingAnticRef.current = null
+        perchedSurfaceRef.current = {
+          el: ytDrop.el,
+          scroller: null,
+          kind: 'grid_card',
+          feature: 'yt_popup',
+          offsetX: ytDrop.offsetX,
+          anchorMode: ytDrop.seat.anchorMode,
+          avoidTopRightPx: 0,
+        }
+        setYtPerchAttr(ytDrop.seat.anchorMode === 'top')
+        onShelfRef.current = true
+        setOnShelf(true)
+        setPersonaPose(vibeStatus === 'playing' ? 'idle' : 'sit_perch')
+        body.facing = ytDrop.seat.facing
+        if (lastFacingRef.current !== ytDrop.seat.facing) {
+          lastFacingRef.current = ytDrop.seat.facing
+          setFacing(ytDrop.seat.facing)
+        }
+        launchJumpTo(body, ytDrop.seat.x, ytDrop.seat.y, {
+          arcHeight: Math.min(26, Math.max(10, Math.abs(body.y - ytDrop.seat.y) * 0.25)),
+          floorYAfter: ytDrop.seat.y,
+          crouchSec: 0,
+        })
+        emitParticles('dust', ytDrop.seat.x + sz / 2, ytDrop.seat.y + sz - 2, 3)
+        triggerHaptic('light')
+        sayFromPool('yt_popup_perch', 2200)
+        startPhysicsLoop()
+        return
+      }
+    }
+
     // Gentle manual drop onto any chat message bubble (or composer rim) seats Buddy right there!
     if (chatRoomActiveRef.current && releaseSpeed < 240 && shakeIntensity < 0.55) {
       const container = messagesContainerRef?.current
@@ -3867,6 +4517,7 @@ function JdlxBuddy({
       if (container) {
         const cRect = container.getBoundingClientRect()
         const bubbles = collectVisibleBubbles(container, cRect)
+        const ytObstacle = getYouTubePopupObstacle(document, readViewportMetrics(), layoutRef.current.roomBottom)
         const target = findDropBubblePerch({
           bubbles,
           containerRect: cRect,
@@ -3874,6 +4525,7 @@ function JdlxBuddy({
           dropY: body.y,
           viewportW: layoutRef.current.viewportW,
           spriteSize: sz,
+          obstacles: ytObstacle ? [ytObstacle.activeRect] : [],
         })
         if (target) {
           isThrownRef.current = false
@@ -4009,10 +4661,18 @@ function JdlxBuddy({
           sheetEl: spot.sheetEl,
           feature: spot.feature,
           offsetX: spot.offsetX,
+          lastProgress: spot.feature === 'vibe_player_seek' ? (spot.progress ?? 0) : 0,
         }
         onShelfRef.current = true
         setOnShelf(true)
-        setPersonaPose(spot.feature === 'vibe_player_art' ? 'idle' : 'sit_perch')
+        setSeekPerchAttr(spot.feature === 'vibe_player_seek')
+        setPersonaPose(
+          spot.feature === 'vibe_player_seek'
+            ? (vibeStatus === 'playing' ? 'idle' : (vibeStatus === 'loading' || vibeStatus === 'buffering') ? 'think' : 'sit_perch')
+            : spot.feature === 'vibe_player_art'
+              ? 'idle'
+              : 'sit_perch'
+        )
         body.facing = spot.facing
         if (lastFacingRef.current !== spot.facing) {
           lastFacingRef.current = spot.facing
@@ -4074,7 +4734,7 @@ function JdlxBuddy({
       emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 5)
     }
     startPhysicsLoop()
-  }, [getFullArenaBounds, messagesContainerRef, composerRef, isQuietMode, isLoginMode, isVibeMode, pageMode, hopToSurface, clearProfileClip, sayFromPool, emitParticles, startPhysicsLoop])
+  }, [getFullArenaBounds, messagesContainerRef, composerRef, isQuietMode, isLoginMode, isVibeMode, pageMode, vibeStatus, hopToSurface, clearProfileClip, setSeekPerchAttr, setYtPerchAttr, sayFromPool, emitParticles, startPhysicsLoop])
 
   const handleTap = useCallback((e) => {
     e.stopPropagation()
@@ -4250,8 +4910,8 @@ function JdlxBuddy({
       return VIBE_STAGE_STATES.includes(vibeRoutine) ? vibeRoutine : 'vibe'
     }
     if (base === 'idle') {
-      if (isVibeMode && vibeEnabled && vibeStatus === 'paused') return 'sit_perch'
-      if (isVibeMode && vibeEnabled && (vibeStatus === 'loading' || vibeStatus === 'buffering')) return 'think'
+      if ((isVibeMode || vibeSheetOpen) && vibeEnabled && vibeStatus === 'paused') return 'sit_perch'
+      if ((isVibeMode || vibeSheetOpen) && vibeEnabled && (vibeStatus === 'loading' || vibeStatus === 'buffering')) return 'think'
       if (['peek', 'think', 'sit_perch', 'climb', 'climb_caught', 'laugh', 'ouch', 'innocent', 'funny', 'peek_behind', 'inspect_type', 'love', 'miss'].includes(personaPose)) {
         return personaPose
       }
@@ -4277,6 +4937,7 @@ function JdlxBuddy({
     motionEnabled,
     physicsPose,
     isVibeMode,
+    vibeSheetOpen,
     isChatMode,
     signals?.isTyping,
   ])
@@ -4353,7 +5014,7 @@ function JdlxBuddy({
   return (
     <div ref={overlayRef} className="jb-overlay" data-buddy-motion={effectiveMotion}
       style={{
-        visibility: layout.roomBottom - (chatRoomActive && !profileOpen ? layout.roomTop : layout.viewportTop) < spriteSize + 12 ? 'hidden' : undefined,
+        visibility: layout.roomBottom - (chatRoomActive && !profileOpen && !vibeSheetOpen ? layout.roomTop : layout.viewportTop) < spriteSize + 12 ? 'hidden' : undefined,
       }}
       data-vibe={isVibeMode || undefined}
       data-vibe-sheet={vibeSheetOpen || undefined}

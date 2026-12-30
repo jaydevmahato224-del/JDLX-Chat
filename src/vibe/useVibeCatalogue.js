@@ -3,7 +3,7 @@ import { useChatStore } from '../store/useChatStore'
 import { NONSTOP_DURATION_THRESHOLD_MS, fetchVibeCategories, fetchVibeTracks, isNonstopTrack } from './vibeApi'
 import { mergeTracks } from './catalogue'
 
-const PAGE_SIZE = 24
+export const PAGE_SIZE = 24
 const empty = { tracks: [], loading: true, error: '', more: false, pending: false, page: 0 }
 
 export function useVibeCatalogue({ offline, closing, audioOnly = false, durationMode = 'all' }) {
@@ -20,6 +20,13 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
   const effectiveDurationMode = durationMode === 'standard' && query ? 'all' : durationMode
   const minDurationMs = effectiveDurationMode === 'nonstop' ? NONSTOP_DURATION_THRESHOLD_MS + 1 : undefined
   const maxDurationMs = effectiveDurationMode === 'standard' ? NONSTOP_DURATION_THRESHOLD_MS : undefined
+  const sourceKey = JSON.stringify([category, query, reload, providerKey, effectiveDurationMode])
+  const activePage = request?.key === sourceKey ? request : null
+  // Do not reuse a previous Load More request after switching providers or
+  // durations and returning. The intervening rows belong to a different list.
+  useEffect(() => {
+    if (request && !activePage) setRequest(null)
+  }, [request, activePage])
 
   useEffect(() => {
     const value = input.trim()
@@ -52,39 +59,59 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
   useEffect(() => {
     if (closing || offline) return
     const ctrl = new AbortController()
-    const page = request?.category === category && request?.query === query &&
-      request?.reload === reload && request?.providerKey === providerKey &&
-      request?.durationMode === effectiveDurationMode ? request.page : 1
+    const page = activePage?.page ?? 1
     if (page === 1) setResult(empty)
     else setResult(old => ({ ...old, pending: true, appendError: '' }))
-    fetchVibeTracks({
+    const discovery = !query && !audioOnly && effectiveDurationMode === 'standard'
+    const fetchPage = number => fetchVibeTracks({
       q: query,
+      discovery,
       categorySlug: category,
       providers: audioOnly ? ['b2'] : youtubeEnabled ? ['b2', 'youtube'] : undefined,
       minDurationMs,
       maxDurationMs,
-      page,
+      page: number,
       limit: PAGE_SIZE,
       signal: ctrl.signal,
     })
-      .then(({ tracks }) => {
+    fetchPage(page)
+      .then(async ({ tracks, more }) => {
         if (ctrl.signal.aborted) return
-        // Safety guard for older backends that ignore min_duration_ms on Nonstop.
-        const filteredRows = effectiveDurationMode === 'nonstop' ? tracks.filter(isNonstopTrack) : tracks
-        setResult(old => ({
-          ...empty, page, loading: false,
-          tracks: mergeTracks(page === 1 ? [] : old.tracks, filteredRows),
-          more: tracks.length === PAGE_SIZE && page < 200,
-        }))
+        // Older servers may ignore discovery and send an entire upload
+        // batch. Blend one additional page, keeping the first if it fails.
+        let lastPage = page
+        if (page === 1 && discovery && category === 'all' && more && tracks.length &&
+            new Set(tracks.map(t => t.artist_name.toLowerCase())).size <= 3) {
+          try {
+            const second = await fetchPage(2)
+            if (ctrl.signal.aborted) return
+            tracks = mergeTracks(tracks, second.tracks)
+            more = second.more
+            lastPage = 2
+          } catch {
+            if (ctrl.signal.aborted) return
+          }
+        }
+        const filteredRows = tracks.filter(track => {
+          if (track.playback_provider === 'youtube' && (audioOnly || !youtubeEnabled)) return false
+          return effectiveDurationMode === 'all' || isNonstopTrack(track) === (effectiveDurationMode === 'nonstop')
+        })
+        setResult(old => {
+          const merged = mergeTracks(page === 1 ? [] : old.tracks, filteredRows)
+          return {
+            ...empty, page: lastPage, sourceKey, loading: false, tracks: merged, more,
+            firstBatch: page === 1 ? merged.length : old.firstBatch,
+          }
+        })
       })
       .catch(err => {
         if (ctrl.signal.aborted) return
         const message = err.message || 'Could not load music right now.'
-        setResult(old => page === 1 ? { ...empty, loading: false, error: message }
+        setResult(old => page === 1 ? { ...empty, sourceKey, loading: false, error: message }
           : { ...old, pending: false, appendError: message })
       })
     return () => ctrl.abort()
-  }, [category, query, reload, offline, closing, request, audioOnly, youtubeEnabled, providerKey, effectiveDurationMode, minDurationMs, maxDurationMs])
+  }, [category, query, offline, closing, activePage, sourceKey, audioOnly, youtubeEnabled, effectiveDurationMode, minDurationMs, maxDurationMs])
 
   const resetPages = () => setRequest(null)
   const select = id => {
@@ -105,11 +132,11 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
     setCategory('all')
   }
   return {
-    ...result, categories, category, input, query, search, select, clear,
+    ...(sourceKey === result.sourceKey ? result : empty), categories, category, input, query, search, select, clear,
     retry: () => setReload(n => n + 1),
     loadMore: () => {
-      if (!result.pending && result.more && input.trim() === query) {
-        setRequest({ category, query, page: result.page + 1, reload, providerKey, durationMode: effectiveDurationMode })
+      if (!result.pending && result.more && sourceKey === result.sourceKey && input.trim() === query) {
+        setRequest({ key: sourceKey, page: result.page + 1 })
       }
     },
   }

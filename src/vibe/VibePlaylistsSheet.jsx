@@ -241,7 +241,7 @@ function VibePlaylistsSheet({
     return true
   }
 
-  const dialogRef = useDialogA11y(Boolean(open), handleClose, 'h2')
+  const dialogRef = useDialogA11y(Boolean(open), handleBack, 'h2')
 
   useEffect(() => {
     if (!open) return undefined

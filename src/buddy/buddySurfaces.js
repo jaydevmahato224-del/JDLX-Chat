@@ -407,6 +407,30 @@ export function collectBuddySurfaces(doc, {
   const seen = new Set()
   const results = []
   const clipFloor = Math.min((viewport.top ?? 0) + viewport.h, roomBottom ?? Infinity)
+  const ytObstacle = getYouTubePopupObstacle(doc, viewport, clipFloor)
+
+  if (ytObstacle && ytObstacle.mode !== 'dock_list') {
+    const ytSeat = computeYouTubePopupSeat(ytObstacle, {
+      viewport,
+      roomBottom: clipFloor,
+      spriteSize,
+    })
+    if (ytSeat) {
+      seen.add(ytObstacle.el)
+      results.push({
+        el: ytObstacle.el,
+        rect: ytObstacle.activeRect,
+        bounds: { left: viewport.left ?? 0, top: viewport.top ?? 0, right: (viewport.left ?? 0) + viewport.w, bottom: clipFloor, scroller: null },
+        scroller: null,
+        kind: 'grid_card',
+        feature: 'yt_popup',
+        priority: ytObstacle.mode === 'floating' ? 5 : 4,
+        avoidTopRightPx: 0,
+        isCurrent: true,
+        seat: ytSeat,
+      })
+    }
+  }
 
   for (const spec of specs) {
     let nodes
@@ -435,6 +459,9 @@ export function collectBuddySurfaces(doc, {
         avoidTopRightPx: spec.avoidTopRightPx,
       })
       if (!seat) continue
+      if (ytObstacle && doesBoxOverlapRect({ left: seat.x, top: seat.y, right: seat.x + spriteSize, bottom: seat.y + spriteSize }, ytObstacle.activeRect, 2)) {
+        continue
+      }
       seen.add(el)
       results.push({
         el,
@@ -911,6 +938,7 @@ export function findProfileDropSpot({
 }
 
 const VIBE_SHEET_SURFACE_PRIORITY = Object.freeze({
+  vibe_player_seek: { priority: 5, avoidTopRightPx: 0 },
   vibe_player_art: { priority: 4, avoidTopRightPx: 8 },
   vibe_player_controls: { priority: 3, avoidTopRightPx: 8 },
   vibe_player_queue_hdr: { priority: 3, avoidTopRightPx: 14 },
@@ -918,17 +946,108 @@ const VIBE_SHEET_SURFACE_PRIORITY = Object.freeze({
 })
 
 /**
- * Computes a comfortable perch on the top rim of VibePlayerSheet that stays
- * completely clear of the left minimize button, centered Now Playing/Queue
- * switcher, right close button, and YouTube iframe slot.
+ * Reads normalized playback progress (`0..1`) from a range seek input without
+ * inspecting any private metadata or track text.
+ */
+export function readSeekBarProgress(seekEl) {
+  if (!seekEl || typeof seekEl !== 'object') return 0
+  const min = Number(seekEl.min ?? seekEl.getAttribute?.('min') ?? 0)
+  const max = Number(seekEl.max ?? seekEl.getAttribute?.('max') ?? 0)
+  const value = Number(seekEl.value ?? seekEl.getAttribute?.('value') ?? 0)
+  if (Number.isFinite(min) && Number.isFinite(max) && max > min && Number.isFinite(value)) {
+    return clampNum((value - min) / (max - min), 0, 1)
+  }
+  const rawPct = seekEl.style?.getPropertyValue?.('--seek-pct') || ''
+  const parsedPct = parseFloat(rawPct)
+  if (Number.isFinite(parsedPct)) {
+    return clampNum(parsedPct / 100, 0, 1)
+  }
+  return 0
+}
+
+/**
+ * Returns true when the music player's seek/progress bar is rendered, not
+ * inside a hidden tab (e.g. Queue), and visibly intersects its scroll/viewport area.
+ */
+export function isVibeSeekBarVisible(seekEl, viewport = { left: 0, top: 0, w: 390, h: 844 }, roomBottom = Infinity) {
+  if (!seekEl || seekEl.isConnected === false) return false
+  if (!isElementVisibleForBuddy(seekEl, { minWidth: 60, minHeight: 10 })) return false
+  const rect = seekEl.getBoundingClientRect()
+  const bounds = getElementClipBounds(seekEl, viewport, roomBottom)
+  if (rect.bottom <= bounds.top + 6 || rect.top >= bounds.bottom - 4) return false
+  if (rect.right <= bounds.left + 24 || rect.left >= bounds.right - 24) return false
+  return true
+}
+
+/**
+ * Computes Buddy's dance perch directly on top of the music player progress bar,
+ * tracking the active slider thumb position (`0..1`) horizontally while keeping
+ * Buddy's feet planted right above the thumb so dragging remains unobstructed.
+ */
+export function computeVibeSeekSeat(seekRect, {
+  progress = 0,
+  preferX = null,
+  facing = 'right',
+  viewport = { left: 0, top: 0, w: 390, h: 844 },
+  bounds = null,
+  spriteSize = 56,
+  thumbSize = 14,
+} = {}) {
+  if (!isRectFinite(seekRect)) return null
+  const clipLeft = bounds?.left ?? viewport.left ?? 0
+  const clipRight = bounds?.right ?? (viewport.left ?? 0) + Math.max(240, viewport.w || 390)
+  const clipTop = bounds?.top ?? viewport.top ?? 0
+  const safeProgress = clampNum(Number(progress) || 0, 0, 1)
+  const thumbRadius = thumbSize / 2
+  const trackSpan = Math.max(0, seekRect.width - thumbSize)
+  const thumbCenterX = seekRect.left + thumbRadius + safeProgress * trackSpan
+
+  const minBarX = Math.max(clipLeft + 6, seekRect.left)
+  const maxBarX = Math.max(minBarX, Math.min(clipRight - spriteSize - 6, seekRect.right - spriteSize))
+  const rawX = Number.isFinite(preferX) ? preferX : (thumbCenterX - spriteSize / 2)
+  const x = Math.round(clampNum(rawX, minBarX, maxBarX))
+
+  // Buddy's feet sit at ~90.5% down the 480x480 SVG viewBox. Anchor feet right
+  // above the centered 14px yellow slider thumb (`trackCenterY - thumbRadius`).
+  const trackCenterY = seekRect.top + seekRect.height / 2
+  const y = Math.round(trackCenterY - thumbRadius - spriteSize * 0.905)
+  const clipTopPx = Math.max(0, Math.round(clipTop - y))
+
+  return {
+    x,
+    y,
+    facing: facing === 'left' ? 'left' : 'right',
+    offsetX: x - seekRect.left,
+    progress: safeProgress,
+    clipTopPx,
+    anchorMode: 'vibe_player_seek',
+  }
+}
+
+/**
+ * Computes a comfortable perch on VibePlayerSheet (preferring the progress bar
+ * when requested, or the top rim clear of the minimize/tab/close buttons).
  */
 export function computeVibeSheetSeat(sheetRect, {
   feature = 'vibe_player_sheet',
   preferX = null,
+  progress = 0,
+  facing: preferredFacing = null,
+  bounds = null,
   viewport = { left: 0, top: 0, w: 390, h: 844 },
   spriteSize = 56,
 } = {}) {
   if (!isRectFinite(sheetRect)) return null
+  if (feature === 'vibe_player_seek') {
+    return computeVibeSeekSeat(sheetRect, {
+      progress,
+      preferX,
+      facing: preferredFacing || 'right',
+      viewport,
+      bounds,
+      spriteSize,
+    })
+  }
   const vpLeft = viewport.left ?? 0
   const vpTop = viewport.top ?? 0
   const vpW = Math.max(240, viewport.w || 390)
@@ -980,7 +1099,7 @@ export function computeVibeSheetSeat(sheetRect, {
 
 /**
  * Resolves the exact visible VibePlayerSheet perch under a manual drop
- * (card rim, hero artwork, controls bar, or queue header).
+ * (progress bar, card rim, hero artwork, controls bar, or queue header).
  */
 export function findVibeSheetDropSpot({
   doc,
@@ -1005,11 +1124,14 @@ export function findVibeSheetDropSpot({
     const rawKey = String(el?.getAttribute?.('data-buddy-surface') || '')
     const meta = VIBE_SHEET_SURFACE_PRIORITY[rawKey]
     if (!meta || rawKey === 'vibe_player_sheet') continue
-    if (!isElementVisibleForBuddy(el, { minWidth: spriteSize + 10, minHeight: 24 })) continue
+    const isSeek = rawKey === 'vibe_player_seek'
+    if (!isElementVisibleForBuddy(el, { minWidth: isSeek ? 60 : spriteSize + 10, minHeight: isSeek ? 14 : 24 })) continue
     const rect = el.getBoundingClientRect()
     if (!isRectFinite(rect)) continue
     const insideX = centerX >= rect.left - 18 && centerX <= rect.right + 18
-    const nearRim = footY >= rect.top - 52 && dropY <= rect.top + Math.min(44, rect.height * 0.45)
+    const nearRim = isSeek
+      ? (footY >= rect.top - 56 && dropY <= rect.bottom + 12)
+      : (footY >= rect.top - 52 && dropY <= rect.top + Math.min(44, rect.height * 0.45))
     if (!insideX || !nearRim) continue
     candidates.push({
       el,
@@ -1036,9 +1158,14 @@ export function findVibeSheetDropSpot({
   if (candidates.length === 0) return null
   candidates.sort((a, b) => (a.dist - b.dist) || (b.priority - a.priority))
   const winner = candidates[0]
+  const isSeekWinner = winner.feature === 'vibe_player_seek'
+  const progress = isSeekWinner ? readSeekBarProgress(winner.el) : 0
+  const bounds = isSeekWinner ? getElementClipBounds(winner.el, viewport, (viewport.top ?? 0) + (viewport.h || 844)) : null
   const seat = computeVibeSheetSeat(winner.rect, {
     feature: winner.feature,
-    preferX: dropX,
+    preferX: isSeekWinner ? null : dropX,
+    progress,
+    bounds,
     viewport,
     spriteSize,
   })
@@ -1056,7 +1183,240 @@ export function findVibeSheetDropSpot({
  * Returns a zero-PII natural Hinglish reaction pool key for VibePlayerSheet perches.
  */
 export function getVibeSheetLinePool(feature, isPlaying = false) {
+  if (feature === 'vibe_player_seek') return isPlaying ? 'vibe_seek_playing' : 'vibe_sheet_paused'
   if (feature === 'vibe_player_queue_hdr') return 'vibe_sheet_queue'
   if (feature === 'vibe_player_art') return isPlaying ? 'vibe_sheet_art' : 'vibe_sheet_paused'
   return isPlaying ? 'vibe_sheet_playing' : 'vibe_sheet_paused'
+}
+
+/**
+ * Pure AABB overlap check between two `{ left, top, right, bottom }` rectangles.
+ */
+export function doesBoxOverlapRect(box, rect, pad = 0) {
+  if (!box || !rect) return false
+  return (
+    box.right > rect.left - pad &&
+    box.left < rect.right + pad &&
+    box.bottom > rect.top - pad &&
+    box.top < rect.bottom + pad
+  )
+}
+
+/**
+ * Detects the active persistent YouTube floating/docked popup video player card
+ * (`.jdlx-yt-host`) without reading any video title, artist, ID, or URL.
+ * Ignores `fullscreen`, `sheet`, and `room` modes (handled by their own overlays).
+ */
+export function getYouTubePopupObstacle(doc, viewport = { left: 0, top: 0, w: 1280, h: 720 }, roomBottom = Infinity) {
+  if (!doc || typeof doc.querySelector !== 'function') return null
+  const el = doc.querySelector('.jdlx-yt-host')
+  if (!el || el.isConnected === false) return null
+  const rawMode = String(el.getAttribute?.('data-mode') ?? el.dataset?.mode ?? '')
+  if (rawMode !== 'floating' && rawMode !== 'dock') return null
+  const rawSurface = String(el.getAttribute?.('data-surface') ?? el.dataset?.surface ?? '')
+  if (!isElementVisibleForBuddy(el, { minWidth: 120, minHeight: 80 })) return null
+  const rect = el.getBoundingClientRect()
+  if (!isRectFinite(rect)) return null
+
+  const frameEl = el.querySelector?.('.jdlx-yt-frame-wrap') || null
+  const rawFrame = frameEl?.getBoundingClientRect?.()
+  const frameRect = isRectFinite(rawFrame) && rawFrame.width >= 100 && rawFrame.height >= 60 ? rawFrame : rect
+
+  const barEl = el.querySelector?.('.jdlx-yt-bar-collapse') || null
+  const barHeight = barEl?.getBoundingClientRect?.()?.height || 0
+  const hasVisibleBar = barHeight > 8 || (rawMode === 'dock' && rawSurface !== 'vibe' && el.getAttribute?.('data-chrome') === 'visible')
+
+  const vpLeft = viewport.left ?? 0
+  const vpTop = viewport.top ?? 0
+  const vpRight = vpLeft + (viewport.w || 1280)
+  const vpBottom = Math.min(vpTop + (viewport.h || 720), roomBottom ?? Infinity)
+  // Ignore off-screen host
+  if (frameRect.right <= vpLeft + 4 || frameRect.left >= vpRight - 4 || frameRect.bottom <= vpTop + 4 || frameRect.top >= vpBottom + 120) {
+    return null
+  }
+
+  // Active occlusion box: frame itself when chrome is collapsed (grabber rail is
+  // transparent except for the centered pill), or full host rect when controls bar is open.
+  const activeRect = hasVisibleBar ? rect : frameRect
+  const anchorTop = hasVisibleBar ? rect.top : frameRect.top
+  const mode = rawMode === 'dock' && rawSurface === 'list' ? 'dock_list' : rawMode
+
+  return {
+    el,
+    rect,
+    frameRect,
+    activeRect,
+    mode,
+    surface: rawSurface || 'legacy',
+    hasVisibleBar,
+    anchorTop,
+    grabberCenterX: frameRect.left + frameRect.width / 2,
+  }
+}
+
+/**
+ * Computes a collision-free perch directly on top of the YouTube popup video
+ * player card (zero video iframe occlusion, clear of the centered grabber pill),
+ * falling back cleanly to beside/below if dragged flush against the top edge.
+ */
+export function computeYouTubePopupSeat(obstacle, {
+  preferX = null,
+  currentX = null,
+  viewport = { left: 0, top: 0, w: 1280, h: 720 },
+  roomBottom = Infinity,
+  spriteSize = 56,
+} = {}) {
+  if (!obstacle?.frameRect || !obstacle?.rect) return null
+  const { frameRect, rect, anchorTop, hasVisibleBar, grabberCenterX } = obstacle
+  const vpLeft = viewport.left ?? 0
+  const vpTop = viewport.top ?? 0
+  const vpW = Math.max(240, viewport.w || 1280)
+  const vpH = Math.max(320, viewport.h || 720)
+  const floorBottom = Math.min(vpTop + vpH, roomBottom ?? Infinity)
+
+  const minX = Math.round(vpLeft + 6)
+  const maxX = Math.round(Math.max(minX, vpLeft + vpW - spriteSize - 6))
+  const minY = Math.round(vpTop + 4)
+  const maxY = Math.round(Math.max(minY, floorBottom - spriteSize - 6))
+
+  // Place Buddy's feet right on top of the card border (`90.5%` down the 480x480 SVG box).
+  const feetOffset = Math.round(spriteSize * 0.905)
+  const topSeatY = Math.round(anchorTop - feetOffset)
+  if (topSeatY >= minY) {
+    const cardMinX = Math.max(minX, Math.round(frameRect.left + 8))
+    const cardMaxX = Math.max(cardMinX, Math.round(Math.min(maxX, frameRect.right - spriteSize - 8)))
+    const refX = Number.isFinite(preferX)
+      ? preferX
+      : Number.isFinite(currentX) && currentX < grabberCenterX - spriteSize / 2
+        ? Math.round(frameRect.left + 16)
+        : Math.round(frameRect.right - spriteSize - 16)
+    let x = Math.round(clampNum(refX, cardMinX, cardMaxX))
+
+    // Keep the centered drag-grabber pill clear when chrome is hidden and card has room.
+    if (!hasVisibleBar && frameRect.width >= 220) {
+      const pillLeft = grabberCenterX - 32
+      const pillRight = grabberCenterX + 32
+      if (x + spriteSize > pillLeft && x < pillRight) {
+        const leftShoulder = Math.round(pillLeft - spriteSize - 2)
+        const rightShoulder = Math.round(pillRight + 2)
+        const leftOk = leftShoulder >= cardMinX
+        const rightOk = rightShoulder <= cardMaxX
+        if (leftOk && rightOk) {
+          x = Math.abs(x - leftShoulder) <= Math.abs(x - rightShoulder) ? leftShoulder : rightShoulder
+        } else if (rightOk) {
+          x = rightShoulder
+        } else if (leftOk) {
+          x = leftShoulder
+        }
+      }
+    }
+
+    const facing = x + spriteSize / 2 >= grabberCenterX ? 'left' : 'right'
+    return {
+      x,
+      y: Math.min(maxY, topSeatY),
+      facing,
+      offsetX: x - frameRect.left,
+      anchorMode: 'top',
+    }
+  }
+
+  // Fallback when popup is dragged flush against the top wall: sit beside it!
+  const spaceLeft = frameRect.left - minX
+  const spaceRight = (vpLeft + vpW - 6) - frameRect.right
+  if (spaceLeft >= spriteSize + 8 && spaceLeft >= spaceRight) {
+    return {
+      x: Math.round(clampNum(frameRect.left - spriteSize - 8, minX, maxX)),
+      y: Math.round(clampNum(frameRect.top + 8, minY, maxY)),
+      facing: 'right',
+      offsetX: -spriteSize - 8,
+      anchorMode: 'beside_left',
+    }
+  }
+  if (spaceRight >= spriteSize + 8) {
+    return {
+      x: Math.round(clampNum(frameRect.right + 8, minX, maxX)),
+      y: Math.round(clampNum(frameRect.top + 8, minY, maxY)),
+      facing: 'left',
+      offsetX: frameRect.width + 8,
+      anchorMode: 'beside_right',
+    }
+  }
+
+  // Last resort: tuck directly below the video popup if there is room above composer/nav.
+  const belowY = Math.round(rect.bottom + 6)
+  if (belowY <= maxY) {
+    const x = Math.round(clampNum(frameRect.left + 16, minX, maxX))
+    return { x, y: belowY, facing: 'right', offsetX: x - frameRect.left, anchorMode: 'below' }
+  }
+  return { x: minX, y: minY, facing: 'right', offsetX: 0, anchorMode: 'beside_left' }
+}
+
+/**
+ * Matches a gentle manual drop near the top rim of the floating/docked YouTube
+ * video popup card so Buddy snaps onto its edge instead of falling behind it.
+ */
+export function findDropYouTubePopupPerch(doc, {
+  dropX = 0,
+  dropY = 0,
+  viewport = { left: 0, top: 0, w: 1280, h: 720 },
+  roomBottom = Infinity,
+  spriteSize = 56,
+} = {}) {
+  const obstacle = getYouTubePopupObstacle(doc, viewport, roomBottom)
+  if (!obstacle || obstacle.mode === 'dock_list') return null
+  const { activeRect, anchorTop, el } = obstacle
+  const centerX = dropX + spriteSize / 2
+  const footY = dropY + spriteSize
+  const insideX = centerX >= activeRect.left - 18 && centerX <= activeRect.right + 18
+  const nearCard = footY >= anchorTop - 58 && dropY <= activeRect.bottom + 8
+  if (!insideX || !nearCard) return null
+  const seat = computeYouTubePopupSeat(obstacle, {
+    preferX: dropX,
+    viewport,
+    roomBottom,
+    spriteSize,
+  })
+  if (!seat) return null
+  return {
+    el,
+    obstacle,
+    feature: 'yt_popup',
+    seat,
+    offsetX: seat.offsetX,
+  }
+}
+
+/**
+ * Picks a horizontal roam destination on `[minX, maxX]` at `floorY` that never
+ * puts Buddy behind an active obstacle rect (such as the floating YouTube popup).
+ */
+export function pickClearRoamX({
+  minX = 0,
+  maxX = 0,
+  floorY = 0,
+  spriteSize = 56,
+  obstacleRect = null,
+  preferredX = null,
+} = {}) {
+  const lo = Math.round(minX)
+  const hi = Math.round(Math.max(lo, maxX))
+  if (!obstacleRect) return Number.isFinite(preferredX) ? Math.round(clampNum(preferredX, lo, hi)) : lo
+  const isBlocked = (x) => doesBoxOverlapRect(
+    { left: x, top: floorY, right: x + spriteSize, bottom: floorY + spriteSize },
+    obstacleRect,
+    6
+  )
+  if (Number.isFinite(preferredX) && !isBlocked(Math.round(clampNum(preferredX, lo, hi)))) {
+    return Math.round(clampNum(preferredX, lo, hi))
+  }
+  const safeLeftMax = Math.floor(obstacleRect.left - spriteSize - 8)
+  const safeRightMin = Math.ceil(obstacleRect.right + 8)
+  const segments = []
+  if (safeLeftMax >= lo) segments.push([lo, Math.min(hi, safeLeftMax)])
+  if (safeRightMin <= hi) segments.push([Math.max(lo, safeRightMin), hi])
+  if (segments.length === 0) return null
+  segments.sort((a, b) => (b[1] - b[0]) - (a[1] - a[0]))
+  const [segLo, segHi] = segments[0]
+  return Math.round(segLo + Math.random() * Math.max(0, segHi - segLo))
 }

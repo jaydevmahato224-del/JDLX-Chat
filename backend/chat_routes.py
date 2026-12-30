@@ -1254,22 +1254,17 @@ def _clear_failed_login_attempts(acct_key, conn=None):
 
 
 def _parse_chat_login_identifier(identifier):
-    """Resolve a login identifier (email / 10-digit mobile / username handle).
-
-    Mirrors the disambiguation rules used by /auth/login without altering that
-    route, so the public account-deletion endpoint accepts exactly the same
-    identifiers users already type to sign in.
-    """
+    """Resolve the same account and lockout key for password sign-in and deletion."""
     identifier = (identifier or '').strip()
-    digits_only = re.sub(r'\D', '', identifier)
     if is_valid_chat_email(identifier):
         clean_email = identifier.lower()
         return {'kind': 'email', 'value': clean_email, 'acct_key': f"email:{clean_email}"}
-    if len(digits_only) == 10:
-        return {'kind': 'phone', 'value': digits_only, 'acct_key': f"phone:{digits_only}"}
-    if len(digits_only) == 12 and digits_only.startswith('91'):
-        clean_phone = digits_only[2:]
-        return {'kind': 'phone', 'value': clean_phone, 'acct_key': f"phone:{clean_phone}"}
+    # Handles may legitimately contain ten digits alongside letters. Only
+    # phone-shaped input should lose its formatting and country prefix.
+    if re.fullmatch(r'[+0-9().\s-]+', identifier):
+        phone = normalize_chat_phone(identifier)
+        if phone:
+            return {'kind': 'phone', 'value': phone, 'acct_key': f"phone:{phone}"}
     clean_username = identifier.lstrip('@').lower().strip()
     if '@' in clean_username:
         clean_username = clean_username.split('@')[0]
@@ -3705,7 +3700,7 @@ def chat_google_complete_signup():
 @chat_bp.route('/auth/login', methods=['POST'])
 @db_retry_on_transient
 def chat_auth_login():
-    """Login with Identifier (Username or 10-digit Mobile Number) + Password."""
+    """Login with username, email or mobile number + Password."""
     client_ip = get_client_ip_address()
     if not check_chat_rate_limit("chat_login", client_ip, max_requests=15, window_seconds=300):
         return error_response("Too many login attempts. Please wait 5 minutes before trying again.", 429)
@@ -3715,42 +3710,12 @@ def chat_auth_login():
     password = data.get('password') or ''
 
     if not identifier:
-        return error_response("Please enter your Username or Mobile Number.", 400)
+        return error_response("Please enter your username, email or mobile number.", 400)
     if not password:
         return error_response("Please enter your password.", 400)
 
-    # Disambiguate identifier: email, 10-digit phone number, or username handle
-    digits_only = re.sub(r'\D', '', identifier)
-    is_phone = False
-    is_email = False
-    clean_phone = None
-    clean_username = None
-    clean_email = None
-
-    if is_valid_chat_email(identifier):
-        is_email = True
-        clean_email = identifier.strip().lower()
-    elif len(digits_only) == 10:
-        is_phone = True
-        clean_phone = digits_only
-    elif len(digits_only) == 12 and digits_only.startswith('91'):
-        is_phone = True
-        clean_phone = digits_only[2:]
-    else:
-        # Treat as username handle
-        clean_username = identifier.lstrip('@').lower().strip()
-        # If user pasted email like user@domain.com, strip domain
-        if '@' in clean_username:
-            clean_username = clean_username.split('@')[0]
-        clean_username = re.sub(r'(?:gmail|yahoo|hotmail|outlook|icloud|proton|rediff|zoho|aol)(?:com|in|net|org)?$', '', clean_username, flags=re.I)
-        clean_username = re.sub(r'[^a-z0-9_]', '', clean_username)
-
-    if is_email:
-        acct_key = f"email:{clean_email}"
-    elif is_phone:
-        acct_key = f"phone:{clean_phone}"
-    else:
-        acct_key = f"user:{clean_username or identifier.lower()[:40]}"
+    parsed = _parse_chat_login_identifier(identifier)
+    acct_key = parsed['acct_key']
 
     if _is_login_account_locked(acct_key):
         return error_response(
@@ -3764,22 +3729,22 @@ def chat_auth_login():
     try:
         cursor = conn.cursor()
         user_row = None
-        if is_email:
+        if parsed['kind'] == 'email':
             cursor.execute(
                 "SELECT id, google_sub, email, phone, name, username, password_hash, profile_image, gender, role, is_active FROM chat_users WHERE LOWER(email) = ? LIMIT 1",
-                (clean_email,)
+                (parsed['value'],)
             )
             user_row = cursor.fetchone()
-        elif is_phone:
+        elif parsed['kind'] == 'phone':
             cursor.execute(
                 "SELECT id, google_sub, email, phone, name, username, password_hash, profile_image, gender, role, is_active FROM chat_users WHERE phone = ? LIMIT 1",
-                (clean_phone,)
+                (parsed['value'],)
             )
             user_row = cursor.fetchone()
         else:
             cursor.execute(
                 "SELECT id, google_sub, email, phone, name, username, password_hash, profile_image, gender, role, is_active FROM chat_users WHERE LOWER(username) = ? LIMIT 1",
-                (clean_username,)
+                (parsed['value'],)
             )
             user_row = cursor.fetchone()
 

@@ -81,6 +81,52 @@ def test_private_listening_hints(monkeypatch):
     assert sent == [{"topic": "chat_user_99", "private": True, "event": "music_changed", "payload": {}}]
 
 
+def test_home_mix_ranks_the_whole_eligible_catalogue_before_pagination(client, music):
+    _, headers, *_, cat = music
+    cat.execute("UPDATE vibe_tracks SET published_at = '2026-01-01', title = 'Sunset | Mira Singh' WHERE id = ?", (B,))
+    cat.execute("UPDATE vibe_tracks SET published_at = '2026-12-01', is_featured = 1 WHERE id = ?", (A,))
+    cat.commit()
+
+    def page(query):
+        response = client.get("/api/vibe/tracks?limit=1&" + query, headers=headers)
+        assert response.status_code == 200
+        return [track["id"] for track in response.json["data"]["tracks"]]
+
+    assert page("recommend=fresh") == [A]
+    mix = "mix=fresh&mix=mira+singh"
+    assert page(mix) == [B]
+    assert page(mix + "&page=2") == [A]
+    assert page(mix + "&max_duration_ms=500") == []
+    cat.execute("UPDATE vibe_track_licenses SET usage_mask = 0 WHERE track_id = ?", (B,))
+    cat.commit()
+    assert page(mix) == [A]
+
+
+def test_discovery_interleaves_uploads_and_keeps_pages_stable(client, music):
+    _, headers, *_, cat = music
+    cat.execute("UPDATE vibe_tracks SET published_at = '2026-12-02'")
+    cat.execute("""INSERT INTO vibe_tracks(id,title,artist_name,audio_object_key,
+        audio_mime_type,duration_ms,status,published_at,created_at,updated_at)
+        VALUES('older_001','Earlier','Another artist','tracks/2026/11/older_001.mp3',
+        'audio/mpeg',180000,'published','2026-11-01',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""")
+    cat.execute("""INSERT INTO vibe_track_licenses(id,track_id,license_code,license_url,
+        license_status,source_provider,source_landing_url,composition_verified,recording_verified,
+        usage_mask,created_at,updated_at) VALUES('older_001','older_001','original','','verified',
+        'manual','',1,1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""")
+    cat.commit()
+
+    def page(query):
+        data = client.get("/api/vibe/tracks?limit=2&" + query, headers=headers).json["data"]
+        return [track["id"] for track in data["tracks"]]
+
+    assert set(page("")) == {A, B}
+    first = page("discovery=1")
+    assert "older_001" in first
+    assert page("discovery=1") == first
+    assert sorted(first + page("discovery=1&page=2")) == sorted([A, B, "older_001"])
+    assert set(page("discovery=1&q=local")) == {A, B}
+
+
 def test_grants_and_catalogue(client, music, make_user, mint_token, db):
     a, ha, b, hb, c, hc, rid, cat = music
     endpoint = f"/api/vibe/admin/tracks/{A}/verify-license"

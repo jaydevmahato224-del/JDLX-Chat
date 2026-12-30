@@ -121,7 +121,7 @@ export const BUDDY_HINTS = Object.freeze([
     body: 'Tap me anytime for quick tips, or customize me in Profile → Settings.',
     ctaLabel: 'Got it',
     oneTime: true,
-    when: (ctx) => !ctx.seenHints.first_launch,
+    when: (ctx) => !ctx.seenHints.first_launch && !ctx.signals?.mobileChatRoom,
   },
   {
     id: 'repeated_error',
@@ -449,10 +449,21 @@ export const BUDDY_REACTIONS = Object.freeze({
     'Isme video bhi hai! Chala ke dekhein? 🎬',
     'Video song! Mazaa aayega! ✨',
   ],
+  yt_popup_perch: [
+    'Video ke upar mast seat mil gayi! 🎬🎧',
+    'Pop-up player mera stage hai! 🕺✨',
+    'Aaram se video dekho, main upar dance kar raha hoon! 🎶',
+  ],
   vibe_sheet_playing: [
     'Arre wah, full vibe baj raha hai! 🎧',
     'Main yahin upar baith ke sun raha hoon! 🎶',
     'Mast beat hai, chill scene set! ✨',
+  ],
+  vibe_seek_playing: [
+    'Progress bar pe dance mode ON! 🕺🎶',
+    'Beat ke saath aage badh raha hoon! 🎧',
+    'Is level pe full groove chal raha hai! ✨',
+    'Seek bar mera dance floor hai! 🔥',
   ],
   vibe_sheet_paused: [
     'Gaana pause hai — play dabao na! 😊',

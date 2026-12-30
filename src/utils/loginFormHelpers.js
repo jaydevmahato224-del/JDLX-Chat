@@ -13,46 +13,43 @@ export const GENDER_OPTIONS = Object.freeze([
 export function getPasswordRequirements(password) {
   const pw = password || ''
   return {
-    minLength: pw.length >= 8,
+    minLength: Array.from(pw).length >= 8,
     hasUpper: /[A-Z]/.test(pw),
     hasLower: /[a-z]/.test(pw),
-    hasNumber: /[0-9]/.test(pw),
+    hasNumber: /\p{Nd}/u.test(pw),
   }
 }
 
 export function getPasswordStrength(password) {
   if (!password) return { score: 0, label: '', color: '', textColor: '', hint: '' }
-  let score = 0
-  if (password.length >= 6) score += 1
-  if (password.length >= 8) score += 1
-  if (/[0-9]/.test(password) && /[a-zA-Z]/.test(password)) score += 1
-  if (/[^a-zA-Z0-9]/.test(password)) score += 1
+  const error = getPasswordPolicyError(password)
+  const length = Array.from(password).length
 
-  if (score <= 1) {
+  if (error && length < 8) {
     return {
       score: 1,
       label: 'Weak',
       color: 'bg-rose-500',
       textColor: 'text-rose-500',
-      hint: 'Too weak — use 8+ chars with an uppercase, a lowercase & a number',
+      hint: error,
     }
   }
-  if (score === 2) {
+  if (error) {
     return {
       score: 2,
       label: 'Fair',
       color: 'bg-amber-500',
       textColor: 'text-amber-500',
-      hint: 'Almost! Include an uppercase, a lowercase and a number',
+      hint: error,
     }
   }
-  if (score === 3) {
+  if (length < 12 && !/[^\p{L}\p{N}]/u.test(password)) {
     return {
       score: 3,
       label: 'Good',
       color: 'bg-emerald-500',
       textColor: 'text-emerald-500',
-      hint: 'Good password! Meets security standards',
+      hint: 'Meets all password requirements.',
     }
   }
   return {
@@ -60,7 +57,7 @@ export function getPasswordStrength(password) {
     label: 'Strong',
     color: 'bg-emerald-400',
     textColor: 'text-emerald-400',
-    hint: 'Excellent! High-entropy cryptographic strength',
+    hint: 'Meets all password requirements.',
   }
 }
 
@@ -81,11 +78,16 @@ export function getPasswordPolicyError(password) {
  * Normalize Indian mobile input by stripping leading 0 / 91 country prefix
  * before clamping to 10 digits.
  */
-export function normalizeIndianPhoneDigits(rawValue) {
+function stripPhonePrefix(rawValue) {
   let digits = String(rawValue || '').replace(/\D/g, '')
+  if (digits.startsWith('0091')) return digits.slice(4)
   if (digits.startsWith('0')) digits = digits.replace(/^0/, '')
-  if (digits.length > 10 && digits.startsWith('91')) digits = digits.slice(2)
-  return digits.slice(0, 10)
+  if (digits.startsWith('91') && (digits.length === 12 || /^\s*\+91/.test(rawValue))) return digits.slice(2)
+  return digits
+}
+
+export function normalizeIndianPhoneDigits(rawValue) {
+  return stripPhonePrefix(rawValue).slice(0, 10)
 }
 
 export function formatIndianPhone(value) {
@@ -102,11 +104,10 @@ export function getIdentifierType(value) {
   if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean)) {
     return { kind: 'email', label: 'Email', color: 'text-sky-500' }
   }
-  const phoneDigits = clean.replace(/\D/g, '')
-  if (phoneDigits.length === 10 && /^[6-9]/.test(phoneDigits)) {
+  if (/^[+\d().\s-]+$/.test(clean) && stripPhonePrefix(clean).length === 10) {
     return { kind: 'phone', label: 'Mobile (India)', color: 'text-emerald-500' }
   }
-  if (clean.startsWith('@') || /^[a-zA-Z0-9_]{3,}$/.test(clean)) {
+  if (/^@?[a-zA-Z0-9_]{3,30}$/.test(clean) && /[a-z]/i.test(clean)) {
     return { kind: 'username', label: 'Username', color: 'text-amber-500' }
   }
   return null

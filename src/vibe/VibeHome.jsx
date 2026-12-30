@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight, Check, ChevronLeft, ChevronRight, ChevronUp, Headphones, ListPlus, Loader2, Play, Sparkles, Video,
+  AudioLines, BookOpen, CloudRain, Flame, Guitar, Heart, Mic2, Moon, Sun, Waves,
 } from 'lucide-react'
+import { useChatStore } from '../store/useChatStore'
+import { activeMood } from '../utils/dailyMood'
 import { TrackMenu } from './MusicCard'
 import VibeArtwork from './VibeArtwork'
 import VibeSongRow from './VibeSongRow'
-import { homeSections, listeningProfile, relatedTracks } from './homeRecommendations'
+import {
+  defaultMusicMood, homeSections, listeningProfile, moodTracks, MUSIC_MOODS, recording, relatedTracks,
+} from './homeRecommendations'
 import { useFillMatches, useVibeMatches } from './useVibeMatches'
 import { formatDisplayArtist, formatDurationMs } from './vibeHelpers'
 
@@ -40,10 +45,16 @@ function SongCover({ track, current, playing, busy, room, roomBusy, queued, onQu
   </li>
 }
 
-function Shelf({ row, heard, currentId, playing, busy, room, roomBusy, onPlay, playAll, onQueue, canQueueTrack, inQueue, select }) {
-  const { title, subtitle, tracks, id } = row
+function Shelf({ row, heard, currentId, playing, busy, room, roomBusy, onPlay, playAll, onQueue, canQueueTrack,
+  inQueue, select, children, more }) {
+  const { title, subtitle, id, allTracks } = row
+  const [expanded, setExpanded] = useState(false)
+  const expandable = allTracks?.length > row.tracks.length
+  const showAll = expanded && expandable
+  const tracks = showAll ? allTracks : row.tracks
   const ranked = id === 'picks'
-  const Song = ranked ? VibeSongRow : SongCover
+  const list = ranked || showAll
+  const Song = list ? VibeSongRow : SongCover
   const markPlaying = index => {
     if (room) return
     select(ranked || id === 'suggested' ? { shelf: id, id: tracks[index].id, index } : null)
@@ -52,7 +63,7 @@ function Shelf({ row, heard, currentId, playing, busy, room, roomBusy, onPlay, p
   const [edges, setEdges] = useState({ start: true, end: true })
   useEffect(() => {
     const el = rail.current
-    if (ranked) return
+    if (list || !el) return
     const measure = () => {
       const start = el.scrollLeft <= 1
       const end = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1
@@ -66,28 +77,33 @@ function Shelf({ row, heard, currentId, playing, busy, room, roomBusy, onPlay, p
       observer?.disconnect()
       el.removeEventListener('scroll', measure)
     }
-  }, [ranked, tracks.length])
+  }, [list, tracks.length, row.mood])
   const move = direction => rail.current.scrollBy({ left: direction * rail.current.clientWidth * 0.85 })
   return <section className="vh-shelf" data-shelf={id} aria-label={title}>
     <div className="vh-head">
       <div className="vh-heading">
-        <h2 title={title}>{id === 'suggested' && <Sparkles size={21} aria-hidden="true" />}{title}</h2>
+        <h2 title={title}>
+          {id === 'suggested' && <Sparkles size={21} aria-hidden="true" />}
+          {id === 'mood' && <AudioLines size={21} aria-hidden="true" />}
+          {title}
+        </h2>
         {subtitle && <p>{subtitle}</p>}
       </div>
       {playAll && tracks.length > 1 && <button type="button" className="vh-all"
         aria-label={'Play all ' + title} onClick={() => { markPlaying(0); playAll(tracks) }}>
         <Play size={13} fill="currentColor" />Play all
       </button>}
-      {(!edges.start || !edges.end) && <div className="vh-arrows">
+      {!list && tracks.length > 0 && (!edges.start || !edges.end) && <div className="vh-arrows">
         <button type="button" disabled={edges.start} aria-label={'Previous ' + title} onClick={() => move(-1)}><ChevronLeft size={18} /></button>
         <button type="button" disabled={edges.end} aria-label={'Next ' + title} onClick={() => move(1)}><ChevronRight size={18} /></button>
       </div>}
     </div>
-    <ol className={ranked ? 'vh-picks' : 'vh-rail'} ref={rail}>
+    {children}
+    {tracks.length > 0 && <ol key={row.mood} className={list ? 'vh-picks' : 'vh-rail'} ref={rail}>
       {tracks.map((track, index) => {
         const current = track.id === currentId
         const historyEntry = heard.has(track.id)
-        return <Song key={track.id} track={track} rank={index + 1} historyEntry={historyEntry}
+        return <Song key={track.id} track={track} rank={ranked ? index + 1 : undefined} historyEntry={historyEntry}
           current={current || room?.track_id === track.id} playing={current && playing} busy={current && busy}
           room={room} roomBusy={roomBusy} queued={inQueue.has(track.id)}
           onQueue={canQueueTrack(track) ? onQueue : null}
@@ -96,8 +112,60 @@ function Shelf({ row, heard, currentId, playing, busy, room, roomBusy, onPlay, p
             onPlay(track, tracks, historyEntry)
           }} />
       })}
-    </ol>
+    </ol>}
+    {(expandable || more) && <div className="vh-shelf-more">
+      {expandable && <button type="button" className="vh-all" aria-expanded={showAll}
+        onClick={event => {
+          if (showAll) event.currentTarget.closest('section')?.scrollIntoView({ block: 'start' })
+          setExpanded(!showAll)
+        }}>
+        {showAll ? 'Show less' : 'See all suggestions'}
+        {showAll ? <ChevronUp size={15} /> : <ArrowRight size={15} />}
+      </button>}
+      {(showAll || !expandable) && more}
+    </div>}
   </section>
+}
+
+const moodIcons = { chill: Waves, lofi: Moon, romantic: Heart, focus: BookOpen, happy: Sun,
+  sad: CloudRain, party: Flame, rap: Mic2, heavy: Guitar }
+
+function MoodShelf({ profile, candidates, visible, youtubeEnabled, canFetch, ...player }) {
+  const myMood = useChatStore(s => s.featureFlags?.mood_connect === false ? null : s.myMood)
+  const [choice, setChoice] = useState(null)
+  const filters = useRef(null)
+  const automatic = defaultMusicMood(profile, activeMood(myMood)?.mood_key, candidates)
+  const mood = MUSIC_MOODS.find(item => item.id === (choice || automatic))
+  useEffect(() => {
+    const bar = filters.current
+    const active = bar?.querySelector('[aria-pressed=true]')
+    if (active) bar.scrollLeft = active.offsetLeft - (bar.clientWidth - active.offsetWidth) / 2
+  }, [mood])
+  const local = useMemo(() => moodTracks(mood.id, candidates, profile, visible),
+    [mood, candidates, profile, visible])
+  const matches = useVibeMatches(canFetch && local.length < 8 ? mood.query : null, youtubeEnabled)
+  const songs = useMemo(() => matches.tracks.length
+    ? moodTracks(mood.id, [...local, ...matches.tracks], profile, visible) : local,
+  [mood, local, matches.tracks, profile, visible])
+  useFillMatches(matches, songs.length, 6)
+  const row = { id: 'mood', mood: mood.id, title: 'According to Your Mood', tracks: songs.slice(0, 8) }
+  return <Shelf {...player} row={row} heard={profile.heard}
+    more={matches.error ? <button type="button" className="vh-all" onClick={matches.loadMore}>Retry mood songs</button>
+      : matches.more && !matches.loading && !songs.length && <button type="button" className="vh-all" onClick={matches.loadMore}>Find more matches</button>}>
+    <div ref={filters} className="vh-moods" role="group" aria-label="Music mood">
+      {MUSIC_MOODS.map(item => {
+        const Icon = moodIcons[item.id]
+        return <button key={item.id} type="button" aria-pressed={item === mood} data-mood={item.id}
+          onClick={() => setChoice(item.id === automatic ? null : item.id)}>
+          <Icon size={16} aria-hidden="true" />{item.label}
+        </button>
+      })}
+    </div>
+    {!songs.length && <p role="status" className="vh-mood-status">
+      {matches.loading ? 'Finding songs…' : matches.error ? 'Could not load mood songs.'
+        : `No ${mood.label} matches here yet. Try another mood.`}
+    </p>}
+  </Shelf>
 }
 
 export default function VibeHome({ catalogue, history, youtubeEnabled, closing, explore, ...player }) {
@@ -109,6 +177,9 @@ export default function VibeHome({ catalogue, history, youtubeEnabled, closing, 
   const selected = selection?.id === player.currentId ? selection : null
   const rows = useMemo(() => homeSections(tracks, extra.tracks, profile, selected),
     [tracks, extra.tracks, profile, selected])
+  const candidates = useMemo(() => [...tracks, ...extra.tracks, ...history.tracks],
+    [tracks, extra.tracks, history.tracks])
+  const visible = useMemo(() => new Set(rows.flatMap(row => row.tracks.map(recording))), [rows])
   const fresh = rows.filter(row => row.id === 'suggested' || row.id === 'picks')
     .flatMap(row => row.tracks).filter(track => !profile.heard.has(track.id)).length
   useFillMatches(extra, fresh, 12)
@@ -121,20 +192,32 @@ export default function VibeHome({ catalogue, history, youtubeEnabled, closing, 
     const next = similar.filter(item => !earlier.has(item.id)).slice(0, 12)
     player.onPlay(track, [...prior, track, ...next], historyEntry)
   }
-  if (loading || history.loading || (extra.loading && rows.length < 2)) {
+  if (loading || history.loading || (extra.loading && !rows.length)) {
     return <div className="vh-shelf" aria-busy="true" aria-label="Finding songs">
       <div className="vh-heading"><h2>Suggested Songs</h2></div>
       <div className="vh-rail">{Array.from({ length: 6 }, (_, i) => <div className="vh-cover vd-loading" key={i} />)}</div>
     </div>
   }
+  const findMore = extra.more && !extra.loading && !extra.error &&
+    <button type="button" className="vh-all" onClick={extra.loadMore}>Find more suggestions</button>
+  const shelves = rows.map(row => (
+    <Shelf key={row.id} row={row} heard={profile.heard} {...player} select={select} onPlay={playSong}
+      more={row.id === 'suggested' && findMore} />
+  ))
+  const insertAt = rows.filter(row => row.id === 'suggested' || row.id === 'picks').length
+  shelves.splice(insertAt, 0, <MoodShelf key="mood" {...player} select={select} profile={profile}
+    candidates={candidates} visible={visible} youtubeEnabled={youtubeEnabled} canFetch={more && !closing} />)
+  const failed = history.error && history.hasHistory && !profile.listens.length
   return <div className="vh-home">
-    {rows.map(row => <Shelf key={row.id} row={row} heard={profile.heard} select={select} {...player} onPlay={playSong} />)}
-    {!rows.length && <p role="status">No matching songs yet.</p>}
+    {failed
+      ? <p role="status">Your listening history could not be loaded. Retry or explore all music.</p>
+      : shelves}
+    {!rows.length && !history.error && !extra.error && <p role="status">No matching songs yet.</p>}
+    {extra.loading && <p role="status">Finding more songs…</p>}
     {(history.error || extra.error) && <button type="button" className="vh-all" onClick={history.error ? history.retry : extra.loadMore}>
       Retry suggestions
     </button>}
-    {extra.more && !extra.loading && !extra.error && fresh < 12 &&
-      <button type="button" className="vh-all" onClick={extra.loadMore}>Find more suggestions</button>}
+    {!rows.some(row => row.id === 'suggested') && findMore}
     <button className="vh-explore" type="button" onClick={explore}>Explore all music <ArrowRight size={17} /></button>
   </div>
 }

@@ -243,7 +243,7 @@ export function parseOAuthCallbackParams(search, { verifier = '' } = {}) {
  * like `gmail` or `yahooin`. Only strips `@domain` or explicit `.tld` suffixes.
  */
 export function sanitizeUsernameInput(inputVal) {
-  let clean = String(inputVal || '').toLowerCase()
+  let clean = String(inputVal || '').trim().toLowerCase().replace(/^@+/, '')
   if (clean.includes('@')) {
     clean = clean.split('@')[0]
   }
@@ -296,6 +296,14 @@ export function isTransientFetchFailure(err) {
     msg.includes('timed out') ||
     msg.includes('network request failed')
   )
+}
+
+export function authFailureMessage(error, fallback) {
+  if (error?.isTimeout || error?.name === 'TimeoutError') return TIMEOUT_ERROR_MESSAGE
+  if (!error?.status && isTransientFetchFailure(error)) {
+    return 'Could not reach the server. Check your connection and try again.'
+  }
+  return error?.message || fallback
 }
 
 export function extractAuthErrorMessage(res, json, fallbackError = 'Request failed') {

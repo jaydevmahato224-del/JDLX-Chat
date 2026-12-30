@@ -110,11 +110,12 @@ We may update this Privacy Policy from time to time. We will post the revised po
 If you have questions about this Privacy Policy or your data, contact us at ${DEFAULT_SUPPORT_EMAIL}. Grievance Officer details are published in our Grievance Redressal Policy.
 `
 
-export default function PrivacyPolicy() {
+export default function PrivacyPolicy({ onReturnToSignup }) {
   const supportEmail = useChatStore((s) => s.supportEmail) || DEFAULT_SUPPORT_EMAIL
   const defaultContentWithEmail = DEFAULT_PRIVACY.replaceAll(DEFAULT_SUPPORT_EMAIL, supportEmail)
   return (
     <LegalPolicyPage
+      onReturnToSignup={onReturnToSignup}
       title="Privacy Policy"
       subtitle="Your data, your control"
       icon={Lock}

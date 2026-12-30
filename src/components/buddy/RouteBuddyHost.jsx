@@ -23,16 +23,14 @@ const RouteBuddyHost = memo(function RouteBuddyHost({
 
 function RouteCompanion({ userId, isLight, pageMode }) {
   const { prefs, dismiss } = useBuddyPrefs(userId)
-  const [keyboardOpen, setKeyboardOpen] = useState(
-    () => typeof document !== 'undefined' && document.documentElement?.dataset?.keyboardOpen === 'true'
-  )
-  const [isWideViewport, setIsWideViewport] = useState(
-    () => (typeof window !== 'undefined' ? window.innerWidth >= 768 : true)
+  const [obstructed, setObstructed] = useState(false)
+  const [width, setWidth] = useState(
+    () => (typeof window !== 'undefined' ? window.innerWidth : 1024)
   )
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
-    const onResize = () => setIsWideViewport(window.innerWidth >= 768)
+    const onResize = () => setWidth(window.innerWidth)
     window.addEventListener('resize', onResize, { passive: true })
     window.addEventListener('orientationchange', onResize, { passive: true })
     window.visualViewport?.addEventListener?.('resize', onResize, { passive: true })
@@ -46,12 +44,16 @@ function RouteCompanion({ userId, isLight, pageMode }) {
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver !== 'function') return undefined
     const root = document.documentElement
-    const sync = () => setKeyboardOpen(root.dataset?.keyboardOpen === 'true')
+    // The narrow login perch sits directly over Back. Pause the companion
+    // while a form occupies that space, without changing the user's prefs.
+    const sync = () => setObstructed(root.dataset.keyboardOpen === 'true' ||
+      (pageMode === 'login' && (root.dataset.loginSurface === 'dialog' ||
+        (root.dataset.loginSurface === 'form' && width < 920))))
     sync()
     const mo = new MutationObserver(sync)
-    mo.observe(root, { attributes: true, attributeFilter: ['data-keyboard-open'] })
+    mo.observe(root, { attributes: true, attributeFilter: ['data-keyboard-open', 'data-login-surface'] })
     return () => mo.disconnect()
-  }, [])
+  }, [pageMode, width])
 
   if (!prefs.enabled) return null
 
@@ -63,8 +65,8 @@ function RouteCompanion({ userId, isLight, pageMode }) {
       isLight={isLight}
       pageMode={pageMode}
       isVibeRoute={false}
-      isWideViewport={isWideViewport}
-      suppressed={keyboardOpen}
+      isWideViewport={width >= 768}
+      suppressed={obstructed}
     />
   )
 }

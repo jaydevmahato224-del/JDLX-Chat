@@ -219,6 +219,15 @@ test('expression and accessory mapping reflect Vibe playback and sleep state', (
   )
 })
 
+test('Buddy keeps the inbox welcome out of a mobile conversation and waits during chat actions', () => {
+  const prefs = normalizeBuddyPrefs(BUDDY_DEFAULT_PREFS)
+  const signals = { mobileChatRoom: true }
+  assert.equal(computeNextHint({ prefs, signals }), null)
+  assert.equal(computeNextHint({ prefs, signals: { ...signals, activeRoomEmpty: true } })?.id, 'chat_created_first')
+  assert.equal(computeNextHint({ prefs, signals: { chatInteraction: true }, repeatedErrorCount: 2 }), null)
+  assert.equal(computeNextHint({ prefs, signals: {} })?.id, 'first_launch')
+})
+
 test('computeNextHint evaluates rules, respects dismiss/seen/cooldown/cap, and handles repeated errors', () => {
   const basePrefs = normalizeBuddyPrefs({ ...BUDDY_DEFAULT_PREFS })
   assert.equal(computeNextHint({ prefs: basePrefs, nowMs: 1000 })?.id, 'first_launch')

@@ -7,6 +7,8 @@ import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { closeMusic, monitorRoom, openMusic, resetSocial, suspendRoom, useSocial } from './socialStore'
 import { vibePlayer } from './useVibePlayerStore'
 import { recordVibePlay } from './vibeHistory'
+import { bindVibeDraft } from './vibeDraft'
+import { bindAudioPlaybackSession } from './browserPlayback'
 import { resolveMusic } from './vibeApi'
 import { loadYouTubeIframeApi } from './youtubePlayerAdapter'
 import PageLoader from '../components/CircularLoader'
@@ -25,6 +27,10 @@ export default function SocialHost({ suspended, light, activeChat, recording, ..
   const away = Boolean(direct && String(direct) !== String(activeChat))
   const hardStop = suspended || Boolean(direct && (hidden || recording))
   const uid = useChatStore(s => s.chatUser?.id)
+  useEffect(() => bindVibeDraft(uid, vibePlayer), [uid])
+  useLayoutEffect(() => {
+    if (uid && !suspended && !recording && !sid) return bindAudioPlaybackSession(vibePlayer, navigator.audioSession)
+  }, [uid, suspended, recording, sid])
   // Preload YouTube IFrame API whenever YouTube tracks are enabled so clicking
   // a track from chat/MusicSheet starts playing without a cold script fetch.
   useEffect(() => {

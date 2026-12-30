@@ -1,4 +1,5 @@
 import { buildAccountPrefKey } from '../utils/accountPrefsStorage.js'
+import { clearVibeDraft } from './vibeDraft.js'
 
 // Keep only catalogue IDs, play frequency and submitted searches on this device.
 // Never persist track objects, media URLs, room details or chat references.
@@ -88,6 +89,7 @@ export function historyTrackIds(plays, section) {
 }
 
 export function clearVibePlays(uid, id = null) {
+  clearVibeDraft(uid, id)
   return update(uid, history => {
     history.plays = id === null ? [] : history.plays.filter(item => item.id !== id)
   })

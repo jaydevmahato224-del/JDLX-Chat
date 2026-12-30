@@ -934,9 +934,34 @@ def list_published_tracks():
     recommendation = (request.args.get("recommend") or "").lower().strip()[:40]
     rank = search_rank
     rank_params: list[object] = list(search_rank_params)
-    if recommendation:
+    # Home can request a blend of catalogue tags, artists and credits. Rank
+    # before LIMIT so an older match is reachable even after a bulk upload.
+    # ID breaks ties consistently across pages without favouring new releases.
+    mix = list(dict.fromkeys(term.strip().lower()[:64] for term in request.args.getlist("mix")[:6]
+                             if term.strip()))
+    ordering = "COALESCE(t.is_featured, 0) DESC, t.published_at DESC, t.created_at DESC"
+    if mix:
+        term_score = (
+            "CASE WHEN ? IN (LOWER(t.artist_name), LOWER(t.album_title)) THEN 3 "
+            "WHEN INSTR(LOWER(t.title), ?) > 0 THEN 2 "
+            "WHEN ? IN (LOWER(t.genre), LOWER(t.mood), t.category_slug, t.region_tag) THEN 1 ELSE 0 END"
+        )
+        ordering = "(" + " + ".join([term_score] * len(mix)) + ") DESC, t.id"
+        for term in mix:
+            rank_params.extend((term, term, term))
+    elif recommendation:
         rank += "CASE WHEN LOWER(t.mood) LIKE ? OR LOWER(t.genre) LIKE ? OR t.region_tag = ? THEN 0 ELSE 1 END,"
         rank_params.extend((f"%{recommendation}%", f"%{recommendation}%", recommendation))
+    elif request.args.get("discovery") == "1" and not q:
+        # Interleave artists across the entire catalogue, then vary categories
+        # within each round. Stable IDs keep Load more on the same ordering.
+        ordering = (
+            "ROW_NUMBER() OVER (PARTITION BY LOWER(TRIM(t.artist_name)) "
+            "ORDER BY COALESCE(t.is_featured, 0) DESC, t.id), "
+            "ROW_NUMBER() OVER (PARTITION BY COALESCE(t.category_slug, t.genre, t.region_tag) "
+            "ORDER BY COALESCE(t.is_featured, 0) DESC, t.id), "
+            "COALESCE(t.is_featured, 0) DESC, t.id"
+        )
     params.extend(rank_params)
     where_sql = " AND ".join(clauses)
     conn = None
@@ -960,7 +985,7 @@ def list_published_tracks():
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
             WHERE {where_sql}
-            ORDER BY {rank} COALESCE(t.is_featured, 0) DESC, t.published_at DESC, t.created_at DESC
+            ORDER BY {rank} {ordering}
             LIMIT ? OFFSET ?
             """,
             (*params, limit, offset),

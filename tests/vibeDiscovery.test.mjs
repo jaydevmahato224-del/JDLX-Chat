@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mergeTracks, shuffleTracks, sleeveIndex, spotlightTracks } from '../src/vibe/catalogue.js'
+import { categoryItems, mergeTracks, shuffleTracks, sleeveIndex, spotlightTracks } from '../src/vibe/catalogue.js'
 import { NONSTOP_DURATION_THRESHOLD_MS, isNonstopTrack, normalizeVibeTrack } from '../src/vibe/vibeHelpers.js'
 import { installDomShims, loadVirtualJsxModule, renderComponent } from './helpers/renderReact.mjs'
 
@@ -16,8 +16,18 @@ test('loading another page preserves published order and skips repeated tracks',
   assert.equal(ids(next), 'CDDE')
 })
 
+test('the Nonstop duration filter appears once even with a matching managed category', () => {
+  const categories = [{ id: 'lofi', label: 'Lo-Fi' }, { id: 'nonstop', label: 'Nonstop' }]
+  assert.deepEqual(categoryItems(categories, true).map(item => item.id), ['all', 'lofi', '__nonstop__'])
+  assert.equal(categoryItems(categories, true).at(-1).isNonstop, true)
+  assert.deepEqual(categoryItems(categories, false).slice(1), categories)
+  assert.equal(categoryItems([], true).at(-1).isNonstop, true)
+})
+
 test('Spotlight prioritises featured tracks and shuffle keeps the original list intact', () => {
   assert.equal(ids(spotlightTracks(tracks)), 'BEACD')
+  const batch = tracks.map(t => ({ ...t, artist_name: t.is_featured ? 'One artist' : t.id }))
+  assert.equal(ids(spotlightTracks(batch)), 'BACDF')
   assert.deepEqual(spotlightTracks([]), [])
   assert.equal(ids(shuffleTracks(tracks, () => 0)), 'BCDEFA')
   assert.equal(ids(tracks), 'ABCDEF')
@@ -56,6 +66,15 @@ test('Vibe discovery and playback controls', async t => {
     app.supabase?.auth?.stopAutoRefresh?.()
   })
 
+  await t.test('a malformed row does not hide the next catalogue page', async t => {
+    t.mock.method(globalThis, 'fetch', async () => Response.json({
+      success: true, data: { tracks: [tracks[0], null], page: 1, limit: 2 },
+    }))
+    const result = await app.fetchVibeTracks({ limit: 2 })
+    assert.equal(result.more, true)
+    assert.equal(result.tracks.length, 1)
+  })
+
   await t.test('a managed category with a legacy region name uses the catalogue slug', async t => {
     const { fetchVibeTracks } = app
     const requests = []
@@ -65,11 +84,16 @@ test('Vibe discovery and playback controls', async t => {
     })
     await fetchVibeTracks({ categorySlug: 'lofi', page: 2, q: ' Song ' })
     await fetchVibeTracks({ category: 'lofi' })
+    await fetchVibeTracks({ discovery: true })
+    await fetchVibeTracks({ mix: ['indie', 'soft', 'mira'] })
     assert.equal(requests[0].get('category'), 'lofi')
     assert.equal(requests[0].has('region_tag'), false)
     assert.equal(requests[0].get('page'), '2')
     assert.equal(requests[0].get('q'), 'Song')
     assert.equal(requests[1].get('region_tag'), 'lofi')
+    assert.equal(requests[0].has('discovery'), false)
+    assert.equal(requests[2].get('discovery'), '1')
+    assert.deepEqual(requests[3].getAll('mix'), ['indie', 'soft', 'mira'])
   })
 
   await t.test('audio-only requests scope both categories and tracks to b2', async () => {
@@ -136,6 +160,16 @@ test('Vibe discovery and playback controls', async t => {
     assert.match(room, /Listen Together/)
     assert.doesNotMatch(room, /Play queue|Song A/)
     useSocial.setState({ room: { mode: 'together', track: tracks[1] } })
+    assert.equal(renderComponent(Mini), '')
+  })
+
+  await t.test('a parked video without a mounted frame still has a usable mini player', () => {
+    const { Mini, vibePlayer, useSocial } = app
+    useSocial.setState({ room: null })
+    const video = { ...tracks[0], playback_provider: 'youtube', youtube_video_id: 'sample_0001' }
+    vibePlayer._emit({ currentTrack: video, queue: [video], currentIndex: 0, status: 'paused', offline: false })
+    assert.match(renderComponent(Mini), /Now playing mini player/)
+    vibePlayer._emit({ status: 'loading' })
     assert.equal(renderComponent(Mini), '')
   })
 

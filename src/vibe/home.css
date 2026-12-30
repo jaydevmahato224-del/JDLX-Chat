@@ -42,6 +42,54 @@
 .vh-arrows button:disabled { opacity: 0.36; }
 .vh-arrows button:hover:not(:disabled), .vh-all:hover, .vh-explore:hover { border-color: var(--vd-gold-line); color: var(--vd-gold); }
 .vh-shelf[data-shelf="suggested"] .vh-all { background: #ffda49; color: #181307; border-color: transparent; }
+.vh-shelf { min-width: 0; }
+.vh-shelf-more, .vh-moods {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.vh-shelf-more {
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-top: 16px;
+}
+.vh-shelf[data-shelf] .vh-shelf-more .vh-all {
+  background: transparent;
+  border-color: var(--vd-line);
+  color: var(--vd-secondary);
+}
+.vh-shelf[data-shelf] .vh-shelf-more .vh-all:hover { color: var(--vd-gold); border-color: var(--vd-gold-line); }
+.vh-shelf[data-shelf="mood"] .vh-heading h2 { white-space: normal; text-wrap: balance; }
+.vh-moods {
+  position: relative;
+  padding: 3px;
+  margin: 0 -3px 14px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  overscroll-behavior-x: contain;
+}
+.vh-moods button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  padding: 0 15px;
+  min-height: 39px;
+  border-radius: 999px;
+  border: 1px solid var(--vd-line);
+  background: var(--vd-card);
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--vd-text);
+}
+.vh-moods button:hover { border-color: var(--vd-gold-line); }
+.vh-moods button[aria-pressed=true] { color: #181307; background: #ffda49; border-color: transparent; }
+.vh-moods button[aria-pressed=false] svg { color: var(--vd-secondary); }
+.vh-mood-status { color: var(--vd-secondary); font-size: 14px; padding-block: 12px; }
+@media (pointer: coarse) {
+  .vh-moods { scrollbar-width: none; }
+  .vh-moods button { min-height: 42px; }
+}
 .vh-rail, .vh-picks {
   display: grid;
   list-style: none;
@@ -177,4 +225,37 @@
 }
 @media (pointer: coarse), (max-width: 535px) {
   .vh-arrows { display: none; }
+}
+
+.vh-resume, .vh-resume-track {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.vh-resume {
+  border: 1px solid var(--vd-gold-line);
+  background: linear-gradient(105deg, #facc1517, var(--vd-hover));
+  border-radius: 18px;
+  margin-bottom: 22px;
+  padding-inline: 10px 4px;
+}
+.vh-resume-track { flex: 1; gap: 12px; padding-block: 10px; text-align: start; }
+.vh-resume-copy { flex: 1; display: grid; min-width: 0; gap: 3px; }
+.vh-resume-copy small { font-size: 12px; font-weight: 600; color: var(--vd-gold); }
+.vh-resume-copy strong {
+  font-size: 15px;
+  color: var(--vd-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vh-resume-progress { height: 3px; background: var(--vd-line); border-radius: 4px; overflow: hidden; }
+.vh-resume-progress span { display: block; height: 100%; background: var(--vd-gold); }
+.vh-resume-play, .vh-resume-dismiss { display: grid; place-items: center; flex: none; border-radius: 50%; }
+.vh-resume-play { width: 36px; height: 36px; background: #ffda49; color: #181307; }
+.vh-resume-dismiss { width: 42px; height: 44px; color: var(--vd-secondary); }
+.vh-resume-dismiss:hover { background: var(--vd-hover); color: var(--vd-text); }
+@media (max-width: 359px) {
+  .vh-resume-track { gap: 8px; }
+  .vh-resume-copy small { font-size: 11px; }
 }
