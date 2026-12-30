@@ -18,6 +18,7 @@ import { isIOSDevice } from '../utils/iosPlatformHelpers.js'
 import {
   YouTubePlayerAdapter,
   isValidYouTubeVideoId,
+  normalizeQualityReport,
   normalizeYouTubeQuality,
   stepDownYouTubeQuality,
 } from './youtubePlayerAdapter.js'
@@ -402,7 +403,11 @@ export class VibePlayerController {
     this._iosFullscreen = iosFullscreen
     const adapter = this._ensureYouTubeAdapter({ keepQuality: true })
     adapter.setMuted(this._youtubeMuted || this._autoMutedForPlay)
-    this._emit({ currentTime: position, status: autoplay ? 'loading' : 'paused' })
+    this._emit({
+      currentTime: position, status: autoplay ? 'loading' : 'paused',
+      reportedQuality: null, availableQualities: [], effectiveQuality: this._effectiveQuality,
+      autoDowngraded: this._autoDowngraded,
+    })
     adapter.load(videoId, { startSeconds: position, autoplay }).then(() => {
       if (token === this._playToken && autoplay && this._state.status === 'loading') {
         this._scheduleYouTubeAutoplayCheck(token)
@@ -715,14 +720,13 @@ export class VibePlayerController {
         this._availableQualities = payload.availableQualities
         patch.availableQualities = payload.availableQualities
       }
-      if (payload?.quality && payload.quality !== 'auto' && payload.rawQuality !== 'unknown') {
-        patch.reportedQuality = payload.quality
-        if (this._videoQuality === 'auto' && !this._autoDowngraded) {
-          this._effectiveQuality = payload.quality
-          patch.effectiveQuality = payload.quality
-        }
+      const report = normalizeQualityReport(payload?.rawQuality ?? payload?.quality)
+      patch.reportedQuality = report
+      if (this._videoQuality === 'auto' && !this._autoDowngraded) {
+        this._effectiveQuality = normalizeYouTubeQuality(report)
+        patch.effectiveQuality = this._effectiveQuality
       }
-      if (Object.keys(patch).length > 0) this._emit(patch)
+      this._emit(patch)
     })
     adapter.on('buffering', (payload) => {
       if (!isCurrent(payload)) return
@@ -793,13 +797,13 @@ export class VibePlayerController {
         }
       }
     })
-    adapter.on('cued', (payload) => {
+    const handleBlockedStart = (payload) => {
       if (!isCurrent(payload)) return
       if (this._youtubeAutoplayTimer) {
         clearTimeout(this._youtubeAutoplayTimer)
         this._youtubeAutoplayTimer = null
       }
-      if (this._state.currentTrack && this._state.status === 'loading') {
+      if (this._state.currentTrack && ['loading', 'buffering'].includes(this._state.status)) {
         // Fallback once to muted autoplay so clicking a track never stalls on
         // YouTube's center play button when the browser drops user activation.
         if (!this._youtubeMuted && this._autoMuteRetriedForToken !== this._playToken) {
@@ -807,7 +811,7 @@ export class VibePlayerController {
           this._autoMutedForPlay = true
           try { adapter.setMuted(true) } catch { /* ignore */ }
           this._scheduleYouTubeAutoplayCheck(this._playToken)
-          this._emit({ mutedByAutoplay: true })
+          this._emit({ status: 'loading', mutedByAutoplay: true })
           try { adapter.play() } catch { /* ignore */ }
           return
         }
@@ -818,7 +822,9 @@ export class VibePlayerController {
           error: 'Tap play in the player to start watching.',
         })
       }
-    })
+    }
+    adapter.on('cued', handleBlockedStart)
+    adapter.on('autoplayblocked', handleBlockedStart)
     adapter.on('ended', (payload) => {
       if (!isCurrent(payload)) return
       this._clearYouTubeTimers()
@@ -834,10 +840,11 @@ export class VibePlayerController {
       })
     })
     adapter.setMuted(this._youtubeMuted)
-    const initialQuality = keepQuality ? this._effectiveQuality :
+    // An observed resolution in Auto is not a cap for the next PiP window.
+    const initialQuality = keepQuality && this._autoDowngraded ? this._effectiveQuality :
       this._videoQuality === 'auto' ? this._resolveNetworkInitialQuality() : this._videoQuality
     this._effectiveQuality = initialQuality
-    if (!keepQuality) this._autoDowngraded = this._videoQuality === 'auto' && initialQuality !== 'auto'
+    this._autoDowngraded = this._videoQuality === 'auto' && initialQuality !== 'auto'
     try { adapter.setPlaybackQuality?.(initialQuality) } catch { /* ignore */ }
     this._youtube = adapter
     return adapter
@@ -870,24 +877,26 @@ export class VibePlayerController {
     } catch {
       /* Metadata support is independent of playback controls. */
     }
-    try {
-      ms.setActionHandler?.('play', () => {
-        if (this._audioMediaSession === ms && ['paused', 'error'].includes(this._state.status)) {
-          return this.togglePlayPause()
-        }
-      })
-      ms.setActionHandler?.('pause', () => {
-        if (this._room) this._room.interrupt()
-        this.pause()
-      })
-      ms.setActionHandler?.('previoustrack', () => this.playPrevious())
-      ms.setActionHandler?.('nexttrack', () => this.playNext())
-      ms.setActionHandler?.('seekto', (details) => {
-        if (typeof details?.seekTime === 'number') this.seekTo(details.seekTime)
-      })
-    } catch {
-      /* MediaSession unavailable */
+    // A browser may support only a subset of the hardware controls.
+    const bind = (action, handler) => {
+      try {
+        ms.setActionHandler?.(action, details => {
+          if (this._audioMediaSession === ms) return handler(details)
+        })
+      } catch { /* unsupported action */ }
     }
+    bind('play', () => {
+      if (['paused', 'error'].includes(this._state.status)) return this.togglePlayPause()
+    })
+    bind('pause', () => {
+      if (this._room) this._room.interrupt()
+      this.pause()
+    })
+    bind('previoustrack', () => this.playPrevious())
+    bind('nexttrack', () => this.playNext())
+    bind('seekto', details => {
+      if (typeof details?.seekTime === 'number') this.seekTo(details.seekTime)
+    })
   }
 
   _releaseAudioMediaSession() {
@@ -1289,12 +1298,20 @@ export class VibePlayerController {
         })
         return
       }
-      if (err?.name === 'AbortError') return
+      if (err?.name === 'AbortError') return this._handleInterruptedStart()
       this._emit({
         status: 'error',
         error: err?.message || 'Playback interrupted. Tap retry.',
         isRefreshingUrl: false,
       })
+    }
+  }
+
+  // A superseded play has already returned at the token check. An OS
+  // interruption of the current request must leave a usable Play button.
+  _handleInterruptedStart() {
+    if (!this._state.isRefreshingUrl && ['loading', 'buffering'].includes(this._state.status)) {
+      this._emit({ status: 'paused', error: 'Playback interrupted. Tap play to continue.' })
     }
   }
 
@@ -1385,6 +1402,7 @@ export class VibePlayerController {
         error: offline ? 'You are offline. Online streaming needs an internet connection.' : null,
         mutedByAutoplay: false,
         reportedQuality: null,
+        availableQualities: [],
       })
       return
     }
@@ -1411,6 +1429,7 @@ export class VibePlayerController {
       status: 'loading',
       mutedByAutoplay: false,
       reportedQuality: null,
+      availableQualities: [],
       error: null,
       offline: false,
     })
@@ -1620,7 +1639,7 @@ export class VibePlayerController {
         })
         return
       }
-      if (err?.name === 'AbortError') return
+      if (err?.name === 'AbortError') return this._handleInterruptedStart()
       await this.playTrack(track, this._state.queue, { resume: true, startSeconds: target })
     }
   }

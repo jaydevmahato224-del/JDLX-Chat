@@ -323,6 +323,45 @@ for (const platform of [{ userAgent: 'iPhone', standalone: false }, { userAgent:
   })
 }
 
+test('unsupported media actions leave other controls usable and released actions are ignored', async t => {
+  const { mediaSession, handlers } = mockMediaSession(t, { userAgent: 'iPhone', standalone: true })
+  const register = mediaSession.setActionHandler
+  mediaSession.setActionHandler = (action, callback) => {
+    if (action === 'previoustrack') throw new Error('not supported')
+    register(action, callback)
+  }
+  const { ctrl, audio } = makeHarness()
+  t.after(() => ctrl.destroy())
+  await ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
+  handlers.seekto({ seekTime: 27 })
+  assert.equal(audio.currentTime, 27)
+  assert.equal(typeof handlers.nexttrack, 'function')
+  const latePause = handlers.pause
+  ctrl.stopAndReset()
+  const calls = audio.pauseCalls
+  latePause()
+  assert.equal(audio.pauseCalls, calls)
+})
+
+test('an interrupted audio start or resume leaves the same play session ready to retry', async t => {
+  const { ctrl, audio, streamCalls } = makeHarness()
+  t.after(() => ctrl.destroy())
+  const play = audio.play
+  audio.play = async () => { throw new DOMException('Interrupted', 'AbortError') }
+  await ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B], { startSeconds: 18 })
+  const session = ctrl.getState().playSession
+  assert.equal(ctrl.getState().status, 'paused')
+  await ctrl.togglePlayPause()
+  assert.equal(ctrl.getState().status, 'paused')
+  assert.match(ctrl.getState().error, /tap play/i)
+  audio.play = play
+  await ctrl.togglePlayPause()
+  assert.equal(ctrl.getState().status, 'playing')
+  assert.equal(ctrl.getState().playSession, session)
+  assert.equal(ctrl.getState().currentTime, 18)
+  assert.equal(streamCalls.length, 1)
+})
+
 test('controller refreshes expired signed URL once on stream error and restores seek time', async () => {
   const h = makeHarness()
   await h.ctrl.playTrack(TRACK_A, [TRACK_A])

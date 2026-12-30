@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
+import toast from 'react-hot-toast'
 import {
   ChevronDown,
   Expand,
@@ -22,7 +23,7 @@ import {
 } from 'lucide-react'
 import { openMusic, resumeRoom, setRoomVideoQuality, useSocial } from './socialStore'
 import { useVibeCatalogueState, useVibePlayerState, vibePlayer } from './useVibePlayerStore'
-import { YT_QUALITY_LEVELS, formatYouTubeQuality, isValidYouTubeVideoId } from './youtubePlayerAdapter'
+import { YT_QUALITY_LEVELS, describeYouTubeQuality, isValidYouTubeVideoId } from './youtubePlayerAdapter'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { useDesktopVibePip, useVibePictureInPicture } from './useVibePictureInPicture'
 import { DesktopPipButton, DesktopPipContent } from './VibeDesktopPip'
@@ -229,6 +230,7 @@ function VibeYouTubeHost({
   topClearancePx = 12,
   bottomClearancePx = 78,
 }) {
+  const player = useVibePlayerState()
   const {
     currentTrack,
     status,
@@ -239,10 +241,8 @@ function VibeYouTubeHost({
     isRefreshingUrl,
     offline,
     videoQuality = 'auto',
-    effectiveQuality = 'auto',
-    autoDowngraded = false,
     mutedByAutoplay = false,
-  } = useVibePlayerState()
+  } = player
   const roomState = useSocial((s) => s.room)
   const roomModal = useSocial(
     (s) =>
@@ -306,12 +306,15 @@ function VibeYouTubeHost({
   const isBusy = isBuffering || isRefreshingUrl
   const hasPrev = currentIndex > 0
   const hasNext = currentIndex + 1 < (queue?.length || 0)
-  const qualityBadge = videoQuality === 'auto'
-    ? (autoDowngraded && effectiveQuality !== 'auto' ? `Auto · ${formatYouTubeQuality(effectiveQuality)}` : 'Auto')
-    : formatYouTubeQuality(videoQuality)
+  const quality = describeYouTubeQuality(player)
+  const qualityBadge = quality.reported || 'Quality'
   const applyQuality = useCallback((value) => {
     if (roomState?.mode === 'together') setRoomVideoQuality(value)
     else vibePlayer.setVideoQuality(value)
+    const next = describeYouTubeQuality(vibePlayer.getState())
+    if (value !== 'auto' && next.preferred !== next.reported) {
+      toast(next.hint, { id: 'vibe-quality', duration: 5000 })
+    } else toast.dismiss('vibe-quality')
     setQualityOpen(false)
   }, [roomState?.mode])
 
@@ -421,7 +424,7 @@ function VibeYouTubeHost({
       window.clearTimeout(fsChromeTimerRef.current)
       fsChromeTimerRef.current = 0
     }
-    if (!fullscreenOpen) {
+    if (!fullscreenOpen || qualityOpen) {
       setFsChromeVisible(true)
       return undefined
     }
@@ -432,7 +435,7 @@ function VibeYouTubeHost({
       }, AUTO_HIDE_CHROME_MS + 600)
     }
     return undefined
-  }, [fullscreenOpen, isPlaying, showPrompt, fsChromeVisible])
+  }, [fullscreenOpen, isPlaying, showPrompt, fsChromeVisible, qualityOpen])
 
   useEffect(() => () => {
     if (chromeTimerRef.current) window.clearTimeout(chromeTimerRef.current)
@@ -926,7 +929,8 @@ function VibeYouTubeHost({
       leftSafe: fsSafeInsets.left,
       rightSafe: fsSafeInsets.right,
     })
-    if (natural.hasVerticalBands) {
+    const menuHeight = (viewport.vw > 740 ? 76 : 132) + fsSafeInsets.top
+    if (natural.hasVerticalBands && (!qualityOpen || natural.topBand >= menuHeight)) {
       return { ...natural, flow: 'bands', safe: fsSafeInsets }
     }
     // On landscape phones / desktop where vertical letterbox bands are too thin
@@ -946,7 +950,7 @@ function VibeYouTubeHost({
       hudReserveY,
     })
     return { ...stacked, flow: 'stacked', safe: fsSafeInsets }
-  }, [mode, viewport.vw, viewport.vh, fsSafeInsets, showPrompt])
+  }, [mode, viewport.vw, viewport.vh, fsSafeInsets, showPrompt, qualityOpen])
 
   const toggleFullscreen = useCallback((nextValue) => {
     setFullscreenOpen((prev) => {
@@ -1193,7 +1197,7 @@ function VibeYouTubeHost({
   const handleFullscreenPointerDown = useCallback((event) => {
     if (mode !== 'fullscreen') return
     if (event.button != null && event.button !== 0) return
-    if (event.target?.closest?.('button') || event.target?.closest?.('.jdlx-yt-frame-wrap')) return
+    if (event.target?.closest?.('button, .jdlx-yt-quality-row, .jdlx-yt-frame-wrap')) return
 
     const startX = event.clientX
     const startY = event.clientY
@@ -1417,6 +1421,15 @@ function VibeYouTubeHost({
   const canDockOnSurface = Boolean(activeAnchorEl)
   const isSplitLayout = Boolean(isDockedInSlot && dockGeometry?.layout === 'split')
   const compactFloat = mode === 'floating' && floatingGeo.width < 275
+  const qualityOptions = qualityOpen && <>
+    <small className="jdlx-yt-quality-status" role="status">{quality.summary}</small>
+    {YT_QUALITY_LEVELS.map(level => (
+      <button key={level.value} type="button" className="jdlx-yt-quality-chip"
+        aria-pressed={videoQuality === level.value} onClick={() => applyQuality(level.value)}>
+        {level.label}
+      </button>
+    ))}
+  </>
   const pipButton = soloVideo && !offline && (isPlaying || showPaused || desktopPip) && <DesktopPipButton />
 
   // Compute GPU-composited transform positioning & exact iframe dimensions (zero CSS guesswork).
@@ -1530,7 +1543,7 @@ function VibeYouTubeHost({
     >
       {/* Fullscreen borderless top safe-area HUD (lives strictly outside iframe) */}
       {mode === 'fullscreen' && (
-        <div className="jdlx-yt-fs-top">
+        <div className="jdlx-yt-fs-top" data-quality-open={qualityOpen || undefined}>
           <button
             type="button"
             className="jdlx-yt-fs-icon-btn"
@@ -1540,20 +1553,24 @@ function VibeYouTubeHost({
           >
             <ChevronDown size={20} aria-hidden="true" />
           </button>
-          <div className="jdlx-yt-fs-top-meta">
+          {qualityOpen ? (
+            <div className="jdlx-yt-quality-row jdlx-yt-quality-row-fs" role="group" aria-label="Video quality">
+              {qualityOptions}
+            </div>
+          ) : <div className="jdlx-yt-fs-top-meta">
             <span className="jdlx-yt-fs-title" dir="auto">{currentTrack.title}</span>
             <span className="jdlx-yt-fs-artist" dir="auto">
               {currentTrack.artist_name || 'YouTube'} · {statusLabel(status)}
             </span>
-          </div>
+          </div>}
           <div className="jdlx-yt-fs-actions">
             {pipButton}
             <button
               type="button"
               className="jdlx-yt-quality-btn"
-              aria-label={`Video quality: ${qualityBadge}`}
+              aria-label={`Video quality. ${quality.summary}`}
               aria-expanded={qualityOpen}
-              title="Video quality"
+              title={quality.summary}
               onClick={() => setQualityOpen((v) => !v)}
             >
               <SlidersHorizontal size={13} aria-hidden="true" />
@@ -1578,22 +1595,6 @@ function VibeYouTubeHost({
               <X size={18} aria-hidden="true" />
             </button>
           </div>
-        </div>
-      )}
-
-      {mode === 'fullscreen' && qualityOpen && (
-        <div className="jdlx-yt-quality-row jdlx-yt-quality-row-fs" role="group" aria-label="Video quality">
-          {YT_QUALITY_LEVELS.map((level) => (
-            <button
-              key={level.value}
-              type="button"
-              className="jdlx-yt-quality-chip"
-              aria-pressed={videoQuality === level.value}
-              onClick={() => applyQuality(level.value)}
-            >
-              {level.label}
-            </button>
-          ))}
         </div>
       )}
 
@@ -1631,9 +1632,9 @@ function VibeYouTubeHost({
                 <button
                   type="button"
                   className="jdlx-yt-quality-btn"
-                  aria-label={`Video quality: ${qualityBadge}`}
+                  aria-label={`Video quality. ${quality.summary}`}
                   aria-expanded={qualityOpen}
-                  title="Video quality (auto-lowers on slow internet)"
+                  title={quality.summary}
                   onClick={() => setQualityOpen((v) => !v)}
                 >
                   {mode === 'sheet' && <span>{offline ? 'Offline' : 'YouTube'}</span>}
@@ -1711,17 +1712,7 @@ function VibeYouTubeHost({
               {qualityOpen && (
                 <div ref={mode === 'floating' ? qualityRowRef : undefined}
                   className="jdlx-yt-quality-row" role="group" aria-label="Video quality">
-                  {YT_QUALITY_LEVELS.map((level) => (
-                    <button
-                      key={level.value}
-                      type="button"
-                      className="jdlx-yt-quality-chip"
-                      aria-pressed={videoQuality === level.value}
-                      onClick={() => applyQuality(level.value)}
-                    >
-                      {level.label}
-                    </button>
-                  ))}
+                  {qualityOptions}
                 </div>
               )}
             </div>
@@ -1767,9 +1758,9 @@ function VibeYouTubeHost({
                 <button
                   type="button"
                   className="jdlx-yt-quality-btn"
-                  aria-label={`Video quality: ${qualityBadge}`}
+                  aria-label={`Video quality. ${quality.summary}`}
                   aria-expanded={qualityOpen}
-                  title="Video quality"
+                  title={quality.summary}
                   onClick={() => setQualityOpen((v) => !v)}
                 >
                   <SlidersHorizontal size={12} aria-hidden="true" />
@@ -1862,17 +1853,7 @@ function VibeYouTubeHost({
 
             {qualityOpen && (
               <div className="jdlx-yt-quality-row" role="group" aria-label="Video quality">
-                {YT_QUALITY_LEVELS.map((level) => (
-                  <button
-                    key={level.value}
-                    type="button"
-                    className="jdlx-yt-quality-chip"
-                    aria-pressed={videoQuality === level.value}
-                    onClick={() => applyQuality(level.value)}
-                  >
-                    {level.label}
-                  </button>
-                ))}
+                {qualityOptions}
               </div>
             )}
 

@@ -1,8 +1,6 @@
 /**
  * Isolated YouTube IFrame Player API adapter for JDLX Vibe.
  *
- * Phase 2 foundation only:
- * - Not wired into VibePlayerController, Vibe Together, or any UI yet.
  * - Zero DOM or network side effects at module import time.
  * - Injectable API loader and player factory for clean Node unit testing.
  * - Does NOT alter HTMLAudioElement behavior, Vibe Together sync, or CSP.
@@ -62,6 +60,29 @@ export function normalizeYouTubeQuality(value) {
 export function formatYouTubeQuality(value) {
   const normalized = normalizeYouTubeQuality(value)
   return YT_QUALITY_LABEL_MAP[normalized] || 'Auto'
+}
+
+// A player may report levels outside the room's selectable preference list.
+// Never turn an unknown reading into an apparent quality selection.
+const REPORT_LABELS = Object.freeze({
+  ...YT_QUALITY_LABEL_MAP, highres: 'High res', hd1440: '1440p', hd2160: '2160p', hd4320: '4320p',
+})
+
+export function normalizeQualityReport(value) {
+  const key = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return key !== 'auto' && Object.hasOwn(REPORT_LABELS, key) ? key : null
+}
+
+export function describeYouTubeQuality({ videoQuality = 'auto', reportedQuality, autoDowngraded, effectiveQuality }) {
+  const reported = REPORT_LABELS[normalizeQualityReport(reportedQuality)] || null
+  const requested = formatYouTubeQuality(videoQuality)
+  const preferred = videoQuality === 'auto' && autoDowngraded && effectiveQuality && effectiveQuality !== 'auto'
+    ? `Auto · ${formatYouTubeQuality(effectiveQuality)} target` : requested
+  const summary = `Preferred ${preferred} · YouTube ${reported || 'not reported'}`
+  const hint = videoQuality !== 'auto' && reported !== requested
+    ? `For ${requested}, open Settings → Quality in the video if available.`
+    : 'YouTube chooses the final resolution.'
+  return { preferred, reported, summary, hint }
 }
 
 export function stepDownYouTubeQuality(current) {
@@ -233,7 +254,8 @@ export class YouTubePlayerAdapter {
     this._autoplayPending = false
     this._autoplayRetried = false
     this._preferredQuality = 'auto'
-    this._effectiveQuality = 'auto'
+    this._reportedQuality = null
+    this._firstPlay = false
     this._availableQualities = []
     this._suppressExternalPauseUntil = 0
     this._suppressExternalPlayUntil = 0
@@ -295,31 +317,34 @@ export class YouTubePlayerAdapter {
 
   _applyQualityPreferences() {
     if (!this._player || !this._ready || this._destroyed) return
+    // Compatibility hints only. The public iframe API no longer guarantees
+    // either setter. Only onPlaybackQualityChange confirms a resolution.
     const target = this._preferredQuality || 'auto'
     try {
-      if (target === 'auto') {
-        this._player.setPlaybackQualityRange?.('tiny', 'highres')
-        this._player.setPlaybackQuality?.('default')
-      } else {
-        this._player.setPlaybackQualityRange?.('tiny', target)
-        this._player.setPlaybackQuality?.(target)
-      }
+      this._player.setPlaybackQualityRange?.('tiny', target === 'auto' ? 'highres' : target)
+    } catch { /* independent legacy capability */ }
+    try {
+      this._player.setPlaybackQuality?.(target === 'auto' ? 'default' : target)
     } catch { /* ignore unsupported call */ }
   }
 
+  _isCurrentEvent(event) {
+    if (this._destroyed) return false
+    try {
+      const id = event?.target?.getVideoData?.()?.video_id
+      return !id || id === this._videoId
+    } catch { return true /* metadata is optional during startup */ }
+  }
+
   _handleQualityChange(event) {
-    if (this._destroyed) return
+    if (!this._isCurrentEvent(event)) return
     const raw = typeof event?.data === 'string' ? event.data : ''
-    const next = raw ? normalizeYouTubeQuality(raw) : 'auto'
-    if (raw && raw !== 'unknown') {
-      this._effectiveQuality = next
-    }
-    const available = this.getAvailableQualityLevels()
-    if (available.length > 0) this._availableQualities = available
+    this._reportedQuality = normalizeQualityReport(raw)
     this._emit('qualitychange', {
-      quality: this._effectiveQuality,
+      videoId: this._videoId,
+      quality: this._reportedQuality,
       rawQuality: raw || 'unknown',
-      availableQualities: this._availableQualities,
+      availableQualities: this.getAvailableQualityLevels(),
     })
   }
 
@@ -341,13 +366,9 @@ export class YouTubePlayerAdapter {
   }
 
   _handleStateChange(event) {
-    if (this._destroyed) return
     // loadVideoById reuses the iframe. A late event from its previous
     // video must not be relabelled with the newly requested ID.
-    try {
-      const reportedId = event?.target?.getVideoData?.()?.video_id
-      if (reportedId && reportedId !== this._videoId) return
-    } catch { /* video metadata may be unavailable during startup */ }
+    if (!this._isCurrentEvent(event)) return
     const code = event?.data
     if (code !== YT_STATE.PAUSED) this._cancelPendingPause()
     const now = Date.now()
@@ -357,6 +378,12 @@ export class YouTubePlayerAdapter {
       this._autoplayPending = false
       this._autoplayRetried = false
       this._state = 'playing'
+      // A reused iframe may reset its settings when loading a new video.
+      // Never fight a viewer's own Quality menu after playback starts.
+      if (this._firstPlay) {
+        this._firstPlay = false
+        if (this._preferredQuality !== 'auto') this._applyQualityPreferences()
+      }
       this._emit('playing', { videoId: this._videoId, external })
     } else if (code === YT_STATE.PAUSED) {
       // Seeking and switching quality can report PAUSED just before BUFFERING.
@@ -403,8 +430,8 @@ export class YouTubePlayerAdapter {
   }
 
   _handleError(event) {
+    if (!this._isCurrentEvent(event)) return
     this._cancelPendingPause()
-    if (this._destroyed) return
     this._autoplayPending = false
     const rawCode = Number(event?.data)
     const code = Number.isFinite(rawCode) ? rawCode : 0
@@ -425,6 +452,9 @@ export class YouTubePlayerAdapter {
     this._suppressExternalPauseUntil = 0
     const token = ++this._loadToken
     this._videoId = safeId
+    this._firstPlay = true
+    this._reportedQuality = null
+    this._availableQualities = []
     this._state = 'loading'
     this._pendingCall = { videoId: safeId, startSeconds: safeStart, autoplay: shouldAutoplay }
     this._autoplayPending = shouldAutoplay
@@ -531,6 +561,11 @@ export class YouTubePlayerAdapter {
         },
         onStateChange: (ev) => this._handleStateChange(ev),
         onPlaybackQualityChange: (ev) => this._handleQualityChange(ev),
+        onAutoplayBlocked: (ev) => {
+          if (!this._autoplayPending || !this._isCurrentEvent(ev)) return
+          this._autoplayPending = false
+          this._emit('autoplayblocked', { videoId: this._videoId })
+        },
         onError: (ev) => this._handleError(ev),
       },
     })
@@ -592,20 +627,17 @@ export class YouTubePlayerAdapter {
   setPlaybackQuality(quality) {
     const normalized = normalizeYouTubeQuality(quality)
     this._preferredQuality = normalized
-    this._effectiveQuality = normalized
     this._applyQualityPreferences()
     return normalized
   }
 
   getPlaybackQuality() {
-    if (this._destroyed || !this._player || !this._ready) return this._effectiveQuality
+    if (this._destroyed || !this._player || !this._ready) return null
+    if (this._reportedQuality) return this._reportedQuality
     try {
-      const raw = this._player.getPlaybackQuality?.()
-      if (typeof raw === 'string' && raw && raw !== 'unknown') {
-        return normalizeYouTubeQuality(raw)
-      }
+      return normalizeQualityReport(this._player.getPlaybackQuality?.())
     } catch { /* ignore */ }
-    return this._effectiveQuality
+    return null
   }
 
   getAvailableQualityLevels() {

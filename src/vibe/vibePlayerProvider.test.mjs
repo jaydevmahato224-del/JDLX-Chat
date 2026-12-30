@@ -243,6 +243,49 @@ test('desktop PiP keeps one authorized iframe, position, play identity, mute and
   assert.equal(streamCalls.length, 1)
 })
 
+test('Auto does not pin the last observation on PiP transfer and a manual target survives new reports', async t => {
+  const { ctrl, adapters } = makeHarness()
+  t.after(() => ctrl.destroy())
+  const home = {}, pip = {}
+  ctrl.setYouTubeContainer(home)
+  await ctrl.playTrack(YT_TRACK, [YT_TRACK, YT_TRACK_2])
+  adapters[0].emit('playing')
+  adapters[0].emit('qualitychange', { videoId: YT_ID, quality: 'hd720' })
+  assert.equal(ctrl.getState().reportedQuality, 'hd720')
+  assert.equal(ctrl.transferYouTubeContainer(home, pip), true)
+  assert.equal(ctrl.getState().effectiveQuality, 'auto')
+  assert.equal(ctrl.getState().reportedQuality, null)
+  adapters[0].emit('qualitychange', { quality: 'hd1080' })
+  assert.equal(ctrl.getState().reportedQuality, null)
+  adapters[1].emit('playing')
+  ctrl.setVideoQuality('tiny')
+  adapters[1].emit('qualitychange', { videoId: YT_ID, quality: 'hd720' })
+  assert.equal(ctrl.getState().reportedQuality, 'hd720')
+  assert.equal(ctrl.getState().videoQuality, 'tiny')
+  adapters[1].emit('qualitychange', { rawQuality: 'unknown', quality: 'hd720' })
+  assert.equal(ctrl.getState().reportedQuality, null)
+  await ctrl.playTrack(YT_TRACK_2)
+  adapters[1].emit('qualitychange', { videoId: YT_ID, quality: 'hd1080' })
+  assert.equal(ctrl.getState().reportedQuality, null)
+  assert.equal(ctrl.getState().effectiveQuality, 'tiny')
+})
+
+test('blocked startup during buffering retries muted once and then offers a manual start', async t => {
+  const { ctrl, adapters } = makeHarness()
+  t.after(() => ctrl.destroy())
+  ctrl.setYouTubeContainer({})
+  await ctrl.playTrack(YT_TRACK)
+  const adapter = adapters[0]
+  adapter.emit('buffering')
+  adapter.emit('autoplayblocked')
+  assert.equal(ctrl.getState().status, 'loading')
+  assert.equal(adapter.muted, true)
+  adapter.emit('autoplayblocked')
+  assert.equal(ctrl.getState().status, 'paused')
+  assert.match(ctrl.getState().error, /tap play/i)
+  assert.equal(adapter.calls.filter(([name]) => name === 'play').length, 1)
+})
+
 test('closing PiP during next track authorization mounts only the new video in the main tab', async t => {
   const { ctrl, adapters } = makeHarness()
   t.after(() => ctrl.destroy())
@@ -610,6 +653,13 @@ test('VibeYouTubeHost stays null for B2/suspended and keeps >=200x200 visible vi
   assert.match(dockHtml, /Tap play in the player/)
   assert.match(dockHtml, />Play</)
   assert.equal(renderComponent(mod.Host, { suspended: true }), '')
+
+  mod.vibePlayer._emit({ videoQuality: 'tiny', reportedQuality: 'hd720' })
+  const qualityHtml = renderComponent(mod.Host, {})
+  assert.match(qualityHtml, /Preferred 144p · YouTube 720p/)
+  assert.match(qualityHtml, /<span>720p<\/span>/)
+  mod.vibePlayer._emit({ reportedQuality: null })
+  assert.match(renderComponent(mod.Host, {}), /<span>Quality<\/span>/)
 
   // Keyboard-open dock mode marks attribute so CSS repositions above composer.
   const kbHtml = renderComponent(mod.Host, { isLight: true, suspended: false, keyboardOpen: true })

@@ -23,7 +23,7 @@ import { muteTogether, openMusic, setRoomVideoQuality, useSocial } from './socia
 import { useDefaultHome } from './useDefaultHome'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { VIBE_PLAYBACK_SPEEDS } from './vibePlayerController'
-import { YT_QUALITY_LEVELS, formatYouTubeQuality } from './youtubePlayerAdapter'
+import { YT_QUALITY_LEVELS, describeYouTubeQuality, formatYouTubeQuality } from './youtubePlayerAdapter'
 
 function connection() {
   return typeof navigator === 'undefined' ? null :
@@ -70,9 +70,6 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
     queue = [],
     offline = false,
     videoQuality = 'auto',
-    effectiveQuality = 'auto',
-    reportedQuality,
-    autoDowngraded = false,
     autoQualityDrop = true,
     dataSaver = false,
     playbackSpeed = 1,
@@ -89,11 +86,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
   const isMuted = Boolean(streamMuted || mutedByAutoplay)
   const socialUses = availableUses(flags)
   const hasSocialSettings = socialUses.some((u) => ['mood', 'profile', 'status'].includes(u))
-  const activeQualityLabel = videoQuality === 'auto'
-    ? (autoDowngraded && effectiveQuality !== 'auto'
-      ? `Auto · ${formatYouTubeQuality(effectiveQuality)}`
-      : 'Auto')
-    : formatYouTubeQuality(videoQuality)
+  const quality = describeYouTubeQuality(player)
   const networkSummary = offline ? 'Offline' : network
   const sourceLabel = !currentTrack
     ? (room ? 'Shared room' : 'No track active')
@@ -178,8 +171,8 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
               <strong>{sourceLabel}</strong>
             </div>
             <div className="vd-stream-status-item">
-              <small>{isYouTube && reportedQuality ? 'YouTube reports' : 'Preferred quality'}</small>
-              <strong>{isYouTube && reportedQuality ? formatYouTubeQuality(reportedQuality) : activeQualityLabel}</strong>
+              <small>{isYouTube ? 'YouTube reports' : 'Preferred quality'}</small>
+              <strong>{isYouTube ? quality.reported || 'Unknown' : quality.preferred}</strong>
             </div>
             <div className="vd-stream-status-item">
               <small>Network</small>
@@ -192,8 +185,8 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
 
           <div className="vd-stream-group" role="group" aria-label="Video streaming quality">
             <div className="vd-stream-group-head">
-              <strong>Video quality</strong>
-              <span className="vd-stream-badge">{activeQualityLabel}</span>
+              <strong>Video quality preference</strong>
+              <span className="vd-stream-badge">{quality.preferred}</span>
             </div>
             <div className="vd-stream-chips">
               {YT_QUALITY_LEVELS.map((level) => (
@@ -217,7 +210,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                 : isListenerInTogether
                   ? `Admin set ${formatYouTubeQuality(room?.video_quality || 'auto')}. Adjusts this device only. `
                   : ''}
-              YouTube chooses the final resolution. For manual control, use Settings → Quality in the video.
+              {quality.hint}
             </small>
           </div>
 

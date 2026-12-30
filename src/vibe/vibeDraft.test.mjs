@@ -68,6 +68,18 @@ test('draft persistence is account scoped, throttled and flushed before a tab or
   assert.equal(readVibeDraft(1).seconds, 24)
 })
 
+test('closing during a buffering seek saves progress only for a session that already played', t => {
+  const { emit, win } = fixture(t)
+  emit({})
+  emit({ status: 'buffering', currentTime: 75 })
+  win.dispatchEvent(new Event('pagehide'))
+  assert.equal(readVibeDraft(1).seconds, 75)
+  emit({ playSession: {}, currentTrack: next, status: 'loading', currentTime: 13 })
+  win.document.dispatchEvent(new Event('pause'))
+  assert.equal(readVibeDraft(1).id, track.id)
+  assert.equal(readVibeDraft(1).seconds, 75)
+})
+
 test('restores queue order using newly resolved tracks, excludes missing or private entries and finished songs', t => {
   const { emit } = fixture(t)
   emit({})

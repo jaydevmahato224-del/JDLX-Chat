@@ -7,7 +7,7 @@ import { musicApi } from './vibeApi'
 import { cueIndex } from './socialCore'
 import { command, deliverTogether, manualSyncRoom, muteTogether, openMusic, resumeRoom, setRoomVideoQuality, useSocial } from './socialStore'
 import { entryPlayback, pairContext, recentTogetherInvite } from './together'
-import { YT_QUALITY_LEVELS, formatYouTubeQuality } from './youtubePlayerAdapter'
+import { YT_QUALITY_LEVELS, describeYouTubeQuality, formatYouTubeQuality } from './youtubePlayerAdapter'
 import VibeArtwork from './VibeArtwork'
 
 const run = action => command(action).catch(err => toast.error(err.message))
@@ -15,14 +15,8 @@ const run = action => command(action).catch(err => toast.error(err.message))
 export function VideoQualityControl({ room, isAdmin, busy }) {
   const player = useVibePlayerState()
   const videoQuality = player.videoQuality || 'auto'
-  const effectiveQuality = player.effectiveQuality || 'auto'
-  const autoDowngraded = Boolean(player.autoDowngraded)
   const roomQuality = room?.video_quality || 'auto'
-  const activeValue = videoQuality === 'auto'
-    ? (autoDowngraded && effectiveQuality !== 'auto'
-      ? `Auto · ${formatYouTubeQuality(effectiveQuality)}`
-      : 'Auto')
-    : formatYouTubeQuality(videoQuality)
+  const quality = describeYouTubeQuality(player)
   const select = (value) => {
     if (isAdmin && room?.mode === 'together') {
       setRoomVideoQuality(value)
@@ -33,7 +27,7 @@ export function VideoQualityControl({ room, isAdmin, busy }) {
   return <div className="vt-quality" role="group" aria-label="Video quality">
     <div className="vs-row">
       <span className="vs-label"><SlidersHorizontal size={13} aria-hidden="true" /> Video quality</span>
-      <small className="vt-quality-active">{activeValue}{autoDowngraded ? ' · smooth' : ''}</small>
+      <small className="vt-quality-active">{quality.reported ? `YouTube ${quality.reported}` : 'Not reported'}</small>
     </div>
     <div className="vt-quality-chips">
       {YT_QUALITY_LEVELS.map(level => (
@@ -47,8 +41,9 @@ export function VideoQualityControl({ room, isAdmin, busy }) {
     </div>
     <small>
       {isAdmin
-        ? 'Controls room quality · auto-lowers on slow internet.'
-        : `Admin set ${formatYouTubeQuality(roomQuality)} · tap to adjust locally for smoother playback.`}
+        ? 'Controls room quality preference.'
+        : `Admin set ${formatYouTubeQuality(roomQuality)} · tap to adjust locally.`}{' '}
+      {quality.hint}
     </small>
   </div>
 }

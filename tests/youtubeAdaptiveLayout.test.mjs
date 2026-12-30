@@ -451,6 +451,9 @@ test('fullscreen geometry, velocity-aware PiP fling, and gesture classifier beha
   assert.match(hostSrc, /hudReserveY/)
   assert.match(hostSrc, /readSafeAreaInsets/)
   assert.match(ytCss, /\[data-fs-flow='stacked'\]/)
+  // An absolute quality popover used to cover the embedded video on wide screens.
+  assert.doesNotMatch(ytCss, /\.jdlx-yt-quality-row-fs\s*\{[^}]*position:\s*absolute/)
+  assert.match(hostSrc, /jdlx-yt-fs-top"[\s\S]*?jdlx-yt-quality-row-fs"[\s\S]*?jdlx-yt-fs-actions"/)
 
   const landscapeStacked = computeFullscreenGeometry({ viewportW: 844, viewportH: 390, hudReserveY: 102 })
   assert.ok(landscapeStacked.frameHeight <= 390 - 102 && landscapeStacked.frameHeight >= YT_MIN_HEIGHT)

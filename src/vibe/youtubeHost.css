@@ -1255,6 +1255,12 @@ html:not([data-vibe-pip]) .jdlx-yt-mount[data-drag-surface] iframe:not(:is(:full
   padding: 4px 10px 8px;
   border-top: 1px solid var(--yt-hairline);
 }
+.jdlx-yt-quality-status {
+  flex-basis: 100%;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.35;
+}
 .jdlx-yt-host[data-mode='floating'] .jdlx-yt-quality-row {
   justify-content: center;
   gap: 3px;
@@ -1265,15 +1271,39 @@ html:not([data-vibe-pip]) .jdlx-yt-mount[data-drag-surface] iframe:not(:is(:full
 }
 
 .jdlx-yt-quality-row-fs {
-  position: absolute;
-  top: calc(max(12px, env(safe-area-inset-top, 0px)) + 48px);
-  right: max(14px, env(safe-area-inset-right, 0px));
-  z-index: 5;
-  padding: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 14px;
-  background: rgba(12, 13, 17, 0.92);
-  max-width: min(260px, calc(100vw - 28px));
+  flex: 1;
+  min-width: 0;
+  justify-content: center;
+  border: 0;
+  padding: 0;
+  gap: 3px;
+  --yt-ink: #fff;
+}
+.jdlx-yt-quality-row-fs .jdlx-yt-quality-chip {
+  padding-inline: clamp(4px, 1vw, 10px);
+  border-color: rgb(255 255 255 / 28%);
+}
+@media (max-width: 740px) {
+  .jdlx-yt-fs-top[data-quality-open] {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .jdlx-yt-quality-row-fs {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  .jdlx-yt-fs-top[data-quality-open] {
+    flex-wrap: nowrap;
+  }
+  .jdlx-yt-quality-row-fs {
+    order: 0;
+    flex-basis: 0;
+  }
+  .jdlx-yt-quality-row-fs .jdlx-yt-quality-chip {
+    padding-inline: 4px;
+  }
 }
 
 .jdlx-yt-quality-chip {

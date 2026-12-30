@@ -6,6 +6,7 @@ import {
   YOUTUBE_IFRAME_API_URL,
   YT_STATE,
   YouTubePlayerAdapter,
+  describeYouTubeQuality,
   isValidYouTubeVideoId,
   loadYouTubeIframeApi,
   resetYouTubeIframeApiLoaderForTests,
@@ -108,6 +109,71 @@ test('a reused iframe cannot report the previous video ending as the new selecti
   events.onStateChange({ data: YT_STATE.PLAYING, target: player })
   events.onStateChange({ data: YT_STATE.ENDED, target: player })
   assert.deepEqual(ended, [ALT_ID])
+})
+
+test('a 144p preference never masquerades as the reported resolution, including after video changes', async t => {
+  const player = createFakeYouTubePlayer()
+  delete player.getPlaybackQuality
+  player.setPlaybackQualityRange = () => { throw new Error('unsupported') }
+  let events
+  const adapter = new YouTubePlayerAdapter({
+    container: {}, loadApi: async () => ({}),
+    createPlayer: (_, el, opts) => { events = opts.events; return player },
+  })
+  t.after(() => adapter.destroy())
+  const reports = []
+  const errors = []
+  adapter.on('qualitychange', report => reports.push(report))
+  adapter.on('error', error => errors.push(error))
+  adapter.setPlaybackQuality('tiny')
+  await adapter.load(VALID_ID)
+  events.onReady()
+  assert.equal(adapter.getPlaybackQuality(), null)
+  events.onStateChange({ data: YT_STATE.PLAYING })
+  assert.deepEqual(player.calls.at(-1), ['setPlaybackQuality', 'tiny'])
+  events.onPlaybackQualityChange({ data: 'hd720' })
+  assert.equal(adapter.getPlaybackQuality(), 'hd720')
+  const display = describeYouTubeQuality({ videoQuality: 'tiny', reportedQuality: reports.at(-1).quality })
+  assert.equal(display.preferred, '144p')
+  assert.equal(display.reported, '720p')
+  assert.match(display.hint, /144p.*Settings.*Quality/)
+  const count = player.calls.length
+  events.onStateChange({ data: YT_STATE.BUFFERING })
+  events.onStateChange({ data: YT_STATE.PLAYING })
+  assert.equal(player.calls.length, count)
+  await adapter.load(ALT_ID)
+  player.getVideoData = () => ({ video_id: VALID_ID })
+  events.onPlaybackQualityChange({ data: 'hd1080', target: player })
+  events.onError({ data: 150, target: player })
+  assert.equal(reports.length, 1)
+  assert.equal(errors.length, 0)
+  assert.equal(adapter.getPlaybackQuality(), null)
+  player.getVideoData = () => ({ video_id: ALT_ID })
+  events.onPlaybackQualityChange({ data: 'highres', target: player })
+  assert.equal(reports.at(-1).videoId, ALT_ID)
+  assert.equal(describeYouTubeQuality({ reportedQuality: reports.at(-1).quality }).reported, 'High res')
+  events.onPlaybackQualityChange({ data: 'unknown', target: player })
+  assert.equal(reports.at(-1).quality, null)
+  assert.equal(describeYouTubeQuality({ videoQuality: 'tiny' }).reported, null)
+})
+
+test('a browser autoplay block is forwarded once per active request and ignored after pause', async t => {
+  let events
+  const adapter = new YouTubePlayerAdapter({
+    container: {}, loadApi: async () => ({}),
+    createPlayer: (_, el, opts) => { events = opts.events; return createFakeYouTubePlayer() },
+  })
+  t.after(() => adapter.destroy())
+  const blocked = []
+  adapter.on('autoplayblocked', payload => blocked.push(payload.videoId))
+  await adapter.load(VALID_ID, { autoplay: true })
+  events.onReady()
+  events.onAutoplayBlocked()
+  events.onAutoplayBlocked()
+  adapter.play()
+  adapter.pause()
+  events.onAutoplayBlocked()
+  assert.deepEqual(blocked, [VALID_ID])
 })
 
 test('YouTubePlayerAdapter implements full lifecycle without side effects', async () => {

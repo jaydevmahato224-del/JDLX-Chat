@@ -92,7 +92,11 @@ export function bindVibeDraft(uid, player, win = window) {
       return
     }
     // A failed request or a paused, unplayed selection cannot replace a draft.
-    if (!playSession || playSession === dismissedSession || (status !== 'playing' && status !== 'paused')) return
+    if (!playSession || playSession === dismissedSession) return
+    // A seek or temporary stall can still be buffering when the app closes.
+    // Only flush a session which has already reached playback.
+    const stalled = flush && session === playSession && (status === 'buffering' || status === 'loading')
+    if (status !== 'playing' && status !== 'paused' && !stalled) return
     const seconds = Math.floor(currentTime)
     if (!Number.isSafeInteger(seconds) || seconds < 0) return
     if (session !== playSession) {
