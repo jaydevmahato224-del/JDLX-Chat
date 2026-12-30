@@ -114,6 +114,12 @@ export function clampFloatingRect({ x, y, width, height }, bounds) {
   }
 }
 
+// Leave room to move a mini player sideways even on narrow phones.
+// A manual resize can still use the whole safe width.
+export function compactFloatingWidth(bounds) {
+  return Math.min(bounds.maxWidth, Math.max(YT_MIN_WIDTH, bounds.maxX - bounds.minX - 64))
+}
+
 /**
  * Magnetic edge and corner snapping on drag release.
  */
@@ -299,6 +305,7 @@ export function resolveFloatingGeometry({
   chromeHeight = 36,
   keyboardOpen = false,
   statusHeight = 0,
+  compact = false,
 }) {
   const fallback = computeDefaultFloatingRect({
     viewportW: bounds.viewportW,
@@ -310,7 +317,8 @@ export function resolveFloatingGeometry({
     chromeHeight: chromeHeight + statusHeight,
     keyboardOpen,
   })
-  const rawW = !keyboardOpen && Number.isFinite(saved?.width) ? saved.width : fallback.width
+  const defaultWidth = compact ? Math.min(fallback.width, compactFloatingWidth(bounds)) : fallback.width
+  const rawW = !keyboardOpen && Number.isFinite(saved?.width) ? saved.width : defaultWidth
   const maxFrameH = Math.max(
     YT_MIN_HEIGHT,
     Math.min(340, bounds.maxY - bounds.minY - chromeHeight - statusHeight),
@@ -324,7 +332,7 @@ export function resolveFloatingGeometry({
   const totalH = frameHeight + chromeHeight + statusHeight
   const candidateX = !keyboardOpen && Number.isFinite(saved?.x)
     ? saved.x
-    : fallback.x
+    : bounds.maxX - frameWidth
   const candidateY = !keyboardOpen && Number.isFinite(saved?.y)
     ? saved.y
     : keyboardOpen

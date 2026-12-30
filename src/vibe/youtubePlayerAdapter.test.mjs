@@ -380,3 +380,20 @@ test('pausing during YouTube startup cancels pending autoplay and seeks do not b
   t.mock.timers.tick(500)
   assert.deepEqual(pauses, [true, false])
 })
+
+test('the system player option passes playsinline=0 with official controls and fullscreen enabled', async () => {
+  let captured
+  const adapter = new YouTubePlayerAdapter({
+    container: {}, loadApi: async () => ({}), playerVars: { playsinline: 0 },
+    createPlayer: (_api, _el, options) => {
+      captured = options.playerVars
+      return createFakeYouTubePlayer()
+    },
+  })
+  await adapter.load(VALID_ID, { startSeconds: 83, autoplay: true })
+  assert.equal(captured.playsinline, 0)
+  assert.equal(captured.fs, 1)
+  assert.equal(captured.controls, 1)
+  assert.equal(captured.start, 83)
+  adapter.destroy()
+})

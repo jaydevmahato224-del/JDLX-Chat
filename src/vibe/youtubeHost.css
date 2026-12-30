@@ -770,6 +770,22 @@
   border: 0;
 }
 
+/* Hit-test the existing mount while collapsed, with no overlay or iframe
+ * replacement. A tap restores iframe input. System PiP owns its own gestures. */
+html:not([data-vibe-pip]) .jdlx-yt-mount[data-drag-surface] {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+html:not([data-vibe-pip]) .jdlx-yt-mount[data-drag-surface] iframe:not(:is(:fullscreen, :-webkit-full-screen)) {
+  pointer-events: none;
+}
+.jdlx-yt-host[data-interacting='drag'] .jdlx-yt-mount[data-drag-surface] {
+  cursor: grabbing;
+}
+
 .jdlx-yt-mount:empty:has(+ .jdlx-yt-pip-return) { height: 0; }
 .jdlx-yt-pip-return {
   display: flex;

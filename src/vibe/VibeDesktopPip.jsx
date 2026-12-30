@@ -1,16 +1,20 @@
 import { createPortal } from 'react-dom'
-import { Music2, Pause, PictureInPicture2, Play, RotateCcw, SkipBack, SkipForward, Volume2, VolumeX } from 'lucide-react'
-import { DESKTOP_PIP_EVENT, supportsDesktopPip } from './desktopPip'
+import { ExternalLink, Music2, Pause, PictureInPicture2, Play, RotateCcw, SkipBack, SkipForward, Volume2, VolumeX } from 'lucide-react'
+import { DESKTOP_PIP_EVENT, desktopPlayerMode } from './desktopPip'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 
 export function DesktopPipButton({ className = 'jdlx-yt-btn', label = false, returning = false }) {
-  if (typeof window === 'undefined' || !supportsDesktopPip(window)) return null
+  const mode = desktopPlayerMode(globalThis.window)
+  if (!mode) return null
+  const floating = mode === 'pip'
+  const name = returning ? 'Return video to this tab' : floating ? 'Picture-in-picture' : 'Open player window'
+  const Icon = floating ? PictureInPicture2 : ExternalLink
   return (
-    <button type="button" className={className} aria-label={returning ? 'Return video to this tab' : 'Picture-in-picture'}
-      title={returning ? 'Return video to this tab' : 'Picture-in-picture · Keep Vibe above other tabs'}
+    <button type="button" className={className} aria-label={name}
+      title={returning ? name : name + ' · Open before switching tabs'}
       onClick={() => window.dispatchEvent(new Event(DESKTOP_PIP_EVENT))}>
-      <PictureInPicture2 size={16} aria-hidden="true" />
-      {returning ? 'Return to tab' : label && 'PiP'}
+      <Icon size={16} aria-hidden="true" />
+      {returning ? 'Return to tab' : label && (floating ? 'PiP' : 'Pop out')}
     </button>
   )
 }
@@ -20,9 +24,8 @@ export function DesktopPipButton({ className = 'jdlx-yt-btn', label = false, ret
 const pipCss = `
   :root { color-scheme:dark; font: 13px system-ui,sans-serif; color:#fafafa; background:#101115 }
   body { display:flex; flex-direction:column; height:100dvh; margin:0 }
-  .video { display:grid; grid-template:minmax(0,1fr)/minmax(0,1fr); place-items:center; flex:1; min-width:200px; min-height:200px; background:black }
+  .video { display:block; flex:1 1 0; min-width:200px; min-height:200px; width:100%; border:0; background:black }
   .video[hidden] { display:none }
-  iframe { width:100%; height:100%; min-height:200px; border:0 }
   .controls { display:flex; align-items:center; padding:10px 12px; gap:5px; background:#14151a }
   .meta { flex:1; min-width:0; padding-inline:4px }
   strong, small { display:block; text-overflow:ellipsis; overflow:hidden; white-space:nowrap }

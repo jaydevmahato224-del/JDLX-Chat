@@ -156,6 +156,8 @@ self.addEventListener('fetch', (event) => {
   // Let network handle non-GET, API calls, or cross-origin media/CDN URLs
   if (event.request.method !== 'GET') return;
   if (url.origin !== self.location.origin) return;
+  // The PiP embed needs its own URL. Never serve the chat shell inside it.
+  if (url.pathname === '/vibe-player.html') return;
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/downloads/')) return;
   // Never cache streamed audio responses (e.g. JDLX Vibe online-only playback).
   if (
@@ -526,7 +528,8 @@ self.addEventListener('push', (event) => {
       if (!client.focused || client.frameType === 'nested') return false;
       try {
         const url = new URL(client.url);
-        return url.origin === self.location.origin && !['/sponsored', '/sponsored.html'].includes(url.pathname);
+        return url.origin === self.location.origin && url.pathname !== '/vibe-player.html' &&
+          !['/sponsored', '/sponsored.html'].includes(url.pathname);
       } catch { return !client.url; }
     });
     if (focused) {
@@ -643,6 +646,7 @@ self.addEventListener('notificationclick', (event) => {
       if (client.url) {
         try {
           const clientPath = new URL(client.url).pathname;
+          if (clientPath === '/vibe-player.html') continue;
           if (clientPath === '/sponsored.html' || clientPath === '/sponsored') continue;
         } catch {
           // Ignore malformed client URL and fall through to focus.

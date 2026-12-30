@@ -26,9 +26,10 @@ import {
 } from 'lucide-react'
 import VibeArtwork from './VibeArtwork'
 import { DesktopPipButton } from './VibeDesktopPip'
-import { supportsDesktopPip } from './desktopPip'
+import { desktopPlayerMode } from './desktopPip'
 import { youtubeHandoffUrl } from './browserPlayback'
 import { isCapacitorNative } from '../config'
+import { isIOSDevice } from '../utils/iosPlatformHelpers'
 import VibeRelatedSongs from './VibeRelatedSongs'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useSheetSwipeDismiss } from '../hooks/useSheetSwipeDismiss'
@@ -197,7 +198,9 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
   const isYouTube = currentTrack.playback_provider === 'youtube'
   const hasVideo = vibePlayer.usesVideoSurface()
   const handoffUrl = isYouTube && !offline && !isCapacitorNative() &&
-    !supportsDesktopPip(globalThis.window) && youtubeHandoffUrl(currentTrack, currentTime)
+    !desktopPlayerMode(globalThis.window) && youtubeHandoffUrl(currentTrack, currentTime)
+  const iosVideo = handoffUrl && isIOSDevice()
+  const iosFullscreen = iosVideo && vibePlayer.isIOSFullscreenPlayback()
   const safeDuration = duration > 0 ? duration : 0
   const safeCurrent = safeDuration > 0 ? Math.min(safeDuration, Math.max(0, currentTime)) : 0
   const hasPrev = currentIndex > 0 || safeCurrent > 3
@@ -448,7 +451,8 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                 </div>
 
                 <div className="jdlx-vibe-utility-row" role="group" aria-label="Playback utilities">
-                  {isPlaying && !currentTrack.social && <DesktopPipButton className="jdlx-vibe-util-pill" label />}
+                  {!offline && !currentTrack.social && (isPlaying || (hasVideo && status === 'paused' && vibePlayer.hasYouTubePlayer())) &&
+                    <DesktopPipButton className="jdlx-vibe-util-pill" label />}
                   <button
                     type="button"
                     className="jdlx-vibe-util-pill"
@@ -490,15 +494,20 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                   </button>
                   {handoffUrl && (
                     <button type="button" className="jdlx-vibe-util-pill" aria-expanded={pipHelp}
-                      aria-label="Picture-in-picture options" onClick={() => setPipHelp(open => !open)}>
-                      <PictureInPicture2 size={14} aria-hidden="true" /> PiP
+                      aria-label={iosVideo ? (iosFullscreen ? 'Return to inline player' : 'Use iOS fullscreen player for PiP') : 'Picture-in-picture options'}
+                      onClick={() => {
+                        if (iosVideo && vibePlayer.setIOSFullscreenPlayback(!iosFullscreen)) setPipHelp(!iosFullscreen)
+                        else setPipHelp(open => !open)
+                      }}>
+                      <PictureInPicture2 size={14} aria-hidden="true" /> {iosFullscreen ? 'Inline' : 'PiP'}
                     </button>
                   )}
                 </div>
                 {handoffUrl && pipHelp && (
                   <div className="jdlx-vibe-pip-options">
-                    Tap the video and enter fullscreen using YouTube’s controls. Choose Picture in Picture if available.
-                    Availability depends on your browser and YouTube account.
+                    {iosVideo
+                      ? 'Tap Play on the video if needed. In iOS fullscreen, select Picture in Picture before leaving Vibe. YouTube may require Premium for music.'
+                      : 'Tap the video and enter fullscreen using YouTube’s controls. Choose Picture in Picture if available. Availability depends on your browser and YouTube account.'}
                     <a href={handoffUrl} target="_blank" rel="noopener noreferrer" onClick={() => vibePlayer.pause()}>
                       Open in YouTube at {formatSeconds(currentTime)} ↗
                     </a>

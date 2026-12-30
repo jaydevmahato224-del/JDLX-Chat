@@ -33,6 +33,7 @@ import {
   YT_MIN_WIDTH,
   clampFloatingRect,
   classifyGestureIntent,
+  compactFloatingWidth,
   computeDockGeometry,
   computeFloatingBounds,
   computeFullscreenGeometry,
@@ -285,6 +286,7 @@ function VibeYouTubeHost({
   const [anchorBox, setAnchorBox] = useState(null)
   const [scrolledOut, setScrolledOut] = useState(false)
   const [interacting, setInteracting] = useState(null) // null | 'drag' | 'resize' | 'fs-swipe'
+  const [dragWidth, setDragWidth] = useState(null)
   const [gliding, setGliding] = useState(false)
   const [ambient, setAmbient] = useState(() => (isLight ? DEFAULT_AMBIENT_LIGHT : DEFAULT_AMBIENT_DARK))
 
@@ -483,7 +485,7 @@ function VibeYouTubeHost({
 
   // A mixed queue can start a video directly inside an existing PiP window.
   // The controller already owns the right node during an explicit transfer.
-  const pipFrame = desktopPip?.moved ? desktopPip.frame : null
+  const pipFrame = desktopPip?.moved ? desktopPip.mount : null
   useLayoutEffect(() => {
     if (isYouTube && !suspended) vibePlayer.setYouTubeContainer(pipFrame || mountRef.current)
   }, [isYouTube, suspended, pipFrame])
@@ -672,6 +674,14 @@ function VibeYouTubeHost({
 
   const soloVideo = isYouTube && !suspended && !roomState && !currentTrack.social
   useVibePictureInPicture(mountRef, soloVideo && isPlaying && !sheetHidden && !keyboardOpen, mode)
+
+  // The cross-origin frame consumes its own gestures. Only a collapsed mini
+  // player uses the mount for dragging. A tap gives input back to the player.
+  const floatingSolo = mode === 'floating' && soloVideo && !desktopPip?.moved
+  const canDragVideo = floatingSolo && !effectiveChromeVisible
+  useLayoutEffect(() => {
+    if (floatingSolo) setChromeVisible(false)
+  }, [floatingSolo])
 
   const isDockedInSlot = Boolean(
     activeSurface &&
@@ -886,17 +896,18 @@ function VibeYouTubeHost({
   const floatingChromeHeight = headerHeight + (showResizeFooter ? 14 : 0) + qualityHeight
   const floatingGeo = useMemo(() => {
     if (mode !== 'floating') return null
-    const savedWidth = size === 'large'
+    const savedWidth = dragWidth ?? (size === 'large'
       ? Math.max(savedPref?.width || 0, Math.min(420, floatingBounds.maxWidth))
-      : savedPref?.width
+      : savedPref?.width)
     return resolveFloatingGeometry({
-      saved: savedPref ? { ...savedPref, width: savedWidth } : (size === 'large' ? { width: Math.min(420, floatingBounds.maxWidth) } : null),
+      saved: { ...savedPref, width: savedWidth },
       bounds: floatingBounds,
       chromeHeight: floatingChromeHeight,
+      compact: soloVideo && size === 'compact',
       keyboardOpen,
       statusHeight,
     })
-  }, [mode, savedPref, size, floatingBounds, floatingChromeHeight, keyboardOpen, statusHeight])
+  }, [mode, savedPref, size, dragWidth, floatingBounds, floatingChromeHeight, keyboardOpen, statusHeight, soloVideo])
 
   const fsSafeInsets = useMemo(() => {
     if (mode !== 'fullscreen') return { top: 0, right: 0, bottom: 0, left: 0 }
@@ -960,23 +971,31 @@ function VibeYouTubeHost({
     }
   }, [flashFsToast])
 
-  // Cleanup any active drag/resize RAF and listeners on unmount.
-  useEffect(() => () => {
-    activePointerCleanupRef.current?.()
-    activePointerCleanupRef.current = null
-    if (rafRef.current && typeof window !== 'undefined') {
-      window.cancelAnimationFrame(rafRef.current)
-      rafRef.current = 0
+  // Do not let an old pointer move a different surface, or save its position
+  // after a sheet, call or external PiP session has taken over.
+  useLayoutEffect(() => {
+    setInteracting(null)
+    setDragWidth(null)
+    return () => {
+      activePointerCleanupRef.current?.()
+      activePointerCleanupRef.current = null
+      dragStateRef.current = null
+      resizeStateRef.current = null
+      fsGestureRef.current = null
+      if (rafRef.current && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
     }
-  }, [])
+  }, [activeSurface, mode, isYouTube, suspended, pipFrame])
 
-  // Smooth touch & mouse gesture handler for external grabber rail and split side panel.
+  // Shared touch & mouse gestures for the floating video, rail and split side panel.
   // Supports: tap (toggle borderless controls), double-tap (fullscreen),
   // swipe-down on docked player (enter fullscreen), swipe left/right on split panel (skip),
   // and drag + velocity-aware iOS PiP corner flick snapping.
   const handleDragStart = useCallback((event) => {
     if (!activeSurface || mode === 'sheet' || mode === 'room' || mode === 'fullscreen') return
-    if (event.button != null && event.button !== 0) return
+    if (event.isPrimary === false || (event.button != null && event.button !== 0)) return
     if (event.target?.closest?.('button')) return showChromeBriefly()
 
     const el = hostRef.current
@@ -991,7 +1010,11 @@ function VibeYouTubeHost({
     const startHeight = Math.round(rect.height)
     const pointerId = event.pointerId
     const wasDocked = mode === 'dock'
+    const fromVideo = event.currentTarget === mountRef.current
     const isSplitTarget = Boolean(event.currentTarget?.classList?.contains?.('jdlx-yt-side'))
+    if (fromVideo) event.preventDefault()
+    let width = startWidth
+    let height = startHeight
 
     activePointerCleanupRef.current?.()
     dragStateRef.current = { moved: false, dx: 0, dy: 0, lastX: startX, lastY: startY, lastT: startTime, vx: 0, vy: 0 }
@@ -1017,9 +1040,16 @@ function VibeYouTubeHost({
 
       const rawDx = ev.clientX - startX
       const rawDy = ev.clientY - startY
-      if (!ds.moved && Math.hypot(rawDx, rawDy) < 5) return
+      if (!ds.moved && Math.hypot(rawDx, rawDy) <= (fromVideo ? 8 : 5)) return
       if (!ds.moved) {
         ds.moved = true
+        // Older saved layouts may fill the entire phone width. A sideways
+        // pull can still move them. Vertical drags keep the chosen size.
+        if (fromVideo && width >= floatingBounds.maxX - floatingBounds.minX && Math.abs(rawDx) > Math.abs(rawDy)) {
+          width = compactFloatingWidth(floatingBounds)
+          height = Math.max(YT_MIN_HEIGHT, Math.round(width * 9 / 16)) + floatingChromeHeight + statusHeight
+          setDragWidth(width)
+        }
         setInteracting('drag')
       }
       if (wasDocked) {
@@ -1027,8 +1057,9 @@ function VibeYouTubeHost({
         ds.dx = Math.round(rawDx)
         ds.dy = Math.round(rawDy)
       } else {
+        const offset = (startWidth - width) * (startX - originLeft) / startWidth
         const clamped = clampFloatingRect(
-          { x: originLeft + rawDx, y: originTop + rawDy, width: startWidth, height: startHeight },
+          { x: originLeft + offset + rawDx, y: originTop + rawDy, width, height },
           floatingBounds,
         )
         ds.dx = clamped.x - originLeft
@@ -1048,6 +1079,9 @@ function VibeYouTubeHost({
 
     const onEnd = (ev) => {
       if (ev.pointerId !== pointerId) return
+      // A short flick can end between two pointermove samples.
+      const last = dragStateRef.current
+      if (ev.type === 'pointerup' && last && (ev.clientX !== last.lastX || ev.clientY !== last.lastY)) onMove(ev)
       cleanup()
       if (rafRef.current) {
         window.cancelAnimationFrame(rafRef.current)
@@ -1056,6 +1090,7 @@ function VibeYouTubeHost({
       const ds = dragStateRef.current
       dragStateRef.current = null
       setInteracting(null)
+      setDragWidth(null)
       if (!ds) return
 
       if (ev.type === 'pointercancel') {
@@ -1065,11 +1100,16 @@ function VibeYouTubeHost({
         return
       }
 
-      const intent = classifyGestureIntent({ dx: ds.dx, dy: ds.dy, tapThreshold: 8, swipeThreshold: 48 })
+      // At a screen edge the card can be stationary during a real swipe.
+      const intent = classifyGestureIntent({ dx: ds.lastX - startX, dy: ds.lastY - startY, tapThreshold: 8, swipeThreshold: 48 })
 
-      if (!ds.moved || intent === 'tap') {
+      if (!ds.moved || (!fromVideo && intent === 'tap')) {
         if (ds.moved && hostRef.current) {
           hostRef.current.style.transform = `translate3d(${originLeft}px, ${originTop}px, 0)`
+        }
+        if (fromVideo) {
+          showChromeBriefly()
+          return
         }
         const now = Date.now()
         if (now - lastGrabberTapRef.current < DOUBLE_TAP_MS) {
@@ -1115,19 +1155,22 @@ function VibeYouTubeHost({
       }
 
       const targetW = wasDocked
-        ? Math.min(396, floatingBounds.maxWidth)
-        : startWidth
+        ? Math.min(396, soloVideo && size === 'compact' ? compactFloatingWidth(floatingBounds) : floatingBounds.maxWidth)
+        : width
       const targetH = wasDocked
         ? Math.round(Math.max(YT_MIN_HEIGHT, targetW * 9 / 16)) + floatingChromeHeight + statusHeight
-        : startHeight
+        : height
+      // Holding still before release should place the card, not fling it.
+      const flick = performance.now() - ds.lastT < 90
       const snapped = computeVelocityThrowTarget(
-        { x: originLeft + ds.dx, y: originTop + ds.dy, width: targetW, height: targetH, vx: ds.vx, vy: ds.vy },
+        { x: originLeft + ds.dx, y: originTop + ds.dy, width: targetW, height: targetH, vx: flick ? ds.vx : 0, vy: flick ? ds.vy : 0 },
         floatingBounds,
       )
       if (hostRef.current) {
         hostRef.current.style.transform = `translate3d(${snapped.x}px, ${snapped.y}px, 0)`
       }
       triggerLightHaptic()
+      if (width !== startWidth) setSize('compact')
       commitSurfacePref(activeSurface, {
         mode: 'floating',
         x: snapped.x,
@@ -1140,7 +1183,7 @@ function VibeYouTubeHost({
     window.addEventListener('pointermove', onMove, { passive: true })
     window.addEventListener('pointerup', onEnd)
     window.addEventListener('pointercancel', onEnd)
-  }, [activeSurface, mode, floatingBounds, floatingChromeHeight, statusHeight, commitSurfacePref, chromeVisible, showChromeBriefly, toggleFullscreen, hasNext, hasPrev])
+  }, [activeSurface, mode, floatingBounds, floatingChromeHeight, statusHeight, commitSurfacePref, chromeVisible, showChromeBriefly, toggleFullscreen, hasNext, hasPrev, soloVideo, size])
 
   // Fullscreen cinema canvas gestures (strictly outside the iframe):
   // - Swipe DOWN -> smoothly dismisses fullscreen with live vertical drag & scale
@@ -1374,7 +1417,7 @@ function VibeYouTubeHost({
   const canDockOnSurface = Boolean(activeAnchorEl)
   const isSplitLayout = Boolean(isDockedInSlot && dockGeometry?.layout === 'split')
   const compactFloat = mode === 'floating' && floatingGeo.width < 275
-  const pipButton = soloVideo && (isPlaying || desktopPip) && <DesktopPipButton />
+  const pipButton = soloVideo && !offline && (isPlaying || showPaused || desktopPip) && <DesktopPipButton />
 
   // Compute GPU-composited transform positioning & exact iframe dimensions (zero CSS guesswork).
   const hostStyle = {
@@ -1415,7 +1458,7 @@ function VibeYouTubeHost({
     if (activeSurface && mode === 'floating') {
       const targetW = nextSize === 'large'
         ? Math.min(420, floatingBounds.maxWidth)
-        : Math.min(300, floatingBounds.maxWidth)
+        : Math.min(300, soloVideo ? compactFloatingWidth(floatingBounds) : floatingBounds.maxWidth)
       const frameH = Math.max(YT_MIN_HEIGHT, Math.round(targetW * 9 / 16))
       const clamped = clampFloatingRect(
         {
@@ -1689,9 +1732,13 @@ function VibeYouTubeHost({
       {/* Permanent body depth so mountRef iframe never unmounts or reloads across mode switches */}
       <div ref={bodyRef} className={mode === 'fullscreen' ? 'jdlx-yt-fs-stage' : 'jdlx-yt-body'}>
         <div className="jdlx-yt-frame-wrap" style={frameWrapStyle}>
-          <div ref={mountRef} className="jdlx-yt-mount" />
+          <div ref={mountRef} className="jdlx-yt-mount"
+            data-drag-surface={canDragVideo || undefined}
+            title={canDragVideo ? 'Drag to move · Tap for controls' : undefined}
+            onPointerDown={canDragVideo ? handleDragStart : undefined}
+          />
           {desktopPip?.moved && <div className="jdlx-yt-pip-return">
-            Playing in picture-in-picture
+            Playing in another window
             <DesktopPipButton className="jdlx-yt-action" returning />
           </div>}
         </div>

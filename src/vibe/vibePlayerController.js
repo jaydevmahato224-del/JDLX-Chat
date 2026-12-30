@@ -162,6 +162,7 @@ export class VibePlayerController {
     this._activeProvider = 'b2' // 'b2' | 'youtube'
     this._youtubeContainer = null
     this._youtube = null
+    this._iosFullscreen = false
     this._youtubeProgressTimer = null
     this._youtubeAutoplayTimer = null
     this._youtubeBufferTimer = null
@@ -336,6 +337,21 @@ export class VibePlayerController {
     return Boolean(this._loadedVideoId && this._youtube && !this._youtube.isDestroyed?.())
   }
 
+  isIOSFullscreenPlayback() {
+    return this._iosFullscreen
+  }
+
+  // WebKit's system player owns the PiP control for cross-origin video.
+  // YouTube only reads playsinline at creation, so switch on an explicit tap.
+  setIOSFullscreenPlayback(enabled) {
+    const { currentTrack, status, offline } = this._state
+    if (!isIOSDevice() || globalThis.window?.Capacitor?.isNativePlatform?.() ||
+        this._room || currentTrack?.social || offline || !this.hasYouTubePlayer() ||
+        !this._youtubeContainer || this._iosFullscreen === enabled ||
+        !['playing', 'paused', 'buffering'].includes(status)) return false
+    return this._reopenYouTube(this._youtubeContainer, true, enabled)
+  }
+
   // Leaving a shared session restores the personal queue paused, without
   // mounting a video. Keep the regular mini controls available until Play.
   usesVideoSurface() {
@@ -363,20 +379,27 @@ export class VibePlayerController {
   // authorized solo video to a fresh player, keeping one playback session.
   transferYouTubeContainer(from, to, { resume = true, returning = false } = {}) {
     if (!from || !to || this._youtubeContainer !== from || from === to) return false
-    const { currentTrack, currentTime, status } = this._state
-    const videoId = this._loadedVideoId
-    if (!videoId || this._room || currentTrack?.social || !isYouTubeTrack(currentTrack)) {
+    const { currentTrack } = this._state
+    if (!this._loadedVideoId || this._room || currentTrack?.social || !isYouTubeTrack(currentTrack)) {
       // A queue change can still be awaiting its stream response as PiP
       // closes. It must initialize in the main window, never a closed one.
       if (returning) this.setYouTubeContainer(to)
       return false
     }
+    return this._reopenYouTube(to, resume)
+  }
+
+  _reopenYouTube(to, resume, iosFullscreen = false) {
+    const { currentTime, status } = this._state
+    const videoId = this._loadedVideoId
     let position = currentTime
     try { position = this._youtube?.getCurrentTime() || currentTime } catch { /* closing window */ }
     const autoplay = resume && !this._state.offline && ['playing', 'buffering', 'loading'].includes(status)
     const token = ++this._playToken
-    this.setYouTubeContainer(to)
+    if (to === this._youtubeContainer) this._destroyYouTubeAdapter()
+    else this.setYouTubeContainer(to)
     this._loadedVideoId = videoId
+    this._iosFullscreen = iosFullscreen
     const adapter = this._ensureYouTubeAdapter({ keepQuality: true })
     adapter.setMuted(this._youtubeMuted || this._autoMutedForPlay)
     this._emit({ currentTime: position, status: autoplay ? 'loading' : 'paused' })
@@ -653,6 +676,7 @@ export class VibePlayerController {
 
   _destroyYouTubeAdapter() {
     this._clearYouTubeTimers()
+    this._iosFullscreen = false
     const adapter = this._youtube
     this._loadedVideoId = null
     this._youtube = null
@@ -666,7 +690,10 @@ export class VibePlayerController {
       return this._youtube
     }
     if (!this._youtubeContainer) return null
-    const adapter = this._createYouTubeAdapter({ container: this._youtubeContainer })
+    const adapter = this._createYouTubeAdapter({
+      container: this._youtubeContainer,
+      playerVars: { playsinline: this._iosFullscreen ? 0 : 1 },
+    })
     const isCurrent = payload => this._youtube === adapter && this._loadedVideoId &&
       (!payload?.videoId || payload.videoId === this._loadedVideoId)
     adapter.on('ready', (payload) => {
@@ -1321,7 +1348,9 @@ export class VibePlayerController {
     const targetIsYouTube = isYouTubeTrack(track)
     if (targetIsYouTube || startPaused) this._releaseAudioMediaSession()
     if (this._youtube) {
-      if (!startPaused && targetIsYouTube) {
+      // Keep the selected presentation for subsequent solo videos. Shared
+      // playback must always start with its own inline controls.
+      if (!startPaused && targetIsYouTube && (!this._iosFullscreen || (!track.social && !this._room))) {
         try { this._youtube.pause() } catch { /* ignore */ }
       } else this._destroyYouTubeAdapter()
     }

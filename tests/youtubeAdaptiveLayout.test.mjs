@@ -127,6 +127,24 @@ test('saved preferences persist per surface independently and re-clamp on viewpo
   assert.equal(narrow.frameHeight, YT_MIN_HEIGHT)
 })
 
+test('compact solo video leaves room for horizontal movement without losing a manual resize', () => {
+  for (const viewportW of [320, 360, 390, 430, 1280]) {
+    const bounds = computeFloatingBounds({ viewportW, viewportH: 844 })
+    const initial = resolveFloatingGeometry({ bounds, compact: true })
+    assert.ok(initial.width >= YT_MIN_WIDTH && initial.frameHeight >= YT_MIN_HEIGHT)
+    assert.equal(initial.left + initial.width, bounds.maxX)
+    assert.ok(initial.left - bounds.minX >= 64)
+    const saved = { x: bounds.minX, y: 120, width: initial.width }
+    const moved = resolveFloatingGeometry({ bounds, compact: true, saved })
+    assert.equal(moved.left, saved.x)
+    assert.equal(moved.top, saved.y)
+    assert.equal(moved.width, initial.width)
+    const large = resolveFloatingGeometry({ bounds, compact: true, saved: { width: bounds.maxWidth } })
+    assert.equal(large.width, bounds.maxWidth)
+    if (viewportW >= 640) assert.deepEqual(initial, resolveFloatingGeometry({ bounds }))
+  }
+})
+
 test('dock geometry adapts across wide Vibe, narrow Vibe, wide room, narrow room, and keyboard', () => {
   const wideVibe = computeDockGeometry({ surface: 'vibe', slotWidth: 1100, viewportH: 800, slotTop: 80 })
   assert.equal(wideVibe.layout, 'split')
@@ -272,12 +290,20 @@ test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate
   assert.match(listHtml, /data-solo-video="true"/)
   assert.equal(renderComponent(mod.Host, { surface: 'vibe', suspended: true }), '')
   assert.match(listHtml, /data-drag-handle="true"/)
+  assert.doesNotMatch(listHtml, /data-drag-surface/)
   assert.match(listHtml, /Float YouTube player/)
   assert.doesNotMatch(listHtml, /jdlx-yt-resize-footer/)
 
   // Navigating between list, room, and vibe leaves playback state untouched
-  renderComponent(mod.Host, { surface: 'room', isLight: true })
-  renderComponent(mod.Host, { surface: 'vibe', isLight: false })
+  // Without a dock slot the compact player can be moved from its video.
+  for (const surface of ['room', 'vibe']) {
+    const floating = renderComponent(mod.Host, { surface, isLight: surface === 'room' })
+    assert.match(floating, /data-mode="floating"/)
+    assert.match(floating, /class="jdlx-yt-mount" data-drag-surface="true"/)
+  }
+  mod.vibePlayer._emit({ sheetOpen: true })
+  assert.doesNotMatch(renderComponent(mod.Host, { surface: 'vibe' }), /data-drag-surface/)
+  mod.vibePlayer._emit({ sheetOpen: false })
   const stateAfter = mod.vibePlayer.getState()
   assert.equal(stateAfter.currentTrack.id, stateBefore.currentTrack.id)
   assert.equal(stateAfter.currentTime, 42)
@@ -298,6 +324,7 @@ test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate
   }
   mod.vibePlayer._emit({ status: 'loading' })
   assert.match(renderComponent(mod.Host, { surface: 'list' }), /Loading YouTube video/)
+  assert.doesNotMatch(renderComponent(mod.Host, { surface: 'vibe' }), /data-drag-surface/)
 
   // B2 track keeps VibeChatPlayer disc intact
   mod.vibePlayer._emit({

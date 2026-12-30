@@ -471,7 +471,7 @@ export class YouTubePlayerAdapter {
     const playerVars = {
       ...this._basePlayerVars,
       controls: 1,
-      playsinline: 1,
+      playsinline: this._basePlayerVars.playsinline === 0 ? 0 : 1,
       rel: 0,
       fs: 1,
       iv_load_policy: 3,

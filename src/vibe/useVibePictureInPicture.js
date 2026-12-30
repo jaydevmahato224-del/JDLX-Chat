@@ -95,7 +95,8 @@ export function useDesktopVibePip(mountRef, enabled, video) {
     if (!enabled) return
     return bindDesktopPip({
       win: window, player: vibePlayer, mountRef, onChange: setSession,
-      onError: () => toast.error('Could not open picture-in-picture. Check browser permissions.'),
+      onManual: () => toast('Automatic PiP was blocked. Click PiP before switching tabs.', { id: 'vibe-pip-switch' }),
+      onError: () => toast.error('Could not open the player. Check pop-up or PiP permissions and try again.'),
     })
   }, [mountRef, enabled])
   return enabled && session ? { ...session, video, moved: video && session.ready } : null

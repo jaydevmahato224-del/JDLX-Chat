@@ -116,9 +116,10 @@ function makeHarness() {
 
   const ctrl = new VibePlayerController({
     createAudio: () => { audioCreated += 1; return audio },
-    createYouTubeAdapter: ({ container }) => {
+    createYouTubeAdapter: ({ container, playerVars }) => {
       adaptersCreated += 1
       const adapter = createFakeAdapter()
+      adapter.playerVars = playerVars
       adapter.container = container
       adapters.push(adapter)
       return adapter
@@ -168,6 +169,48 @@ function makeHarness() {
     },
   }
 }
+
+test('iOS PWA can select native fullscreen playback at the saved position without a second stream request', async t => {
+  t.mock.getter(globalThis, 'navigator', () => ({ userAgent: 'iPhone', standalone: true }))
+  const { ctrl, adapters, streamCalls } = makeHarness()
+  t.after(() => ctrl.destroy())
+  ctrl.setYouTubeContainer({})
+  await ctrl.playTrack(YT_TRACK, [YT_TRACK, YT_TRACK_2])
+  adapters[0].setTime(61)
+  adapters[0].emit('playing')
+  const before = ctrl.getState()
+  assert.equal(ctrl.setIOSFullscreenPlayback(true), true)
+  assert.equal(ctrl.setIOSFullscreenPlayback(true), false)
+  assert.equal(adapters[0].destroyed, true)
+  assert.equal(adapters[1].playerVars.playsinline, 0)
+  assert.deepEqual(adapters[1].calls.at(-1), ['load', YT_ID, { startSeconds: 61, autoplay: true }])
+  assert.equal(ctrl.getState().playSession, before.playSession)
+  assert.equal(ctrl.getState().queue, before.queue)
+  assert.equal(streamCalls.length, 1)
+  adapters[1].emit('playing')
+  await ctrl.playTrack(YT_TRACK_2, before.queue)
+  assert.equal(adapters.length, 2)
+  assert.equal(ctrl.isIOSFullscreenPlayback(), true)
+  adapters[1].emit('playing')
+  ctrl.pause()
+  assert.equal(ctrl.setIOSFullscreenPlayback(false), true)
+  assert.equal(adapters[2].playerVars.playsinline, 1)
+  assert.equal(adapters[2].calls.at(-1)[2].autoplay, false)
+  ctrl.setRoom({ id: 'shared' })
+  assert.equal(ctrl.setIOSFullscreenPlayback(true), false)
+})
+
+test('native Android player does not reload when iOS presentation is requested', async t => {
+  t.mock.getter(globalThis, 'navigator', () => ({ userAgent: 'Android' }))
+  const { ctrl, adapters } = makeHarness()
+  t.after(() => ctrl.destroy())
+  ctrl.setYouTubeContainer({})
+  await ctrl.playTrack(YT_TRACK)
+  adapters[0].emit('playing')
+  assert.equal(ctrl.setIOSFullscreenPlayback(true), false)
+  assert.equal(adapters.length, 1)
+  assert.equal(adapters[0].destroyed, false)
+})
 
 test('desktop PiP keeps one authorized iframe, position, play identity, mute and queue across transfers', async t => {
   const { ctrl, adapters, streamCalls } = makeHarness()
