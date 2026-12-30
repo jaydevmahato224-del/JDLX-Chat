@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.46",
-  "versionCode": 49,
+  "versionName": "1.2.47",
+  "versionCode": 50,
   "channel": "production",
-  "releaseTitle": "Buffy Surface & Search Reactions, Profile Emerge & Notification Tap Control",
-  "releasedAt": "2026-12-28T16:37:27Z",
-  "sizeBytes": 4757757,
-  "sha256": "e4afcc16863671a4f0d1fdd9fbf5aed7245b13a1c9f3db89251adbeeb16ef533",
+  "releaseTitle": "Vibe PiP, Resume Draft, Buffy Progress-Bar Dance & YouTube Popup Fix",
+  "releasedAt": "2026-12-30T03:29:33Z",
+  "sizeBytes": 4791353,
+  "sha256": "9bfccb2a4d6a9a5166e96197e7550e842b16ccca5c1961a5b7db3c0b32ea368b",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Buffy now perches on Vibe cards and profile bars, reacts with a magnifying glass across search bars, emerges from behind your avatar in Profile & Settings, uses more natural Hinglish lines and physics, plus a new On Notification Tap setting (Open chat or Default home).",
+  "summary": "Adds personalized Vibe Home & resume-listening drafts, desktop/mobile PiP and iOS background-audio refinements, Buffy dancing on top of the music progress bar and staying clear of floating YouTube popups, plus chat login and preview fixes.",
   "highlights": [
     {
-      "category": "Buffy Surfaces, Search & Guiding",
-      "description": "Buffy understands visible Vibe cards and app controls, perches cleanly on them, reacts with a magnifying glass on any search bar without reading search text, and points directly to on-screen options during hints."
+      "category": "Vibe PiP, Resume & Home",
+      "description": "Adds account-scoped Continue Listening resume drafts, mixed audio/video PiP window reuse with automatic resize, iOS Safari AudioSession and YouTube handoff options, plus improved Home mood recommendations and auto-load."
     },
     {
-      "category": "Profile & Settings Animation & Physics",
-      "description": "Opening Profile & Settings now brings Buffy out from behind your profile photo, lets Buffy sit on Display Name, Username, Bio, tabs, and footer bars, and fixes false throw/faint reactions on gentle drops or slips."
+      "category": "Buffy Music & Video Awareness",
+      "description": "Buffy dances directly above the visible player progress bar following live playback/scrubbing, and recognizes floating/docked YouTube popup video cards so it hops onto the top rim instead of hiding behind the player."
     },
     {
-      "category": "Notification Tap Routing & Reliability",
-      "description": "Choose whether tapping a notification opens the chat directly or your Default home page (Chats or Vibe) while keeping calls and locked-chat protections intact, plus typing stop and room-read visibility refinements."
+      "category": "Chat & Login Reliability",
+      "description": "Refines chat login flows, slow-network key sync, list previews, and policy page presentation without altering existing security or privacy boundaries."
     }
   ]
 }
