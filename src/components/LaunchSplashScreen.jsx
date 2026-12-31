@@ -178,7 +178,7 @@ const LaunchSplashScreen = memo(function LaunchSplashScreen({
             }`}
           >
             <Lock className={`w-3 h-3 ${isDark ? 'text-[#facc15]' : 'text-amber-600'}`} />
-            <span>End-to-End Encrypted</span>
+            <span>Supports end-to-end encryption</span>
           </div>
 
           <div className="flex flex-col items-center text-center">

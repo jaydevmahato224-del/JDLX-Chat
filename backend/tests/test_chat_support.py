@@ -201,6 +201,26 @@ def test_support_ticket_validation_and_ownership(client, db, make_user, mint_tok
     ).status_code == 403
 
 
+def test_guardian_request_without_login_or_child_data(client):
+    created = client.post('/api/chat/support/public-tickets', json={
+        'name': 'Example Parent',
+        'email': 'guardian@example.com',
+        'phone': '',
+        'category': 'security',
+        'subject': 'Parent or guardian request',
+        'description': 'Please review an underage account and explain how to request deletion.',
+    })
+    assert created.status_code == 200
+    number = created.get_json()['data']['ticket_number']
+    tracked = client.get(f'/api/chat/support/public-tickets/{number}',
+                         query_string={'email': 'guardian@example.com'})
+    assert tracked.status_code == 200
+    ticket = tracked.get_json()['data']
+    assert ticket['category'] == 'security'
+    assert ticket['subject'] == 'Parent or guardian request'
+    assert 'contact_email' not in ticket
+
+
 def test_public_grievance_submission_and_tracking(client, db):
     assert client.post('/api/chat/support/public-tickets', json={
         'name': 'Public User',

@@ -12,6 +12,7 @@ export const ACCOUNT_SCOPED_PREF_BASES = Object.freeze({
   disappearingSettings: 'jdlx_chat_disappearing_settings',
   disappearingBaselines: 'jdlx_chat_disappearing_baselines',
   verifiedContacts: 'jdlx_chat_verified_contacts',
+  contactSync: 'jdlx_chat_contact_sync_v1',
   pushPaused: 'jdlx_chat_push_paused',
   notificationPreview: 'jdlx_chat_notification_preview',
   fullScreenPromptAt: 'jdlx_chat_fs_prompt_at',

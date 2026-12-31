@@ -254,19 +254,19 @@ public class IncomingCallActivity extends Activity {
         topSection.setOrientation(LinearLayout.VERTICAL);
         topSection.setGravity(Gravity.CENTER_HORIZONTAL);
 
-        TextView encryptedPill = new TextView(this);
-        encryptedPill.setText("JDLX CHAT  •  END-TO-END ENCRYPTED");
-        encryptedPill.setTextColor(lightTheme ? Color.rgb(180, 83, 9) : Color.rgb(250, 204, 21));
-        encryptedPill.setTextSize(12);
-        encryptedPill.setTypeface(Typeface.DEFAULT_BOLD);
-        encryptedPill.setLetterSpacing(0.08f);
-        encryptedPill.setPadding(dp(16), dp(8), dp(16), dp(8));
+        TextView brandPill = new TextView(this);
+        brandPill.setText("JDLX CHAT");
+        brandPill.setTextColor(lightTheme ? Color.rgb(180, 83, 9) : Color.rgb(250, 204, 21));
+        brandPill.setTextSize(12);
+        brandPill.setTypeface(Typeface.DEFAULT_BOLD);
+        brandPill.setLetterSpacing(0.08f);
+        brandPill.setPadding(dp(16), dp(8), dp(16), dp(8));
         GradientDrawable pillBg = new GradientDrawable();
         pillBg.setColor(Color.argb(28, 250, 204, 21));
         pillBg.setStroke(dp(1), Color.argb(70, 250, 204, 21));
         pillBg.setCornerRadius(dp(99));
-        encryptedPill.setBackground(pillBg);
-        topSection.addView(encryptedPill);
+        brandPill.setBackground(pillBg);
+        topSection.addView(brandPill);
 
         TextView callTypeLabel = new TextView(this);
         callTypeLabel.setText(video ? "Incoming Video Call" : "Incoming Voice Call");

@@ -68,15 +68,18 @@ export default function DeleteAccount() {
       } catch {
         json = {}
       }
-      if (!res.ok) {
-        throw new Error(json.error || json.message || 'Could not delete the account. Please try again.')
+      if (!res.ok || json?.success !== true) {
+        throw new Error(json?.error || json?.message || 'Could not delete the account. Please try again.')
       }
       if (isAuthed) {
+        if (useChatStore.getState().chatUser?.id !== chatUser.id) return
         toast.success('Your account has been deleted.')
         chatLogout(true)
         navigate('/login', { replace: true })
         return
       }
+      setPassword('')
+      setIdentifier('')
       setDeleted(true)
     } catch (err) {
       setError(err?.message || 'Could not delete the account. Please try again.')
@@ -132,7 +135,7 @@ export default function DeleteAccount() {
                 Account deleted
               </p>
               <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                Your {chatBrandName} account and associated personal data have been permanently deleted.
+                Your {chatBrandName} account has been deleted. See the deletion policy for retention exceptions.
               </p>
               <Link to="/login" className="ui-btn ui-btn-primary mt-2 inline-flex w-full items-center justify-center">
                 Back to Sign In
@@ -149,7 +152,7 @@ export default function DeleteAccount() {
               }`}>
                 <AlertTriangle className={`mt-0.5 h-4 w-4 shrink-0 ${isLight ? 'text-rose-600' : 'text-rose-400'}`} />
                 <p className={`text-[11.5px] leading-relaxed ${isLight ? 'text-rose-700' : 'text-rose-300'}`}>
-                  This permanently deletes your profile, messages in direct chats, contacts, statuses,
+                  This permanently deletes your {chatBrandName} profile, direct chats, your group messages, synced contacts, statuses,
                   memories, settings and notification tokens. This action cannot be undone.
                   <Link to="/account-deletion-policy" className="ml-1 font-semibold underline underline-offset-2">
                     What gets deleted?
@@ -157,6 +160,14 @@ export default function DeleteAccount() {
                 </p>
               </div>
 
+              {!isAuthed && (
+                <p className="text-xs leading-relaxed">
+                  Signed up through Google without a password? <Link to="/login" className="underline">Sign in with Google</Link>
+                  {' '}and return to About → Delete Account, or email{' '}
+                  <a className="underline break-all" href={`mailto:${contactEmail}?subject=JDLX%20Chat%20account%20deletion`}>{contactEmail}</a>
+                  {' '}to request deletion. Never send a password, recovery PIN or sign-in code.
+                </p>
+              )}
               {isAuthed ? (
                 <div className={`rounded-xl border p-3 text-[12px] ${isLight ? 'border-slate-200 bg-slate-50 text-slate-600' : 'border-white/[0.07] bg-[#18181b] text-zinc-400'}`}>
                   Signed in as <span className={`font-semibold ${isLight ? 'text-slate-900' : 'text-white'}`}>{accountLabel}</span>

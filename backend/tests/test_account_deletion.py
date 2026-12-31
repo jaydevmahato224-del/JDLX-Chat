@@ -204,3 +204,43 @@ def test_group_room_survives_with_promoted_admin(client, db):
         "SELECT 1 FROM official_chat_group_members WHERE room_id = ? AND user_id = ?",
         (room_id, dave_id),
     ).fetchone() is None
+
+
+def test_delete_large_direct_chat_and_owned_uploads(client, db, tmp_path, monkeypatch):
+    import sqlite3
+    import chat_routes
+
+    a = _register(client, 'Account One', 'delete_first', '9865000301')['user']['id']
+    b = _register(client, 'Account Two', 'delete_second', '9865000302')['user']['id']
+    room = db.execute(
+        """INSERT INTO official_chat_rooms (user_id, room_key, title, room_type, user_two_id)
+           VALUES (?, 'delete-long', 'Direct', 'direct', ?)""", (a, b),
+    ).lastrowid
+    db.executemany(
+        """INSERT INTO official_chat_messages (room_id, user_id, sender_type, sender_name, message)
+           VALUES (?, ?, 'user', 'Sender', 'sample')""", [(room, b)] * 1100,
+    )
+    mid = db.execute("SELECT id FROM official_chat_messages WHERE room_id=? LIMIT 1", (room,)).fetchone()[0]
+    db.execute("INSERT INTO official_chat_room_deliveries(room_id,user_id) VALUES (?,?)", (room, b))
+    db.execute("INSERT INTO official_chat_message_saves VALUES (?,?,?,'family','v')", (room, mid, b))
+    db.execute("INSERT INTO chat_message_hides(message_id, user_id) VALUES (?,?)", (mid, a))
+    for filename, owner in [('avatar_private.jpg', a), ('chat_shared.jpg', a), ('chat_other.jpg', b)]:
+        db.execute("INSERT INTO uploaded_media(filename,mime_type,data,uploader_id) VALUES (?,'image/jpeg',?,?)",
+                   (filename, b'sample', owner))
+        (tmp_path / filename).write_bytes(b'sample')
+    db.execute("UPDATE chat_users SET profile_image='/static/uploads/chat_shared.jpg' WHERE id=?", (b,))
+    db.commit()
+    db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    names = []
+    chat_routes.delete_chat_account_data(db.cursor(), a, removed_uploads=names)
+    assert names == ['avatar_private.jpg']
+    assert (tmp_path / names[0]).exists()
+    db.commit()
+    monkeypatch.setitem(client.application.config, 'UPLOAD_FOLDER', str(tmp_path))
+    with client.application.app_context():
+        chat_routes.clear_deleted_upload_cache(names)
+    assert not (tmp_path / names[0]).exists()
+    for table in ('official_chat_room_deliveries', 'official_chat_message_saves', 'official_chat_messages'):
+        assert db.execute(f"SELECT 1 FROM {table} WHERE room_id=?", (room,)).fetchone() is None
+    assert not db.execute("SELECT 1 FROM chat_message_hides WHERE message_id=?", (mid,)).fetchone()
+    assert {row[0] for row in db.execute("SELECT filename FROM uploaded_media")} == {'chat_shared.jpg', 'chat_other.jpg'}

@@ -30,12 +30,15 @@ android {
     namespace = "in.jdlxmobile.chat"
     compileSdk = rootProject.ext.compileSdkVersion
     buildFeatures { buildConfig = true }
+    if (playStoreBuild) {
+        sourceSets.release.manifest.srcFile 'src/play/AndroidManifest.xml'
+    }
     defaultConfig {
         applicationId "in.jdlxmobile.chat"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 50
-        versionName "1.2.47"
+        versionCode 51
+        versionName "1.2.48"
         buildConfigField 'boolean', 'JDLX_PLAY', playStoreBuild.toString()
         if (playStoreBuild) {
             versionCode = playVersion.versionCode

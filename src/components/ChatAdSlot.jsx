@@ -2,6 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import { spacerPxForFormat } from '../utils/adPolicy'
 import { ArrowUpRight } from 'lucide-react'
 import {
+  allowPlayAds,
+  playAdsChoice,
+  setAdsOptOut,
   dismissEmptyAdFrame,
   revealAdFrame,
   fetchAdDebugState,
@@ -87,9 +90,43 @@ function SponsoredFrame({ height, zone }) {
   )
 }
 
+export function PlayAdPreference() {
+  const choice = useSyncExternalStore(subscribeAds, playAdsChoice, playAdsChoice)
+  return (
+    <div className="mt-3 border-t border-current/15 pt-2 text-xs leading-relaxed">
+      <p className="font-semibold">Optional ads on this device</p>
+      <p>{choice === 'on' ? 'Start.io ads allowed' : choice === 'off' ? 'Ads off' : 'Ads off until you choose Allow ads.'}</p>
+      {choice !== 'ask' && (
+        <button type="button" className="min-h-10 font-semibold underline underline-offset-4"
+          onClick={() => setAdsOptOut(choice === 'on')}>
+          {choice === 'on' ? 'Turn off ads' : 'Review ad choice'}
+        </button>
+      )}
+      {choice === 'off' && <p>Restart the app to end any running ad SDK session.</p>}
+    </div>
+  )
+}
+
 // Removing the slot also unloads the isolated web document and its script.
 export default function ChatAdSlot() {
   const snapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
+  if (snapshot.visibleFormat === 'consent') {
+    return (
+      <aside aria-label="Optional ads" style={{ height: snapshot.spacerPx }}
+        className="shrink-0 overflow-y-auto border-t border-current/15 p-3 text-xs leading-relaxed">
+        <p className="font-semibold">Allow Start.io ads on this device?</p>
+        <p>For advertising, Start.io may collect and share your IP, advertising ID, app activity,
+          installed app information and approximate or precise location if permitted. It also collects diagnostics.
+          Chat works either way. Change this in About.</p>
+        <div className="flex gap-2 mt-2">
+          <button type="button" className="flex-1 min-h-11 rounded-xl border border-current/30 font-semibold"
+            onClick={() => setAdsOptOut(true)}>No thanks</button>
+          <button type="button" className="flex-1 min-h-11 rounded-xl border border-current/30 font-semibold"
+            onClick={allowPlayAds}>Allow ads</button>
+        </div>
+      </aside>
+    )
+  }
   if (snapshot.visibleFormat === 'inpage') {
     return <SponsoredFrame key={snapshot.inpageZone} height={snapshot.spacerPx} zone={snapshot.inpageZone || ''} />
   }

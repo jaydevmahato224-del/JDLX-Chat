@@ -7,6 +7,7 @@ import { apiFetch } from '../utils/apiFetch'
 import LegalContent from './LegalContent'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
+const NO_EXTRA_KEYS = []
 const LEGAL_LINKS = [
   { to: '/terms', label: 'Terms' },
   { to: '/privacy', label: 'Privacy' },
@@ -24,8 +25,9 @@ export default function LegalDocumentPage({
   brandingField,
   defaultContent,
   contentId,
-  brandingExtraKeys = [],
+  brandingExtraKeys = NO_EXTRA_KEYS,
   renderExtra,
+  children,
 }) {
   const navigate = useNavigate()
   const { officialChatName, officialChatLogo, supportEmail: storeSupportEmail, resolvedChatTheme, termsAccepted } = useChatStore(
@@ -129,6 +131,7 @@ export default function LegalDocumentPage({
 
       <div className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-3.5 sm:px-6 pb-[env(safe-area-inset-bottom)]">
         <main className="flex w-full flex-1 flex-col pt-4 sm:pt-6 pb-4 sm:pb-8">
+          {children}
           {!contentLoaded && (
             <div className="flex h-[60vh] items-center justify-center">
               <div className={`w-6 h-6 rounded-full border-2 border-t-transparent animate-spin ${isLight ? 'border-slate-300 border-t-[#c98a04]' : 'border-white/15 border-t-[#f0b429]'}`} />

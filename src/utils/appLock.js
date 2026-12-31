@@ -256,8 +256,10 @@ async function loadBiometricAuth() {
     biometricModulePromise = (async () => {
       const { Capacitor } = await import('@capacitor/core')
       if (!Capacitor.isNativePlatform()) return null
-      const mod = await import('@aparajita/capacitor-biometric-auth')
-      return mod.BiometricAuth || null
+      // A Capacitor plugin is a Proxy. Resolving it directly as a Promise
+      // invokes a fictitious native "then" method and can hang the PIN gate.
+      // Resolve the module namespace and read the plugin synchronously.
+      return import('@aparajita/capacitor-biometric-auth')
     })().catch(() => null)
   }
   return biometricModulePromise
@@ -268,7 +270,7 @@ async function loadBiometricAuth() {
  * Always false on web/PWA, where the plugin is never loaded.
  */
 export async function checkBiometricAvailable() {
-  const BiometricAuth = await loadBiometricAuth()
+  const BiometricAuth = (await loadBiometricAuth())?.BiometricAuth
   if (!BiometricAuth || typeof BiometricAuth.checkBiometry !== 'function') {
     return { available: false, biometryType: null }
   }
@@ -290,7 +292,7 @@ export async function checkBiometricAvailable() {
  * is deliberately NOT an accepted fallback — the app PIN is the credential.
  */
 export async function verifyBiometric(reason) {
-  const BiometricAuth = await loadBiometricAuth()
+  const BiometricAuth = (await loadBiometricAuth())?.BiometricAuth
   if (!BiometricAuth || typeof BiometricAuth.authenticate !== 'function') return false
   try {
     await BiometricAuth.authenticate({

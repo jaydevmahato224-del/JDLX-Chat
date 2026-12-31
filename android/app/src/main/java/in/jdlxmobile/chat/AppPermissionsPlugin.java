@@ -145,7 +145,7 @@ public class AppPermissionsPlugin extends Plugin {
     }
 
     private String resolveAliasState(String alias) {
-        if (ALIAS_MEDIA_AUDIO.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        if (ALIAS_MEDIA_AUDIO.equals(alias) && (BuildConfig.JDLX_PLAY || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)) {
             // READ_MEDIA_AUDIO does not exist before Android 13; device audio
             // files reach the picker through SAF per-file grants instead.
             return "unsupported";
@@ -158,7 +158,7 @@ public class AppPermissionsPlugin extends Plugin {
     }
 
     private boolean isAliasGranted(String alias) {
-        if (ALIAS_MEDIA_AUDIO.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        if (ALIAS_MEDIA_AUDIO.equals(alias) && (BuildConfig.JDLX_PLAY || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)) {
             return false;
         }
         if (ALIAS_NOTIFICATIONS.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -171,7 +171,8 @@ public class AppPermissionsPlugin extends Plugin {
         if (ALIAS_NOTIFICATIONS.equals(alias)) return sdk >= Build.VERSION_CODES.TIRAMISU;
         // The WebView requests capture access when a voice note or call starts.
         // Keep all four aliases above for the legacy setup history check.
-        return ALIAS_CONTACTS.equals(alias) || force;
+        // Contact discovery also needs an explicit per-account upload choice.
+        return force && !ALIAS_CONTACTS.equals(alias);
     }
 
     private JSObject buildStatus() {
@@ -242,7 +243,7 @@ public class AppPermissionsPlugin extends Plugin {
         }
 
         if (isAliasGranted(alias)
-            || (ALIAS_MEDIA_AUDIO.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
+            || (ALIAS_MEDIA_AUDIO.equals(alias) && (BuildConfig.JDLX_PLAY || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU))
             || (ALIAS_NOTIFICATIONS.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)) {
             call.resolve(buildStatus());
             return;

@@ -2822,7 +2822,8 @@ def chat_auth_delete_account():
             _record_failed_login_attempt(parsed['acct_key'])
             return error_response(generic_error, 401)
 
-        delete_chat_account_data(cursor, user_row['id'])
+        removed_uploads = []
+        delete_chat_account_data(cursor, user_row['id'], removed_uploads=removed_uploads)
         log_chat_security_event(
             conn,
             None,
@@ -2831,6 +2832,7 @@ def chat_auth_delete_account():
             commit=False,
         )
         conn.commit()
+        clear_deleted_upload_cache(removed_uploads)
         invalidate_chat_auth_cache(user_row['id'])
         return success_response(None, "Your account and associated data have been deleted.")
     finally:
@@ -5061,6 +5063,8 @@ def report_chat_user():
     if reason not in {'spam', 'harassment', 'scam', 'impersonation', 'other'}:
         return error_response("Invalid report reason", 400)
     details = str(data.get('details') or '').strip()[:2000]
+    if reason == 'other' and details.startswith('[CHILD SAFETY]'):
+        reason = 'child_safety'
 
     room_id = data.get('room_id')
     conn = get_db()
@@ -7969,14 +7973,17 @@ def chat_user_profile():
 
 def _delete_chat_room_scope(cursor, room_id):
     """Delete a room and every row scoped to it (messages, calls, settings)."""
-    cursor.execute("SELECT id FROM official_chat_messages WHERE room_id = ?", (room_id,))
-    message_ids = [int(row['id']) for row in cursor.fetchall()]
-    if message_ids:
-        marks = ','.join('?' for _ in message_ids)
-        cursor.execute(f"DELETE FROM chat_message_hides WHERE message_id IN ({marks})", message_ids)
-        cursor.execute(f"DELETE FROM chat_message_reactions WHERE message_id IN ({marks})", message_ids)
+    # A direct chat can contain more messages than the database's bound
+    # variable limit. Keep IDs in SQL and remove both participants' receipts.
+    for table in ("chat_message_hides", "chat_message_reactions"):
+        cursor.execute(
+            f"DELETE FROM {table} WHERE message_id IN (SELECT id FROM official_chat_messages WHERE room_id = ?)",
+            (room_id,),
+        )
     cursor.execute("DELETE FROM official_chat_messages WHERE room_id = ?", (room_id,))
     for table in (
+        "official_chat_message_saves",
+        "official_chat_room_deliveries",
         "official_chat_group_tools",
         "official_chat_group_events",
         "official_chat_room_clears",
@@ -8012,7 +8019,7 @@ def _delete_chat_room_scope(cursor, room_id):
     cursor.execute("DELETE FROM official_chat_rooms WHERE id = ?", (room_id,))
 
 
-def delete_chat_account_data(cursor, user_id):
+def delete_chat_account_data(cursor, user_id, *, removed_uploads=None):
     """Permanently remove a chat account and all of its personal data.
 
     Runs on the caller's connection so the whole deletion is one transaction.
@@ -8087,6 +8094,16 @@ def delete_chat_account_data(cursor, user_id):
         "DELETE FROM chat_message_reactions WHERE message_id IN (SELECT id FROM official_chat_messages WHERE user_id = ?)",
         (user_id,),
     )
+    cursor.execute(
+        "DELETE FROM official_chat_message_saves WHERE message_id IN (SELECT id FROM official_chat_messages WHERE user_id = ?)",
+        (user_id,),
+    )
+    cursor.execute(
+        """UPDATE official_chat_group_tools SET pin_id=NULL, pin_until=NULL
+           WHERE pin_id IN (SELECT id FROM official_chat_messages WHERE user_id = ?)""",
+        (user_id,),
+    )
+    cursor.execute("DELETE FROM official_chat_room_deliveries WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM official_chat_messages WHERE user_id = ?", (user_id,))
 
     cursor.execute("""UPDATE official_chat_group_tools SET poll_id=NULL,poll_creator=NULL,
@@ -8152,14 +8169,11 @@ def delete_chat_account_data(cursor, user_id):
     cursor.execute("DELETE FROM official_chat_sso_codes WHERE user_id = ?", (user_id,))
 
     # Support ticket history contains the user's complaints and contact data.
-    cursor.execute("SELECT id FROM chat_support_tickets WHERE user_id = ?", (user_id,))
-    support_ticket_ids = [int(row['id']) for row in cursor.fetchall()]
-    if support_ticket_ids:
-        marks = ','.join('?' for _ in support_ticket_ids)
-        cursor.execute(
-            f"DELETE FROM chat_support_ticket_messages WHERE ticket_id IN ({marks})",
-            support_ticket_ids,
-        )
+    cursor.execute(
+        """DELETE FROM chat_support_ticket_messages
+           WHERE ticket_id IN (SELECT id FROM chat_support_tickets WHERE user_id = ?)""",
+        (user_id,),
+    )
     cursor.execute("DELETE FROM chat_support_tickets WHERE user_id = ?", (user_id,))
 
     # Clear per-identifier login lockout counters so no email/phone/handle
@@ -8175,7 +8189,33 @@ def delete_chat_account_data(cursor, user_id):
         cursor.execute("DELETE FROM chat_rate_limits WHERE key = ?", (f"chat_login_acct:{acct_key}",))
 
     cursor.execute("DELETE FROM chat_users WHERE id = ?", (user_id,))
+    # The periodic upload sweep deliberately excludes avatars. Include them
+    # here, but preserve anything still used by a group, forward or memory.
+    cursor.execute(
+        f"""DELETE FROM uploaded_media WHERE uploader_id = ?
+            AND (filename GLOB 'chat_*' OR filename GLOB 'avatar_*')
+            AND filename NOT GLOB 'chat_logo_*'
+            {_MEDIA_UNREFERENCED_CONDITIONS} RETURNING filename""",
+        (user_id,),
+    )
+    names = [row['filename'] for row in cursor.fetchall()]
+    if removed_uploads is not None:
+        removed_uploads.extend(names)
     return user_row
+
+
+def clear_deleted_upload_cache(names):
+    """Only unlink managed cache files once the deletion has committed."""
+    folder = current_app.config.get('UPLOAD_FOLDER') or os.path.join(os.path.dirname(__file__), 'static', 'uploads')
+    for name in names:
+        if not _CHAT_UPLOAD_FILENAME_RE.fullmatch(name) or not name.startswith(('chat_', 'avatar_')):
+            continue
+        try:
+            os.remove(os.path.join(folder, name))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Could not clear a deleted chat upload from the disk cache")
 
 
 def _verify_chat_account_deletion_password(user_row, password):
@@ -8216,7 +8256,8 @@ def delete_chat_user_profile():
         if not _verify_chat_account_deletion_password(user_row, str(data.get('password') or '')):
             return error_response("Password is incorrect. Account was not deleted.", 403)
 
-        delete_chat_account_data(cursor, user_id)
+        removed_uploads = []
+        delete_chat_account_data(cursor, user_id, removed_uploads=removed_uploads)
         log_chat_security_event(
             conn,
             None,
@@ -8225,6 +8266,7 @@ def delete_chat_user_profile():
             commit=False,
         )
         conn.commit()
+        clear_deleted_upload_cache(removed_uploads)
         invalidate_chat_auth_cache(user_id)
         resp = make_response(success_response(None, "Your account and associated data have been deleted."))
         _clear_chat_refresh_cookie(resp)
@@ -8470,6 +8512,11 @@ _MEDIA_UNREFERENCED_CONDITIONS = """
                      SELECT 1 FROM chat_support_tickets st
                      WHERE st.evidence_url IS NOT NULL
                        AND st.evidence_url LIKE '%' || uploaded_media.filename || '%'
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM chat_support_ticket_messages tm
+                     WHERE tm.media_url IS NOT NULL
+                       AND tm.media_url LIKE '%' || uploaded_media.filename || '%'
                  )
                  AND NOT EXISTS (
                      SELECT 1 FROM system_settings ss

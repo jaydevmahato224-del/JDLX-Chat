@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.47",
-  "versionCode": 50,
+  "versionName": "1.2.48",
+  "versionCode": 51,
   "channel": "production",
-  "releaseTitle": "Vibe PiP, Resume Draft, Buffy Progress-Bar Dance & YouTube Popup Fix",
-  "releasedAt": "2026-12-30T03:29:33Z",
-  "sizeBytes": 4791353,
-  "sha256": "9bfccb2a4d6a9a5166e96197e7550e842b16ccca5c1961a5b7db3c0b32ea368b",
+  "releaseTitle": "Call PiP & Foreground Service Fixes, Privacy Controls & Biometric Lock Fix",
+  "releasedAt": "2026-12-31T03:07:51Z",
+  "sizeBytes": 4799509,
+  "sha256": "90568e1b330311152a44a4594ef8e2c865c0a575565a80ef834acfa0796e6571",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Adds personalized Vibe Home & resume-listening drafts, desktop/mobile PiP and iOS background-audio refinements, Buffy dancing on top of the music progress bar and staying clear of floating YouTube popups, plus chat login and preview fixes.",
+  "summary": "Fixes video-call PiP auto-dismiss on hang-up, ringing PiP gating, notification connecting status and answer-time Hang up handling, group voice-to-video foreground service upgrades, opt-in contact sync consent, biometric app lock reliability, Sentry event scrubbing, and updated privacy/reporting disclosures.",
   "highlights": [
     {
-      "category": "Vibe PiP, Resume & Home",
-      "description": "Adds account-scoped Continue Listening resume drafts, mixed audio/video PiP window reuse with automatic resize, iOS Safari AudioSession and YouTube handoff options, plus improved Home mood recommendations and auto-load."
+      "category": "Calls, PiP & Notifications",
+      "description": "Closes the floating video-call PiP window automatically when a call ends, arms PiP only once a video call is active, keeps the ongoing notification on Connecting… until media connects, handles Hang up during the answering window, upgrades group voice calls to microphone|camera when enabling video, and removes blanket E2EE claims on incoming-call screens."
     },
     {
-      "category": "Buffy Music & Video Awareness",
-      "description": "Buffy dances directly above the visible player progress bar following live playback/scrubbing, and recognizes floating/docked YouTube popup video cards so it hops onto the top rim instead of hiding behind the player."
+      "category": "Privacy & Consent Controls",
+      "description": "Adds explicit per-account contact sync consent, removes broad auto-prompting for contacts, narrows Android FileProvider paths, strips breadcrumbs/nested extras from Sentry reports, and stops setting a hard-coded Start.io privacy string."
     },
     {
-      "category": "Chat & Login Reliability",
-      "description": "Refines chat login flows, slow-network key sync, list previews, and policy page presentation without altering existing security or privacy boundaries."
+      "category": "Safety, App Lock & Release Hardening",
+      "description": "Improves in-app message reporting with child-safety priority, adds guardian help guidance, fixes Capacitor biometric plugin Proxy resolution that could hang the PIN gate, tightens account deletion upload cleanup, and clarifies privacy/terms/deletion/ad disclosures."
     }
   ]
 }

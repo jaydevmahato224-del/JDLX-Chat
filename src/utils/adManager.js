@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import { IS_PLAY_BUILD } from './androidDistribution.js'
 import { API_BASE_URL, isCapacitorNative } from '../config.js'
 import { getWebsiteAdLink } from './websiteAds.js'
 import { getMonetagInPageEnabled } from './monetagInPage.js'
@@ -66,23 +67,51 @@ function writeStorageJson(key, value) {
   }
 }
 
+// A Play install may inherit the direct APK's preferences. Absence of
+// an opt-out on that installation is not permission to start the SDK.
+const PLAY_ADS_CHOICE = 'jdlx_play_ads_v1'
+let sessionOptOut = false
+
 function readAdsOptOut() {
+  if (sessionOptOut) return true
   try {
     return localStorage.getItem(ADS_OPT_OUT_KEY) === '1'
   } catch {
-    return false
+    return IS_PLAY_BUILD
   }
 }
 
-/** Persist the user's advertising opt-out (honored fail-closed on read). */
+export function playAdsChoice() {
+  if (readAdsOptOut()) return 'off'
+  try {
+    return localStorage.getItem(PLAY_ADS_CHOICE) === 'allow' ? 'on' : 'ask'
+  } catch {
+    return 'off'
+  }
+}
+
 export function setAdsOptOut(optedOut) {
+  sessionOptOut = optedOut
   try {
     if (optedOut) localStorage.setItem(ADS_OPT_OUT_KEY, '1')
     else localStorage.removeItem(ADS_OPT_OUT_KEY)
+    if (IS_PLAY_BUILD) localStorage.removeItem(PLAY_ADS_CHOICE)
   } catch {
-    /* storage unavailable: opt-out simply cannot persist */
+    // Preserve a refusal in memory even when storage is unavailable.
   }
-  evaluateAds()
+  emitSnapshot()
+  evaluateAds().catch(() => {})
+}
+
+export function allowPlayAds() {
+  if (!IS_PLAY_BUILD || readAdsOptOut()) return
+  try {
+    localStorage.setItem(PLAY_ADS_CHOICE, 'allow')
+  } catch {
+    return
+  }
+  emitSnapshot()
+  evaluateAds().catch(() => {})
 }
 
 // ── Module state ─────────────────────────────────────────────────────────────
@@ -123,13 +152,15 @@ export function pauseAdsForDialog() {
 
 function emitSnapshot() {
   const next = {
+    playChoice: IS_PLAY_BUILD ? playAdsChoice() : undefined,
     visibleFormat: state.shownFormat,
     spacerPx: state.shownFormat === 'inpage' && !panelVisible ? 0 : spacerPxForFormat(state.shownFormat),
     sponsoredLink: state.shownFormat === 'smartlink' && websiteLink ? (state.smartlinkUrl || websiteLink) : undefined,
     inpageZone: state.shownFormat === 'inpage' ? (state.inpageZone || '') : '',
   }
   if (
-    next.visibleFormat === state.snapshot.visibleFormat
+    next.playChoice === state.snapshot.playChoice
+    && next.visibleFormat === state.snapshot.visibleFormat
     && next.spacerPx === state.snapshot.spacerPx
     && next.sponsoredLink === state.snapshot.sponsoredLink
     && next.inpageZone === state.snapshot.inpageZone
@@ -343,6 +374,17 @@ export async function evaluateAds() {
     emitSnapshot()
     scheduleEvaluation(timeUntilConfigExpires())
     return
+  }
+  if (IS_PLAY_BUILD && playAdsChoice() !== 'on') {
+    state.shownPlacement = gateAfterConfig.placement
+    state.shownFormat = 'consent'
+    emitSnapshot()
+    scheduleEvaluation(timeUntilConfigExpires())
+    return
+  }
+  if (state.shownFormat === 'consent') {
+    state.shownFormat = null
+    emitSnapshot()
   }
   const fallback = resolveAdsFallbackFormat({
     config, formats: gateAfterConfig.formats, failedFormat: format,

@@ -5,14 +5,14 @@ import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const DEFAULT_TERMS = `# Terms & Conditions
 
-Last updated: 27 December 2026
-Effective date: 27 December 2026
+Last updated: 31 December 2026
+Effective date: 31 December 2026
 
 ## 1. Acceptance of Terms
 By creating an account, accessing or using JDLX Chat (the "App"), you agree to these Terms and Conditions, our Privacy Policy and our other policies published in the App. If you do not agree, do not use the App. If you use the App on behalf of another person, you confirm that you are allowed to accept these Terms for them.
 
 ## 2. Who Can Use the App
-You must be at least 13 years old to use JDLX Chat. If you are under 18, use the App only with the permission and supervision of a parent or guardian. By using the App, you confirm that you are not barred from using it under any applicable law.
+You must be at least 13 years old to use JDLX Chat. A parent or guardian cannot give permission for a child under 13 to join. Users aged 13–17 need permission and supervision from a parent or guardian. A higher local minimum age still applies. Parents and guardians can report an underage account, withdraw permission or request data review or deletion through Child Safety → Parent or guardian request without signing in.
 
 ## 3. Your Account
 - Provide accurate information during registration and keep it current.
@@ -25,8 +25,8 @@ You must be at least 13 years old to use JDLX Chat. If you are under 18, use the
 Our Privacy Policy explains what data we collect, how we use and share it, how long we keep it, and your rights. Use of the App is also subject to that policy. Do not share passwords, recovery PINs, one-time codes or private keys with anyone, including people who claim to be from JDLX Chat.
 
 ## 5. Messages, Media and Encryption
-- Current versions encrypt direct and group message text on your device. We cannot read encrypted message text. We can see message metadata, such as sender, recipient, room, time and delivery and read state, as needed to deliver messages.
-- Not everything is end-to-end encrypted. Photos, videos, voice notes, files, avatars, status updates and support attachments are stored on our servers as sent. Older chats or messages from older app versions may not be encrypted and are marked as "Not E2EE".
+- Current versions encrypt direct and group message text on your device. Direct chats using device keys provide end-to-end encryption. Group and legacy chats may use a room secret available to the server. We can see message metadata, such as sender, recipient, room, time and delivery and read state, as needed to deliver messages.
+- Supported direct chats also encrypt photos and videos. Voice notes, documents, group media, avatars, statuses, support attachments and older messages may be readable on our servers.
 - Location pins and live-location share cards are sent as messages in the chat. During live location sharing, your device sends updated coordinates and accuracy to our servers so participants can receive them. Live-location updates are stored on our servers in readable form, are not end-to-end encrypted, and stop updating when you stop sharing or the selected time ends.
 - We do not hold your private key or recovery PIN. If you lose your device, forget your PIN and have no encrypted backup, encrypted chats may be permanently unreadable. Keep your own backup.
 - You are responsible for the content you send, upload, share or store in the App. Only send content you have the right to send. You grant us a limited licence to host, store, transmit and display that content only as needed to operate the App, enforce these Terms and comply with law.
@@ -55,10 +55,10 @@ You agree not to use the App to:
 - Violate any applicable law.
 
 ## 8. Reports, Blocks and Moderation
-- You can report a profile, message or group, and block any user from the App. Reports are sent to our moderation team.
+- Use Report Contact or Block Contact in a direct chat, or open the menu on a received message and choose Report message. For a group, status or other concern, open Help & Support and choose Harassment & Abuse.
 - Do not make false or malicious reports.
 - We may review reported content and accounts, remove or restrict content, stop a live-location or music session where needed, disable accounts and keep records of such actions as needed to protect our users and to comply with the law. We may report unlawful content and related account data to law enforcement, including child protection authorities, when required or permitted by law.
-- Because encrypted messages cannot be read by us, we generally rely on user reports, metadata and moderation information visible to us to act on abuse.
+- Reports include the references and details you provide. The app does not automatically forward private message text or attachments to moderators.
 
 ## 9. Advertising and Third-Party Services
 - The Android app may show ads from Start.io on the chat list screen and the About page only, when enabled. The website may show a sponsored Monetag link and a separate isolated sponsored page when enabled. Ads never appear inside conversations, calls, login or legal pages.
@@ -82,7 +82,7 @@ To the fullest extent permitted by law, JDLX Chat and its team are not liable fo
 You agree to indemnify and hold harmless JDLX Chat and its team from any claims, losses, liabilities and expenses, including legal fees, arising from your use of the App, your content, or your violation of these Terms, applicable law or the rights of others.
 
 ## 15. Grievance Redressal & IT Rules Compliance
-We comply with the Information Technology Act, 2000 and the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Rules, 2021. A Grievance Officer is appointed and their contact details are published in our Grievance Redressal Policy. Complaints are acknowledged within 24 hours and resolved within 15 days. We remove or disable access to unlawful content upon a court order or a direction from a competent government authority, prohibit unlawful and harmful content, and cooperate with law enforcement agencies. You can report users or content in the App or email ${DEFAULT_SUPPORT_EMAIL}. Child safety concerns can be reported through our Child Safety Policy.
+See our Grievance Redressal Policy for contacts and complaint procedures. Where India’s IT Rules, 2021 apply, the acknowledgment deadline is 24 hours and the general resolution deadline is 7 days. Certain removal requests have shorter deadlines. We remove or disable access to unlawful content upon a court order or a direction from a competent government authority, prohibit unlawful and harmful content, and cooperate with law enforcement agencies. You can report users or content in the App or email ${DEFAULT_SUPPORT_EMAIL}. Child safety concerns can be reported through our Child Safety Policy.
 
 ## 16. Governing Law and Disputes
 These Terms are governed by the laws of India. Any disputes will be subject to the jurisdiction of the appropriate courts in India. If any provision of these Terms is found unenforceable, the remaining provisions stay in effect.

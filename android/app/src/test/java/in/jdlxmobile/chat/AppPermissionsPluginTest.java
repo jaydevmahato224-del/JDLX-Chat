@@ -10,7 +10,8 @@ public class AppPermissionsPluginTest {
     public void captureIsOnDemandAndOnlyAndroid13HasNotificationPrompts() {
         assertFalse(AppPermissionsPlugin.canRequestAtStartup("camera", 35, false));
         assertFalse(AppPermissionsPlugin.canRequestAtStartup("microphone", 28, false));
-        assertTrue(AppPermissionsPlugin.canRequestAtStartup("contacts", 28, false));
+        assertFalse(AppPermissionsPlugin.canRequestAtStartup("contacts", 28, false));
+        assertFalse(AppPermissionsPlugin.canRequestAtStartup("contacts", 36, true));
         assertFalse(AppPermissionsPlugin.canRequestAtStartup("notifications", 32, true));
         assertTrue(AppPermissionsPlugin.canRequestAtStartup("notifications", 33, false));
     }

@@ -59,6 +59,7 @@ import { useScreenProtection } from '../utils/screenProtection'
 import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
+import GuardianHelp from '../components/GuardianHelp'
 import toast from 'react-hot-toast'
 
 const OAUTH_VERIFIER_KEY = 'jdlx_chat_oauth_verifier'
@@ -2311,7 +2312,7 @@ export default function ChatLogin() {
                     }`}
                   />
                   <span className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
-                    I agree to the{' '}
+                    I am at least 13 and have parental or guardian permission if under 18. I agree to the{' '}
                     <Link
                       to="/terms"
                       onClick={(e) => readPolicy(e, '/terms')}
@@ -2329,6 +2330,8 @@ export default function ChatLogin() {
                     </Link>.
                   </span>
                 </label>
+
+                <GuardianHelp inSignup />
 
                 {/* Register Submit Button */}
                 <button
@@ -2469,6 +2472,7 @@ export default function ChatLogin() {
               { to: '/about', label: 'About' },
               { to: '/support', label: 'Support' },
               { to: '/grievance', label: 'Grievance' },
+              ...(authMode === 'welcome' ? [{ to: '/child-safety', label: 'Parent help' }] : []),
               { to: '/delete-account', label: 'Delete Account' },
             ].map((item) => (
               <Link

@@ -6,7 +6,7 @@ import { isCapacitorNative } from '../config'
 import { PLAY_LISTING, IS_PLAY_BUILD } from '../utils/androidDistribution'
 import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles, MessageSquare, Phone, Users, Smile, Clock, Bell, Lock, Search, Star, Pin, Image, UserPlus, QrCode, Trash2, EyeOff, Link2, Flag, Timer, History, Sparkle, MapPin, Music2, Headphones, Youtube } from 'lucide-react'
 import toast from 'react-hot-toast'
-import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
+import ChatAdSlot, { AdDebugBadge, PlayAdPreference, useChatAds } from '../components/ChatAdSlot'
 import AdStatus from '../components/AdStatus'
 import { CHAT_WEBSITE, CHAT_WEBSITE_HOST, DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { isMonetagInPageEnabledForDocument } from '../utils/monetagInPage'
@@ -27,7 +27,7 @@ const FEATURE_GROUPS = [
     title: 'Chats & Groups',
     items: [
       { Icon: MessageSquare, title: 'Direct & group chats', desc: 'One-to-one and group conversations with replies, reactions and message editing.' },
-      { Icon: Image, title: 'Photos, videos & files', desc: 'Share photos, videos, documents and voice notes. Media is stored on our servers, not end-to-end encrypted.' },
+      { Icon: Image, title: 'Photos, videos & files', desc: 'Share photos, videos, documents and voice notes. Supported direct chats encrypt photos and videos before upload.' },
       { Icon: Clock, title: 'Disappearing messages', desc: 'Set a timer so messages in a chat disappear automatically after a set time.' },
       { Icon: Search, title: 'Search & unread filter', desc: 'Find messages quickly, filter unread chats, and keep drafts while you type.' },
       { Icon: Pin, title: 'Pinned chats', desc: 'Keep your most important conversations at the top of the chat list.' },
@@ -67,13 +67,13 @@ const FEATURE_GROUPS = [
   {
     title: 'Privacy & Security',
     items: [
-      { Icon: Lock, title: 'End-to-end encrypted text', desc: 'Message text in new versions is encrypted on your device before it is sent. We cannot read it.' },
+      { Icon: Lock, title: 'Chat encryption', desc: 'Direct chats using device keys protect message text end to end. Group and legacy chats can use a server-provided secret.' },
       { Icon: QrCode, title: 'QR & safety number check', desc: 'Verify a friend with their QR code or 60-digit safety number.' },
       { Icon: ShieldCheck, title: 'App lock', desc: 'Protect the app with a PIN and biometric unlock.' },
       { Icon: EyeOff, title: 'Ghost mode', desc: 'Hide your online status, last seen, read receipts and typing indicator. These settings work both ways.' },
       { Icon: Image, title: 'Screenshot protection', desc: 'Ask the app to mask chats in screenshots and recent-app previews on supported devices.' },
       { Icon: Link2, title: 'Privacy Shield', desc: 'Get a warning before you open an unknown or suspicious link.' },
-      { Icon: Flag, title: 'Block & report', desc: 'Block any user and report profiles, messages or groups to our moderation team.' },
+      { Icon: Flag, title: 'Block & report', desc: 'Report a received message, block or report a contact, or raise a group or status concern through Help & Support.' },
       { Icon: Trash2, title: 'Delete account anytime', desc: 'Delete your account and personal data from the app or the website.' },
     ],
   },
@@ -257,6 +257,7 @@ export default function AboutApp() {
                       </button>
                     </div>
                   )}
+                  {IS_PLAY_BUILD && <PlayAdPreference />}
                   {isNativeApk && <AdStatus isLight={isLight} />}
                 </div>
               </div>
@@ -273,7 +274,7 @@ export default function AboutApp() {
                 {chatBrandName} is a private, standalone messenger for encrypted chats, group conversations, voice and video calls, status updates, moods, location sharing, Vibe music and the optional JDLX Buddy companion.
               </p>
               <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                Message text in direct and group chats is encrypted on your device before it is sent, so we cannot read it. Photos, videos, voice notes, files and live-location updates are delivered through our servers and are not end-to-end encrypted. Older messages and chats may also be unencrypted and are marked &quot;Not E2EE&quot;. Vibe music features depend on licences and remote switches and may include licensed tracks or embedded YouTube playback. Read our Privacy Policy for full details.
+                JDLX Chat is for ages 13 and up. Users under 18 need parental or guardian permission and supervision. Voice notes, documents, group media, older messages and live-location updates may be readable on our servers. Vibe music features depend on licences and remote switches and may include licensed tracks or embedded YouTube playback. Read our Privacy Policy for full details.
               </p>
             </section>
 
@@ -328,7 +329,7 @@ export default function AboutApp() {
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="font-medium">Website</dt>
-                  <dd>
+                  <dd className="min-w-0 break-all text-right">
                     <a href={CHAT_WEBSITE} target="_blank" rel="noopener noreferrer"
                       className="text-amber-500 underline underline-offset-2 hover:text-amber-400">
                       {CHAT_WEBSITE}
@@ -346,7 +347,7 @@ export default function AboutApp() {
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="font-medium">Support Email</dt>
-                  <dd className="min-w-0 truncate">
+                  <dd className="min-w-0 break-all text-right">
                     <a href={`mailto:${contactEmail}`}
                       className="text-amber-500 underline underline-offset-2 hover:text-amber-400">
                       {contactEmail}
@@ -358,7 +359,7 @@ export default function AboutApp() {
 
             <section className={`pt-4 border-t space-y-2 ${isLight ? 'border-slate-100' : 'border-white/[0.05]'}`}>
               <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                {chatBrandName} · Private standalone messenger · Updated 27 December 2026
+                {chatBrandName} · Private standalone messenger · Updated 31 December 2026
               </p>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[10px]">
                 <Link
@@ -371,7 +372,7 @@ export default function AboutApp() {
                   to="/privacy"
                   className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-500 hover:text-white'}`}
                 >
-                  Privacy
+                  Privacy Policy
                 </Link>
                 <Link
                   to="/support"
@@ -389,7 +390,7 @@ export default function AboutApp() {
                   to="/child-safety"
                   className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-500 hover:text-white'}`}
                 >
-                  Child Safety
+                  Child Safety &amp; Parent Help
                 </Link>
                 <Link
                   to="/account-deletion-policy"

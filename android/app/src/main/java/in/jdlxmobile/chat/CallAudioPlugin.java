@@ -46,6 +46,7 @@ public class CallAudioPlugin extends Plugin {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private Runnable pendingRouteSync;
     private boolean callActive = false;
+    private boolean callIsVideo = false;
     private boolean scoStarted = false;
     private final CallAudioRoute route = new CallAudioRoute();
     private final Runnable refreshDevices = this::refreshAudioDevices;
@@ -505,7 +506,7 @@ public class CallAudioPlugin extends Plugin {
                 // best-effort: a refusal degrades to the previous behaviour.
                 acquirePartialWakeLock();
                 String activeHeadset = detectConnectedHeadsetType();
-                CallForegroundService.start(
+                callIsVideo = CallForegroundService.start(
                     getContext(),
                     isVideo,
                     peerName,
@@ -517,7 +518,7 @@ public class CallAudioPlugin extends Plugin {
                     activeHeadset != null,
                     activeHeadset != null ? activeHeadset : "",
                     peerAvatar
-                );
+                ) && isVideo;
                 // WebView WebRTC audio startup can reset the route right after
                 // start(); re-assert once so the chosen route sticks.
                 scheduleRouteSync();
@@ -548,18 +549,36 @@ public class CallAudioPlugin extends Plugin {
                 hasHeadset = detected != null;
                 headsetType = detected != null ? detected : "";
             }
-            CallForegroundService.updateMetadata(
-                peerName,
-                isVideo,
-                isGroup,
-                muted,
-                callState,
-                connectedAtMs,
-                activeRoute,
-                hasHeadset,
-                headsetType,
-                peerAvatar
-            );
+            if (callActive && Boolean.TRUE.equals(isVideo) && !callIsVideo) {
+                // Turning the camera on during a group voice call must re-invoke
+                // startForeground with microphone|camera on Android 14+.
+                callIsVideo = CallForegroundService.start(
+                    getContext(),
+                    true,
+                    peerName,
+                    muted,
+                    callState,
+                    isGroup,
+                    connectedAtMs,
+                    activeRoute,
+                    hasHeadset,
+                    headsetType,
+                    peerAvatar
+                );
+            } else {
+                CallForegroundService.updateMetadata(
+                    peerName,
+                    isVideo,
+                    isGroup,
+                    muted,
+                    callState,
+                    connectedAtMs,
+                    activeRoute,
+                    hasHeadset,
+                    headsetType,
+                    peerAvatar
+                );
+            }
             call.resolve();
         });
     }
@@ -601,6 +620,7 @@ public class CallAudioPlugin extends Plugin {
         cancelPendingRouteSync();
         mainHandler.removeCallbacks(refreshDevices);
         callActive = false;
+        callIsVideo = false;
         route.start(false, ROUTE_LOUD, false, null);
         releaseProximityLock();
         releasePartialWakeLock();

@@ -52,7 +52,6 @@ import {
   getRotatedMediaSize,
 } from '../utils/imageViewerHelpers'
 import { protectedMediaProps } from '../utils/screenProtection'
-import RetryableChatImage from './RetryableChatImage'
 import { EncryptedMediaImage } from './EncryptedMedia'
 
 function formatViewerTimestamp(isoString) {

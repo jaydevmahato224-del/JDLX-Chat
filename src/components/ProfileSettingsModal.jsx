@@ -1896,11 +1896,11 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                 <div className="flex items-center gap-2 mb-1">
                   <Lock className="w-4 h-4 text-amber-500 shrink-0" />
                   <span className="font-black text-xs uppercase tracking-wider text-amber-500">
-                    End-to-End Encrypted Text Active
+                    Chat encryption
                   </span>
                 </div>
                 <p className={`text-[11px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
-                  Your text messages are encrypted on this device via WebCrypto ECDH P-256 and AES-256-GCM. Photos, voice notes, videos and files are uploaded to the chat server and are not end-to-end encrypted yet.
+                  Direct chats using device keys protect text end to end and can encrypt photos and videos before upload. Groups and older chats can use a server-provided key. Voice notes and other documents may be readable on the server.
                 </p>
               </div>
 

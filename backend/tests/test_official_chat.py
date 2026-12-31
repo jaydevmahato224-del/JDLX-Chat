@@ -1264,6 +1264,16 @@ def test_block_and_report_controls(client, db):
     assert report_row['reason'] == 'spam'
     assert report_row['room_id'] == room_id
 
+    safety = client.post('/api/chat/reports', headers=auth_a, json={
+        'reported_user_id': bob['user']['id'], 'room_id': room_id,
+        'reason': 'other', 'details': '[CHILD SAFETY] [Message #123]'
+    })
+    assert safety.status_code == 200
+    assert db.execute(
+        "SELECT reason FROM chat_reports WHERE id = ?",
+        (safety.get_json()['data']['report_id'],)
+    ).fetchone()['reason'] == 'child_safety'
+
     # 2. Block: stops messages in BOTH directions + direct chat + requests
     assert client.post(
         f"/api/chat/users/{bob['user']['id']}/block", headers=auth_a

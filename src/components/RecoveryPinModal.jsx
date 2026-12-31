@@ -348,7 +348,7 @@ export default function RecoveryPinModal({ initialMode = null } = {}) {
             <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
               {requiresCurrentPin
                 ? "Your Recovery PIN is already set. Enter your current PIN below to change it. The PIN never leaves your device and cannot be recovered if forgotten."
-                : "Your messages stay end-to-end encrypted. Set a Recovery PIN so you can restore this account's chats on a new device. The PIN is never sent to the server and cannot be recovered if you forget it."}
+                : "A Recovery PIN lets you restore your encryption key on a new device. It cannot restore messages stored only on this device. The PIN is never sent to the server and cannot be recovered if you forget it."}
             </p>
             {requiresCurrentPin && (
               <input

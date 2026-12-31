@@ -82,3 +82,13 @@ test('scrub helpers and capture entry points never throw on garbage input', () =
 test('flushPendingNativeCrashes is a safe no-op without a configured DSN', async () => {
   assert.equal(await flushPendingNativeCrashes(), 0)
 })
+
+test('crash diagnostics discard navigation trails and nested payloads', () => {
+  const event = scrubSentryEvent({
+    breadcrumbs: [{ message: 'private input' }],
+    extra: { details: { body: 'private input' }, status: 404 },
+  })
+  assert.equal(event.breadcrumbs, undefined)
+  assert.deepEqual(event.extra, { status: 404 })
+  assert.equal(scrubSentryEvent(Object.freeze({ user: {} })), null)
+})

@@ -158,7 +158,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
 
   const hasGroupSession = Boolean(session)
   const groupSessionName = session?.groupName || 'Group call'
-  const groupSessionIsVideo = session?.callType === 'video'
+  const groupSessionIsVideo = session?.callType === 'video' || Boolean(isVideoOn)
   const groupSessionStartedAt = session?.startedAt || 0
   const groupSessionRoomId = session?.roomId || null
   const groupConvAvatar = useChatStore((s) => {

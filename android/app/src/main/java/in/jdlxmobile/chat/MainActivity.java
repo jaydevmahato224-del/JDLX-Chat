@@ -246,6 +246,19 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    void dismissCallPipIfActive() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (CallBridgePlugin.shouldDismissCallPipOnEnd(
+                true,
+                CallBridgePlugin.isPipCallActive(),
+                isInPictureInPictureMode(),
+                inVibePip)) {
+            moveTaskToBack(true);
+        }
+    }
+
     // Android 12+ enters automatically via the params above.
     @Override
     public void onUserLeaveHint() {

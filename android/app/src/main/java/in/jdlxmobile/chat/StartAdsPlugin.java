@@ -142,16 +142,14 @@ public class StartAdsPlugin extends Plugin {
         activity.runOnUiThread(() -> {
             try {
                 Context ctx = activity.getApplicationContext();
-                // CCPA: this audience is outside California scope by default,
-                // so report "no sale restriction applies" (IAB string 1---).
-                // We never sell personal data; this only stops the SDK from
-                // assuming an opt-out/share state we have not communicated.
+                // Never assert a region or consent state on the user's behalf.
+                // Clear the legacy hard-coded value on upgrades only.
                 try {
-                    StartAppSDK.getExtras(ctx).edit()
-                        .putString("IABUSPrivacy_String", "1---")
-                        .apply();
+                    if ("1---".equals(StartAppSDK.getExtras(ctx).getString("IABUSPrivacy_String", null))) {
+                        StartAppSDK.getExtras(ctx).edit().remove("IABUSPrivacy_String").apply();
+                    }
                 } catch (Exception ignored) {
-                    /* extras are best-effort */
+                    /* SDK preferences may be unavailable before init. */
                 }
                 StartAppSDK.initParams(ctx, STARTIO_APP_ID)
                     .setReturnAdsEnabled(false)

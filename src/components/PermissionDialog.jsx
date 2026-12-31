@@ -79,7 +79,7 @@ export default function PermissionDialog({ request, isLight }) {
     setSettingsFailed(!opened)
   }
 
-  const Icon = title && !request.denied ? ImageDown : ShieldAlert
+  const Icon = title && !request.denied && !request.disclosure ? ImageDown : ShieldAlert
   const button = 'w-full min-h-11 px-4 rounded-2xl text-sm font-bold cursor-pointer active:scale-[.98]'
   const secondary = isLight ? 'bg-slate-100 hover:bg-slate-200' : 'bg-white/10 hover:bg-white/15'
   return createPortal(
@@ -107,7 +107,7 @@ export default function PermissionDialog({ request, isLight }) {
       {settingsFailed && <p role="alert" className="mb-3 text-sm">Open Settings → Apps → JDLX Chat to change access.</p>}
       <div className="space-y-2">
         <button type="button" onClick={() => finish('allow')} className={`${button} bg-[#facc15] hover:bg-amber-300 text-[#171204]`}>{primary || 'Allow'}</button>
-        {native && <button type="button" onClick={openSettings} className={`${button} ${secondary}`}>Open settings</button>}
+        {native && !request.disclosure && <button type="button" onClick={openSettings} className={`${button} ${secondary}`}>Open settings</button>}
         {download && <button type="button" onClick={() => finish('download')} className={`${button} ${secondary}`}>Download instead</button>}
         {audioOnly && <button type="button" onClick={() => finish('audio')} className={`${button} ${secondary}`}>Continue with audio only</button>}
         <button type="button" onClick={() => finish('cancel')} className={button}>Cancel</button>

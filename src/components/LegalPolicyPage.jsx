@@ -234,6 +234,15 @@ export default function LegalPolicyPage({
               }`}
             >
               <LegalContent text={policyContent} isLight={isLight} />
+              {brandingField === 'official_chat_privacy_text' && (
+                <div className="flex flex-wrap gap-4 text-xs font-semibold underline underline-offset-4">
+                  <Link to="/delete-account">Delete your account</Link>
+                  <Link to="/account-deletion-policy">Data retention</Link>
+                  <a href="https://www.start.io/policy/privacy-policy/" target="_blank" rel="noopener noreferrer">
+                    Start.io privacy policy
+                  </a>
+                </div>
+              )}
             </div>
           )}
 

@@ -3,7 +3,6 @@ import {
   ArrowRight,
   BellRing,
   Cake,
-  Calendar,
   Check,
   Clock,
   Copy,

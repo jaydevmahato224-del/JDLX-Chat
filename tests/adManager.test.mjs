@@ -4,7 +4,7 @@ import test from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 import { monetagHeadTags, parseSponsoredLink } from '../src/utils/websiteAds.js'
 
-async function setupAds(t, { native = true, origin, link, inpage = false } = {}) {
+async function setupAds(t, { native = true, origin, link, inpage = false, play = false } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
   const windowEvents = new EventTarget()
   globalThis.window = Object.assign(windowEvents, {
@@ -38,6 +38,7 @@ async function setupAds(t, { native = true, origin, link, inpage = false } = {})
   const hooks = registerHooks({
     resolve(name, context, next) {
       const sources = {
+        './androidDistribution.js': `export const IS_PLAY_BUILD = ${play}`,
         '@capacitor/core': `export const Capacitor = {isNativePlatform: () => ${native}}; export const registerPlugin = () => globalThis.testAds`,
         '../config.js': `export const API_BASE_URL = "/api"; export const isCapacitorNative = () => ${native}`,
       }
@@ -412,4 +413,50 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
   t.mock.timers.tick(900_000)
   await flush()
   assert.deepEqual([calls.length, fetchConfig.mock.callCount()], beforeLeaving)
+})
+
+test('Play requires an explicit choice before SDK startup, respects refusal and can revoke after fill', async t => {
+  const { ads, calls, inventory } = await setupAds(t, { play: true })
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const saved = new Map()
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k),
+  } })
+  t.after(() => {
+    if (old) Object.defineProperty(globalThis, 'localStorage', old)
+    else delete globalThis.localStorage
+  })
+  const init = t.mock.method(globalThis.testAds, 'initialize')
+  inventory.fillBanner = true
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: { ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: true },
+  }))
+  const list = { placement: 'chat_list', eligible: true, formats: { banner: true, native: true } }
+  ads.setAdsRoute('/chat')
+  ads.setAdsContext(list)
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'consent')
+  const resume = ads.pauseAdsForDialog()
+  assert.equal(ads.getAdsSnapshot().spacerPx, 0)
+  resume()
+  await flush()
+  ads.setAdsOptOut(true)
+  ads.allowPlayAds()
+  await flush()
+  assert.equal(ads.playAdsChoice(), 'off')
+  assert.equal(ads.getAdsSnapshot().visibleFormat, null)
+  assert.equal(init.mock.callCount(), 0)
+  ads.setAdsOptOut(false)
+  await flush()
+  assert.equal(ads.playAdsChoice(), 'ask')
+  assert.deepEqual(calls, [])
+  ads.allowPlayAds()
+  await flush()
+  assert.equal(init.mock.callCount(), 1)
+  assert.equal(ads.playAdsChoice(), 'on')
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'banner')
+  ads.setAdsOptOut(true)
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, null)
+  assert.deepEqual(calls, ['native', 'banner', 'hide'])
 })

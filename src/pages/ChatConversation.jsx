@@ -10,7 +10,7 @@ import { groupMention, insertMention, searchGroupPeople } from '../utils/groupTo
 import { withRoomNotices } from '../utils/roomNotices'
 import { lazy, Suspense, useState, useEffect, useEffectEvent, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { useNavigate, Link } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { 
   ArrowLeft, 
@@ -30,7 +30,6 @@ import {
   Sparkles,
   Search,
   User,
-  AtSign,
   Sun,
   Moon,
   Monitor,
@@ -44,7 +43,6 @@ import {
   Copy,
   Clock,
   MessageCircle,  MessageSquare, 
-  ArrowRight,
   Ban,
   Flag,
   Mic,
@@ -55,8 +53,6 @@ import {
   Pause,
   Download,
   ExternalLink,
-  ZoomIn,
-  ZoomOut,
   Maximize2,
   Minimize2,
   Trash2,
@@ -78,13 +74,10 @@ import {
   RotateCw,
   Pin,
   Edit3,
-  Key,
   Volume2,
   VolumeX,
   Settings,
   Sliders,
-  Database,
-  Upload,
   Plus,
   QrCode,
   Timer,
@@ -155,7 +148,6 @@ import {
   decryptMessageForRoom,
   exportRoomAesKeyBytes,
   fingerprintPublicKey,
-  getRoomSecretFromConv,
   isLegacyV1Room,
   resolveRoomEncryptionState,
 } from '../utils/chatCrypto'
@@ -185,6 +177,8 @@ import {
   isWebContactPickerSupported,
   pickWebContacts
 } from '../utils/contacts'
+import { IS_PLAY_BUILD } from '../utils/androidDistribution'
+import { contactSyncEnabled, setContactSyncEnabled } from '../utils/contactSyncConsent'
 import PermissionDialog from '../components/PermissionDialog'
 import { askForAccess, usePermissionPrompt } from '../utils/permissionRecovery'
 import {
@@ -255,7 +249,6 @@ import { useDialogA11y } from '../hooks/useDialogA11y'
 import {
   backdropMotionClass,
   drawerMotionClass,
-  modalMotionClass,
   popoverMotionClass,
   sheetModalMotionClass,
   useAnimatedPresence
@@ -268,7 +261,6 @@ import {
   isScreenSecurityEnabled, 
 
   isStealthModeEnabled,
-  setStealthModeEnabled,
   toggleStealthMode,
   isQuitModeEnabled,
   setQuitModeEnabled,
@@ -356,7 +348,6 @@ import ChatMessageList from '../components/ChatMessageList'
 import TeamUpdatesChat, { TeamAvatar } from '../components/TeamUpdatesChat'
 import SwipeableConversationRow, { SheetGrabHandle } from '../components/SwipeableConversationRow'
 import ImageLightboxModal from '../components/ImageLightboxModal'
-import RetryableChatImage from '../components/RetryableChatImage'
 import StarredMessagesModal from '../components/StarredMessagesModal'
 import PushOptInBanner from '../components/PushOptInBanner'
 import NotificationsCenterDrawer from '../components/NotificationsCenterDrawer'
@@ -381,7 +372,6 @@ import { useWallpaperPhoto } from '../hooks/useWallpaperPhoto'
 import { wallpaperKey } from '../utils/chatWallpaper'
 import { splitTextWithUrls } from '../utils/privacyShield'
 import { CHAT_BADGE_REFRESH_MS, refreshChatFeatures } from '../utils/chatFeatureRefresh'
-import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 import {
   ATTACHMENT_PLACEHOLDER_CAPTIONS,
   CHAT_WALLPAPER_PRESETS,
@@ -390,7 +380,6 @@ import {
   MUTE_DURATIONS,
   QUICK_EMOJI_CATEGORIES,
   findChatSearchMatches,
-  formatMessageDateDivider,
   formatMessageTime,
   formatSafetyFingerprint,
   formatTime,
@@ -552,9 +541,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     closeCallHistory,
     fetchRoomCalls,
     roomCalls,
-    answerCall,
     handleCallDeepLink,
-    endCall,
     startCallWatcher,
     stopCallWatcher,
     friends,
@@ -570,6 +557,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     contactSuggestions,
     unregisteredContacts,
     contactsPermission,
+    contactsSyncedCount,
     contactsSyncing,
     fetchContactSuggestions,
     syncDeviceContacts,
@@ -591,7 +579,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     markAllNotificationsRead,
     deleteNotification,
     sendBroadcastNotice,
-    fetchBroadcastHistory,
     broadcastHistory,
     clearChatHistory, 
     chatLogout,
@@ -674,14 +661,14 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   // IncomingCallModal read those fields themselves.
   } = useChatStore(useShallow((state) => {
     const {
-      callTimerSeconds,
-      callIsMuted,
-      callIsSpeakerOn,
-      callSpeakerMode,
-      callHeadsetInfo,
-      callIsCameraOff,
-      callCameraFacing,
-      callIsMinimized,
+      callTimerSeconds: _callTimerSeconds,
+      callIsMuted: _callIsMuted,
+      callIsSpeakerOn: _callIsSpeakerOn,
+      callSpeakerMode: _callSpeakerMode,
+      callHeadsetInfo: _callHeadsetInfo,
+      callIsCameraOff: _callIsCameraOff,
+      callCameraFacing: _callCameraFacing,
+      callIsMinimized: _callIsMinimized,
       ...rest
     } = state
     return rest
@@ -734,7 +721,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     activeConversation?.blocked_by_me || activeConversation?.blocked_me
   )
   const activeConvIsLegacyOrGroup = isLegacyV1Room(activeConversation)
-  const activeConvSecret = getRoomSecretFromConv(activeConversation)
   const e2eeSendBlock = useMemo(() => {
     if (!activeConversation) return null
     const policy = resolveRoomEncryptionState(
@@ -1055,7 +1041,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (!conv) return ''
     const keys = getContactKeys(conv)
     return keys[0] || String(conv.id || '')
-  }, [getContactKeys])
+  }, [])
 
   const nicknameContacts = useMemo(
     () => [...friends, ...conversations, activeConversation],
@@ -1201,7 +1187,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       if (note !== undefined && note !== null && String(note).trim()) return note
     }
     return ''
-  }, [contactCustomData, getContactKeys])
+  }, [contactCustomData])
 
   const saveContactCustomData = useCallback((conv, updates) => {
     const editingNickname = typeof updates.nickname === 'string'
@@ -1363,7 +1349,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       if (wp) return wp
     }
     return 'default'
-  }, [contactCustomData, getContactKeys])
+  }, [contactCustomData])
 
   const setContactWallpaper = useCallback(async (conv, wallpaperId, photo) => {
     if (!conv || !sameId(conv.id, activeRoomId)) return false
@@ -1647,7 +1633,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       }
     }
     return 'off'
-  }, [disappearingSettings, getContactKeys, activeConversation, activeRoomId])
+  }, [disappearingSettings, activeConversation, activeRoomId])
 
   // Baseline resolver: mirrors getDisappearingMode's key precedence and returns
   // when the mode was enabled for this contact (0 = unknown / legacy setting).
@@ -1677,7 +1663,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       }
     }
     return 0
-  }, [disappearingBaselines, getContactKeys, activeConversation, activeRoomId])
+  }, [disappearingBaselines, activeConversation, activeRoomId])
 
   const currentDisappearingMode = useMemo(() => {
     if (activeConversation) return getDisappearingMode(activeConversation)
@@ -1761,7 +1747,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       addNotice(activeRoomId, mode === 'off' ? 'You turned off auto-delete' : 'You changed auto-delete to ' + (opt?.label || mode))
     }
     toast.success(`Auto-delete for ${targetName}: ${opt ? opt.label : mode}`)
-  }, [activeConversation, activeRoomId, chatUser?.id, getContactKeys, getContactDisplayName, addNotice])
+  }, [activeConversation, activeRoomId, chatUser?.id, getContactDisplayName, addNotice])
 
   // Friends Bar Custom Settings & Sorting State
   const [friendsSortMode, setFriendsSortMode] = useState('online')
@@ -1997,7 +1983,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }, 1500)
 
     return () => clearInterval(interval)
-  }, [activeRoomId, currentDisappearingMode, currentDisappearingBaseline, messages, chatUser?.id, chatUser?.username, deleteMessage, activeConversation, getContactKeys])
+  }, [activeRoomId, currentDisappearingMode, currentDisappearingBaseline, messages, chatUser?.id, chatUser?.username, deleteMessage, activeConversation])
 
   // Instant auto-delete (after viewing): messages stay visible for the
   // whole viewing session; when the room is left (switch chat or mobile
@@ -3122,6 +3108,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   const [showMenu, setShowMenu] = useState(false)
   const [showReportModal, setShowReportModal] = useState(false)
+  const [reportTarget, setReportTarget] = useState(null)
+  const [reportSending, setReportSending] = useState(false)
   const [reportReason, setReportReason] = useState('spam')
   const [reportDetails, setReportDetails] = useState('')
   // Messenger actions: reply/quote, edit and floating per-message action menu (WhatsApp style)
@@ -4243,7 +4231,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
   }, [fetchConversations, fetchFriendsAndRequests, fetchNotifications])
 
-  const [uploadingImage, setUploadingImage] = useState(false)
+  const [uploadingImage] = useState(false)
   const [isRecording, setIsRecording] = useState(false)
   const [isVoiceLocked, setIsVoiceLocked] = useState(false)
   const [voiceSlideX, setVoiceSlideX] = useState(0)
@@ -5628,7 +5616,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   // user's chats, so a call rings even when its conversation (or no
   // conversation at all) is open. Pauses itself while a call is in progress.
   useEffect(() => {
-    if (!chatUser) {
+    if (!chatUser?.id) {
       stopCallWatcher()
       return undefined
     }
@@ -5874,7 +5862,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   // gate, and opt-out are enforced centrally in adManager/ads-config.
   const adsSnapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   const modalBlockingSheetOpen = Boolean(
-    socialOpen || showProfileDrawer || permissionRequest
+    socialOpen || showProfileDrawer || permissionRequest || showReportModal
     || Boolean(incomingShare)
     || (appLockEnabled && !appLockUnlocked)
     || appLockPinModalMode
@@ -6575,7 +6563,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   // 5. Select a conversation thread
   // Device-audio picker used from the music menu ("Send from device").
   // On the web/PWA the browser file picker needs no permission and opens
-  // directly. In the Android APK the system SAF picker grants per-file
+  // directly, as does Google Play. In the direct Android APK the system SAF picker grants per-file
   // access without a broad media permission, but we still request the
   // media-audio runtime permission first where the platform supports it so
   // OEM pickers that query MediaStore directly can see device audio; the
@@ -6584,7 +6572,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const handleDeviceAudioPick = useCallback(async () => {
     closeMusic()
     setShowAttachmentTray(false)
-    if (isCapacitorNative()) {
+    if (isCapacitorNative() && !IS_PLAY_BUILD) {
       try {
         await requestSingleAppPermission('mediaAudio')
       } catch {
@@ -6740,19 +6728,31 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   // 6. Send message in active room
 
-  const submitReport = async () => {
-    const targetId = activeConversation?.other_user?.id
-    if (!targetId) return
-    const ok = await reportUser({
-      userId: targetId,
-      roomId: activeRoomId,
-      reason: reportReason,
-      details: reportDetails
-    })
-    setShowReportModal(false)
+  const openReport = (userId, messageId = null) => {
+    if (!userId || !activeRoomId || reportSending) return
+    setReportTarget({ userId, roomId: activeRoomId, messageId, reporter: chatUser?.id })
+    setReportReason('spam')
     setReportDetails('')
-    if (ok) toast.success('Report submitted. Our team will review it.')
-    else toast.error('Could not submit report')
+    setShowReportModal(true)
+  }
+
+  const submitReport = async () => {
+    if (reportSending || !reportTarget || !sameId(reportTarget.reporter, chatUser?.id)) return
+    const { userId, roomId, messageId } = reportTarget
+    setReportSending(true)
+    try {
+      const ok = await reportUser({ userId, roomId, messageId, reason: reportReason, details: reportDetails })
+      if (!isConversationMountedRef.current || !sameId(useChatStore.getState().chatUser?.id, reportTarget.reporter)) return
+      if (!ok) {
+        toast.error('Could not submit report. Please try again or contact Support.')
+        return
+      }
+      setShowReportModal(false)
+      setReportDetails('')
+      toast.success('Report submitted. Our team will review it.')
+    } finally {
+      setReportSending(false)
+    }
   }
 
   const handleSendMessage = async (e) => {
@@ -7311,7 +7311,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         }
       })()
     })
-  }, [API_BASE_URL, chatToken, activeConversation, sendRoomMessage, scrollToBottom, updateMessageUploadState])
+  }, [chatToken, activeConversation, sendRoomMessage, scrollToBottom, updateMessageUploadState])
 
   const uploadChatMedia = useCallback((file, kind, customCaption = null, targetRoomId = null, sendOptions = {}) => {
     const roomId = targetRoomId || activeRoomId
@@ -7371,7 +7371,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     scrollToBottom(true)
     uploadSingleMediaWithProgress(optimisticMsg)
     return true
-  }, [activeRoomId, activeConversation, chatUser, addOptimisticMediaMessage, scrollToBottom, uploadSingleMediaWithProgress])
+  }, [activeRoomId, activeConversation, chatUser, addOptimisticMediaMessage, scrollToBottom, uploadSingleMediaWithProgress, openRecoverySetup])
 
   const handleRetryUpload = useCallback((msg) => {
     if (!msg || !msg._rawFile) {
@@ -8073,6 +8073,10 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       mobileViewRef.current === 'chat' &&
       typeof window !== 'undefined' &&
       window.innerWidth < 768
+    const selectionStillOpen = () => isConversationMountedRef.current
+      && String(targetRoomId) === String(activeRoomIdRef.current || '')
+      && startEpoch === imageSendEpochRef.current
+      && (!wasMobileChat || mobileViewRef.current === 'chat')
     const imageFiles = []
     const mediaFiles = []
     const rejected = []
@@ -8080,9 +8084,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     const oversizedVideos = []
 
     for (const file of list) {
-      if (!isConversationMountedRef.current || String(targetRoomId) !== String(activeRoomIdRef.current || '')) {
-        return
-      }
+      if (!selectionStillOpen()) return
       const check = await validateChatUploadFile(file)
       if (!check.ok) {
         if (check.oversized && check.kind === 'image') {
@@ -8104,14 +8106,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       }
     }
 
-    if (
-      !isConversationMountedRef.current ||
-      String(targetRoomId) !== String(activeRoomIdRef.current || '') ||
-      startEpoch !== imageSendEpochRef.current ||
-      (wasMobileChat && mobileViewRef.current !== 'chat')
-    ) {
-      return
-    }
+    if (!selectionStillOpen()) return
 
     if (oversizedImages.length) {
       toast(
@@ -8149,13 +8144,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         )
       } else {
         const compressToastId = toast.loading('Compressing your video… 0%')
+        let compressedCount = 0
         for (const { file } of toCompress) {
-          if (
-            !isConversationMountedRef.current ||
-            String(targetRoomId) !== String(activeRoomIdRef.current || '') ||
-            startEpoch !== imageSendEpochRef.current ||
-            (wasMobileChat && mobileViewRef.current !== 'chat')
-          ) {
+          if (!selectionStillOpen()) {
             toast.dismiss(compressToastId)
             return
           }
@@ -8169,6 +8160,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             })
             const recheck = await validateChatUploadFile(compressed)
             if (recheck.ok) {
+              compressedCount++
               mediaFiles.push({ file: compressed, kind: 'video' })
             } else {
               toast.error(
@@ -8183,10 +8175,12 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             )
           }
         }
-        toast.success('Video compressed — sending now.', { id: compressToastId })
+        if (compressedCount && selectionStillOpen()) toast.success('Video compressed.', { id: compressToastId })
+        else toast.dismiss(compressToastId)
       }
     }
 
+    if (!selectionStillOpen()) return
     if (!imageFiles.length && !mediaFiles.length) {
       if (rejected.length && !oversizedVideos.length) toast.error(rejected[0])
       return
@@ -8232,6 +8226,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
 
     for (let i = 0; i < mediaFiles.length; i += 1) {
+      if (!isConversationMountedRef.current || !sameId(activeRoomIdRef.current, targetRoomId)) return
       const { file, kind } = mediaFiles[i]
       const caption = !imageFiles.length && i === 0 && initialCaption ? String(initialCaption) : null
       await uploadChatMedia(file, kind, caption, targetRoomId, { viewOnce: false })
@@ -8311,14 +8306,20 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
   }
 
+  // Keep window drop/paste listeners stable while typing. Rebinding drag
+  // handlers on each render also reset the drag depth and hid the drop zone.
+  const latestMediaSelection = useRef(processSelectedMediaFiles)
+  useLayoutEffect(() => { latestMediaSelection.current = processSelectedMediaFiles })
+  const processCurrentSelection = useCallback(files => latestMediaSelection.current(files), [])
+
   const handlePaste = useCallback(async (e) => {
     if (!activeRoomId || isComposerSendDisabled || uploadingImage || imageSendModal) return
     const pastedFiles = extractPastedFiles(e.clipboardData)
     if (!pastedFiles.length) return
     e.preventDefault()
     e.stopPropagation()
-    await processSelectedMediaFiles(pastedFiles)
-  }, [activeRoomId, isComposerSendDisabled, uploadingImage, imageSendModal, processSelectedMediaFiles])
+    await processCurrentSelection(pastedFiles)
+  }, [activeRoomId, isComposerSendDisabled, uploadingImage, imageSendModal, processCurrentSelection])
 
   // Window-level paste listener: Catch pasted files (ZIP, PDF, screenshots, etc.)
   // even when the textarea isn't focused.
@@ -8341,12 +8342,12 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       const pastedFiles = extractPastedFiles(e.clipboardData)
       if (!pastedFiles.length) return
       e.preventDefault()
-      await processSelectedMediaFiles(pastedFiles)
+      await processCurrentSelection(pastedFiles)
     }
 
     window.addEventListener('paste', handleWindowPaste)
     return () => window.removeEventListener('paste', handleWindowPaste)
-  }, [activeRoomId, isComposerSendDisabled, imageSendModal, uploadingImage, processSelectedMediaFiles])
+  }, [activeRoomId, isComposerSendDisabled, imageSendModal, uploadingImage, processCurrentSelection])
 
   // Desktop Drag & Drop: Drag files over chat window to reveal luxury dropzone
   useEffect(() => {
@@ -8389,7 +8390,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       const files = Array.from(e.dataTransfer?.files || [])
       if (!files.length) return
 
-      await processSelectedMediaFiles(files)
+      await processCurrentSelection(files)
     }
 
     window.addEventListener('dragenter', handleWindowDragEnter)
@@ -8405,7 +8406,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       window.removeEventListener('dragleave', handleWindowDragLeave)
       window.removeEventListener('drop', handleWindowDrop)
     }
-  }, [activeRoomId, isComposerSendDisabled, imageSendModal, processSelectedMediaFiles])
+  }, [activeRoomId, isComposerSendDisabled, imageSendModal, processCurrentSelection])
 
   const releaseRecordingStream = () => {
     const stream = activeRecordingStreamRef.current
@@ -9243,12 +9244,51 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (!ok) toast.error('Could not open WhatsApp')
   }
 
+  const handleClearContacts = async () => {
+    const uid = chatUser?.id
+    const isCurrent = () => isConversationMountedRef.current && useChatStore.getState().chatUser?.id === uid
+    const choice = await askForAccess('contacts', {
+      title: 'Remove synced contacts?',
+      detail: 'Stop automatic sync on this device and remove the phonebook list stored in your JDLX Chat account. Your phone contacts and friends stay unchanged. Other devices with sync on can upload their contacts again.',
+      primary: 'Stop sync and remove', disclosure: true, isCurrent,
+    })
+    if (choice !== 'allow' || !isCurrent()) return
+    if (contactSyncEnabled(uid) && !setContactSyncEnabled(uid, false)) {
+      toast.error('Cannot change sync settings. Turn off Contacts in Android settings.')
+      return
+    }
+    const result = await syncDeviceContacts({ manualContacts: [] })
+    if (!isCurrent()) return
+    if (result.success) toast.success('Synced contacts removed')
+    else toast.error(result.error || 'Could not remove synced contacts. Please retry.')
+  }
+
   const handleSyncContactsAction = async ({ requestPermission = true } = {}) => {
+    const uid = chatUser?.id
+    const isCurrent = () => isConversationMountedRef.current && useChatStore.getState().chatUser?.id === uid
+    if (isCapacitorNative() && !contactSyncEnabled(uid)) {
+      const choice = await askForAccess('contacts', {
+        title: 'Sync your phone contacts?',
+        detail: 'JDLX Chat will upload and store phonebook names and numbers on its servers to find friends and suggest invitations. Sync runs when you open or return to the app. You can stop sync and remove the list here anytime. You can still search for friends without syncing.',
+        primary: 'Allow contact sync', disclosure: true, isCurrent,
+      })
+      if (choice !== 'allow' || !isCurrent()) return
+      if (!setContactSyncEnabled(uid, true)) {
+        toast.error('Unable to save your choice. Contacts were not synced.')
+        return
+      }
+    }
     if (!isCapacitorNative()) {
       if (isWebContactPickerSupported()) {
         try {
           const picked = await pickWebContacts()
-          if (!picked.length) return
+          if (!picked.length || !isCurrent()) return
+          const choice = await askForAccess('contacts', {
+            title: 'Sync selected contacts?',
+            detail: 'JDLX Chat will store the selected names and phone numbers on its servers to find friends and suggest invitations. This replaces your previously synced list.',
+            primary: 'Sync selected contacts', disclosure: true, isCurrent,
+          })
+          if (choice !== 'allow' || !isCurrent()) return
           const res = await syncDeviceContacts({ manualContacts: picked })
           if (res.success) {
             toast.success(`Synced ${picked.length} contacts — ${res.registered_count || 0} on ${chatBrandName}`)
@@ -9270,11 +9310,15 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     let res
     do {
       res = await syncDeviceContacts({ requestPermission })
+      if (!isCurrent() || res.cancelled) return
       setAppPermissions(await getAppPermissionsStatus())
       if (!res.needsPermission) break
-      if (!requestPermission || await askForAccess('contacts') !== 'allow') return
-    } while (isConversationMountedRef.current)
-    if (!isConversationMountedRef.current) return
+      if (!requestPermission || await askForAccess('contacts', { isCurrent }) !== 'allow') {
+        setContactSyncEnabled(uid, false)
+        return
+      }
+    } while (isCurrent())
+    if (!isCurrent()) return
     if (res.success) {
       toast.success(
         res.registered_count > 0
@@ -9289,6 +9333,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const handleRequestPermissionFromSettings = async (alias) => {
     setRequestingPermAlias(alias)
     try {
+      if (alias === 'contacts') return await handleSyncContactsAction()
       while (isConversationMountedRef.current) {
         const updated = await requestSingleAppPermission(alias)
         setAppPermissions(updated)
@@ -9297,9 +9342,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
           continue
         }
         toast.success('Permission granted!')
-        if (alias === 'contacts') {
-          syncDeviceContacts({ requestPermission: false }).catch(() => {})
-        } else if (alias === 'notifications' && !pushPausedByUser) {
+        if (alias === 'notifications' && !pushPausedByUser) {
           initChatNativePush({ userId: chatUser?.id })
             .then(() => syncChatPushToken({ force: true, userId: chatUser?.id }))
             .then(() => refreshPushRuntimeState())
@@ -15381,7 +15424,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                 </div>
 
                 <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 max-h-[50dvh] sm:max-h-72">
-                  {isCapacitorNative() && contactsPermission !== 'granted' ? (
+                  {(contactsSyncedCount > 0 || contactSyncEnabled(chatUser?.id)) && (
+                    <button type="button" className="ui-btn ui-btn-secondary w-full min-h-10 text-xs"
+                      onClick={handleClearContacts} disabled={contactsSyncing}>
+                      Stop sync and remove synced contacts
+                    </button>
+                  )}
+                  {isCapacitorNative() && (contactsPermission !== 'granted' || !contactSyncEnabled(chatUser?.id)) ? (
                     <div className={`p-4 rounded-2xl border text-center space-y-2.5 ${
                       isLight ? 'bg-amber-50/70 border-amber-200' : 'bg-yellow-500/[0.06] border-yellow-500/20'
                     }`}>
@@ -15390,7 +15439,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                         Find friends from your phonebook
                       </div>
                       <p className={`text-[11px] leading-snug ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
-                        Allow Contacts permission to see which friends are already on {chatBrandName} and invite others via SMS or WhatsApp.
+                        Sync phonebook names and numbers with {chatBrandName} to find friends and invite others via SMS or WhatsApp.
                       </p>
                       <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                         <button
@@ -16502,6 +16551,19 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               {/* Divider */}
               <div className={`h-px my-1 ${isLight ? 'bg-slate-100' : 'bg-white/5'}`} />
 
+              {!isUser && !isUnsentOptimistic && !actionMessage.deleted && Number(actionMessage.user_id) > 0
+                && Number(actionMessage.id) > 0 && !isTeamSystemIdentity(activeConversation) && (
+                <button type="button"
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs font-bold"
+                  onClick={() => {
+                    handleCloseActionMenu()
+                    openReport(actionMessage.user_id, actionMessage.id)
+                  }}>
+                  <Flag className="w-4 h-4 text-amber-500" />
+                  Report message
+                </button>
+              )}
+
               {/* Action 4: Delete for me / Remove unsent message (hidden once already deleted) */}
               {(isUnsentOptimistic || !actionMessage.deleted) && (
               <button
@@ -16729,7 +16791,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             ref={reportDialogRef}
             role="dialog"
             aria-modal="true"
-            aria-label="Report user"
+            aria-label={reportTarget?.messageId ? 'Report message' : 'Report user'}
             tabIndex={-1}
             className={`w-full max-w-sm max-h-[90dvh] overflow-y-auto overscroll-contain rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b p-5 sm:p-6 space-y-4 ${sheetModalMotionClass(reportModalPresence.isClosing, 'sm')} pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${
               isLight ? 'bg-white border-slate-200' : 'bg-[#121214] border-white/[0.07]'
@@ -16739,7 +16801,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
             <div className="flex items-center justify-between">
               <h3 className={`text-sm font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                Report @{activeConversation?.contact_username || 'user'}
+                {reportTarget?.messageId ? 'Report message' : 'Report contact'}
               </h3>
               <button
                 type="button"
@@ -16766,6 +16828,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               }`}
             >
               <option value="spam">Spam</option>
+              <option value="child_safety">Child safety or exploitation</option>
               <option value="harassment">Harassment / abuse</option>
               <option value="scam">Scam / fraud</option>
               <option value="impersonation">Impersonation</option>
@@ -16776,7 +16839,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               value={reportDetails}
               onChange={(e) => setReportDetails(e.target.value)}
               rows={3}
-              maxLength={2000}
+              maxLength={1900}
               placeholder="What happened? (optional)"
               className={`w-full px-3 py-2.5 rounded-xl border text-xs font-medium resize-none ${
                 isLight
@@ -16786,13 +16849,16 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             />
 
             <button type="button"
+              disabled={reportSending}
               onClick={submitReport}
               className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-xs font-black active:scale-95 transition-all"
             >
-              Submit report
+              {reportSending ? 'Submitting…' : 'Submit report'}
             </button>
             <p className={`text-[10px] text-center ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-              Reports are reviewed by the JDLX team. Blocking works instantly.
+              Our team receives the account and chat references, reason and details you enter.
+              {reportTarget?.messageId && ' We include the message reference without copying the message or attachment.'}
+              {reportReason === 'child_safety' && ' Never save, forward or attach abuse material. For immediate danger contact local emergency services.'}
             </p>
           </div>
         </div>
@@ -19210,7 +19276,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     onClick={() => {
                       triggerHaptic('light')
                       setShowContactInfoModal(false)
-                      setShowReportModal(true)
+                      openReport(activeConversation.other_user.id)
                     }}
                     className={`w-full px-4 py-3 text-left text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
                       isLight ? 'hover:bg-amber-50 text-amber-700' : 'hover:bg-amber-950/20 text-amber-400'

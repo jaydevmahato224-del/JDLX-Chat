@@ -86,6 +86,15 @@ public class CallBridgePlugin extends Plugin {
         return active && isVideo;
     }
 
+    static boolean shouldDismissCallPipOnEnd(
+        boolean wasActive,
+        boolean nextActive,
+        boolean inPip,
+        boolean inVibePip
+    ) {
+        return wasActive && !nextActive && inPip && !inVibePip;
+    }
+
     static boolean shouldPauseVibeForAction(String action) {
         return Intent.ACTION_SCREEN_OFF.equals(action);
     }
@@ -203,14 +212,22 @@ public class CallBridgePlugin extends Plugin {
      */
     @PluginMethod
     public void syncCallPip(PluginCall call) {
+        boolean wasActive = pipCallActive;
         boolean requestedActive = Boolean.TRUE.equals(call.getBoolean("active", false));
         pipIsVideo = Boolean.TRUE.equals(call.getBoolean("isVideo", false));
         pipMuted = Boolean.TRUE.equals(call.getBoolean("muted", false));
-        pipCallActive = shouldArmSystemPip(requestedActive, pipIsVideo);
+        boolean nextActive = shouldArmSystemPip(requestedActive, pipIsVideo);
+        pipCallActive = nextActive;
         Activity activity = getActivity();
         if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             activity.runOnUiThread(() -> {
-                if (activity instanceof MainActivity) ((MainActivity) activity).refreshPipParams();
+                if (activity instanceof MainActivity) {
+                    MainActivity main = (MainActivity) activity;
+                    main.refreshPipParams();
+                    if (wasActive && !nextActive) {
+                        main.dismissCallPipIfActive();
+                    }
+                }
             });
         }
         call.resolve();

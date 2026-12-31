@@ -4,7 +4,7 @@ import LegalDocumentPage from '../components/LegalDocumentPage'
 import { useChatStore } from '../store/useChatStore'
 import { CHAT_WEBSITE, DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
-const DEFAULT_OFFICER = `Grievance Officer for JDLX Chat | ${DEFAULT_SUPPORT_EMAIL} | ${CHAT_WEBSITE}`
+const DEFAULT_OFFICER = `Jaydev | Grievance Officer for JDLX Chat | ${DEFAULT_SUPPORT_EMAIL} | ${CHAT_WEBSITE}`
 const GRIEVANCE_EXTRA_KEYS = ['official_chat_grievance_officer']
 
 const DEFAULT_GRIEVANCE = `# Grievance Redressal Policy
@@ -13,26 +13,27 @@ const DEFAULT_GRIEVANCE = `# Grievance Redressal Policy
 JDLX Chat is committed to addressing user complaints and grievances promptly, fairly, and transparently. This policy explains how to raise a complaint and the timelines that apply.
 
 ## 2. How to File a Grievance
-- In the app: use Report on any profile or message, or Block the user. Reports reach our moderation team immediately.
-- By email: write to ${DEFAULT_SUPPORT_EMAIL} with your username, a description of the issue, and any screenshots or message references.
+- In the app: use Report Contact in a direct chat or Report message on a received message. Blocking a contact does not file a report.
+- By email: write to ${DEFAULT_SUPPORT_EMAIL} with your username, a description of the issue, and any relevant message references. Never attach child abuse material or share passwords or sign-in codes.
 - Through the website: visit the Help & Support page (/support) to submit and track a complaint, or the Delete Account page for account and data requests.
 Please include enough detail for us to identify the issue (your username, the other user's username if relevant, and the date/time).
 
 ## 3. Grievance Officer
-A Grievance Officer is appointed as required by the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Rules, 2021. Officer details are shown below this policy. You may contact the Grievance Officer directly for complaints that are not resolved through normal support.
+Use the grievance contact below for complaints about JDLX Chat. You may contact the Grievance Officer directly for complaints that are not resolved through normal support.
 
 ## 4. Acknowledgement and Resolution Timelines
-- Every complaint is acknowledged within 24 hours of receipt.
-- Every complaint is resolved within 15 days of receipt.
-- Complaints involving content that is unlawful or prohibited under applicable law are actioned on an expedited basis, in line with directions from courts or competent authorities.
+Under India’s IT Rules, 2021, as amended, the following deadlines apply where the relevant rule covers a complaint.
+- Acknowledge complaints within 24 hours and resolve general grievances within 7 days of receipt.
+- Resolve qualifying removal requests under Rule 3(2)(a)(i) within 36 hours.
+- For complaints from affected people or their representatives involving intimate images or impersonation covered by Rule 3(2)(b), take reasonable and practicable steps to remove or disable access within 2 hours.
 
 ## 5. Escalation
-If you are not satisfied with the resolution, reply to the resolution email with "ESCALATION" in the subject. Escalated complaints are reviewed by a senior member of the JDLX Chat team.
+If you are not satisfied with the resolution, reply to the resolution email with "ESCALATION" in the subject. Where applicable, you can also appeal to a Grievance Appellate Committee under Rule 3A.
 
 ## 6. Information Technology Rules Compliance
-JDLX Chat operates as an intermediary under Section 2(1)(w) of the Information Technology Act, 2000, and complies with the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Rules, 2021, including:
+Applicable intermediary duties under India’s IT Rules include the following.
 - Publishing the name and contact details of the Grievance Officer.
-- Acknowledging complaints within 24 hours and disposing of them within 15 days.
+- Following the complaint deadlines in section 4.
 - Removing or disabling access to unlawful content upon receiving a court order or a direction from a competent government authority.
 - Prohibiting content that is unlawful, harmful, or prohibited under the rules, including child sexual abuse material and content that threatens the sovereignty, integrity, or security of India.
 - Cooperating with law enforcement agencies and maintaining records as required by applicable law.
@@ -67,7 +68,7 @@ function OfficerCard({ officer, isLight }) {
         ))}
       </div>
       <p className={`mt-2 text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-        Complaints are acknowledged within 24 hours and resolved within 15 days as per the IT Rules, 2021.
+        General grievance deadlines are 24 hours for acknowledgment and 7 days for resolution. See section 4 for urgent cases.
       </p>
     </div>
   )

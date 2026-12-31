@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Phone, PhoneOff, Mic, MicOff, Loader2, Video, Lock } from 'lucide-react'
+import { Phone, PhoneOff, Mic, MicOff, Loader2, Video } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore, CALL_RING_TIMEOUT_MS } from '../store/useChatStore'
 import { sameId } from '../utils/ids'
@@ -170,11 +170,10 @@ export default function IncomingCallModal({ nickname }) {
         aria-modal="true"
         aria-label="Incoming call"
       >
-        {/* Top bar: E2EE pill & call type */}
+        {/* Top bar: brand pill & call type */}
         <div className="flex flex-col items-center gap-2 pt-2 text-center shrink-0">
           <div className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[10.5px] font-bold uppercase tracking-widest shadow-sm backdrop-blur-sm ${isLight ? 'border-amber-600/30 bg-amber-500/10 text-[#b45309]' : 'border-amber-400/25 bg-amber-400/10 text-[#facc15]'}`}>
-            <Lock className="h-3 w-3" />
-            <span>JDLX Chat • End-to-End Encrypted</span>
+            <span>JDLX Chat</span>
           </div>
           <div className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[13px] font-semibold shadow-sm backdrop-blur-sm ${isLight ? 'border-slate-200 bg-white/70 text-slate-600' : 'border-white/10 bg-white/5 text-zinc-300'}`}>
             {isVideo ? <Video className={`h-4 w-4 ${isLight ? 'text-emerald-600' : 'text-emerald-400'}`} /> : <Phone className={`h-4 w-4 ${isLight ? 'text-emerald-600' : 'text-emerald-400'}`} />}
@@ -305,11 +304,10 @@ export default function IncomingCallModal({ nickname }) {
           aria-hidden="true"
           className={`pointer-events-none absolute inset-x-0 top-0 h-56 ${isLight ? 'bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.12),_transparent_65%)]' : 'bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.10),_transparent_65%)]'}`}
         />
-        {/* Top row: E2EE pill (centered) */}
+        {/* Top row: brand pill (centered) */}
         <div className="relative z-10 flex items-center justify-center px-5 sm:px-6 pt-4 sm:pt-5 shrink-0">
           <div className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[10px] font-bold uppercase tracking-widest ${isLight ? 'border-amber-600/30 bg-amber-500/10 text-[#b45309]' : 'border-amber-400/25 bg-amber-400/10 text-[#facc15]'}`}>
-            <Lock className="h-3 w-3" />
-            <span>End-to-End Encrypted</span>
+            <span>JDLX Chat</span>
           </div>
         </div>
 

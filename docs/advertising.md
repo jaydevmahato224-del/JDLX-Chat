@@ -4,6 +4,8 @@ This guide covers the standalone messenger at [jdlx-chat.vercel.app](https://jdl
 
 ## Where each ad appears
 
+The Google Play build from 1.2.48 requires an explicit choice before it starts Start.io. The prompt uses an eligible slot only when the remote configuration allows ads. A direct APK upgrade starts with ads off unless the user already made a Play choice. The installation remembers the choice. **About → Optional ads on this device** lets the user turn off new requests or review a refusal. Restarting ends an already initialized SDK session. Test refusal, allowance, revocation, relaunch and disabled server flags with test inventory. Separately confirm regional consent, SDK data handling and age restrictions in the provider account. The website and direct APK retain their respective placement rules.
+
 | Surface | Website and PWA | Android APK |
 | --- | --- | --- |
 | Phone chat list at 767 CSS pixels or narrower | When enabled, the framed Monetag In-Page Push slot can show a banner without a click. An empty slot falls back to the labelled Direct Link if configured | Start.io native card, then one banner fallback if allowed |

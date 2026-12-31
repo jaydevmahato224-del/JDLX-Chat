@@ -56,6 +56,7 @@ import {
   sanitizeCachedMessage,
   sanitizeCachedUser,
 } from '../utils/cacheSanitizers'
+import { contactSyncEnabled } from '../utils/contactSyncConsent'
 import { clearAccountPrefKeys, writePushPausedPref } from '../utils/accountPrefsStorage'
 import { getLiveNotificationTarget, readMutedRoomsFromStorage } from '../utils/liveNotificationContext'
 import { clearUserLocalVault, scrubLegacyLocalVaultStorage } from '../utils/localVault'
@@ -1045,7 +1046,6 @@ const closeRemovedGroupSession = (get, set, roomId) => {
 // the DB stall under load.
 const CALL_WATCH_IDLE_MS = 5000
 const CALL_WATCH_HIDDEN_MS = 20000
-const CALL_STATE_POLL_MS = 3000
 let callWatcherWake = null
 const wakeCallWatcher = () => {
   if (typeof callWatcherWake === 'function') callWatcherWake()
@@ -5586,7 +5586,7 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  reportUser: async ({ userId, roomId = null, reason = 'other', details = '' }) => {
+  reportUser: async ({ userId, roomId = null, messageId = null, reason = 'other', details = '' }) => {
     const token = get().chatToken
     if (!token || !userId || userId === 'jdlx-team' || roomId === 'jdlx-team') return false
     try {
@@ -5599,11 +5599,16 @@ export const useChatStore = create((set, get) => ({
         body: JSON.stringify({
           reported_user_id: userId,
           room_id: roomId,
-          reason,
-          details
+          // Older servers accept "other" and display the safety tag to moderators.
+          reason: reason === 'child_safety' ? 'other' : reason,
+          details: [
+            reason === 'child_safety' && '[CHILD SAFETY]',
+            messageId && '[Message #' + messageId + ']',
+            details.trim(),
+          ].filter(Boolean).join(' ')
         })
       })
-      return res.ok
+      return res.ok && (await res.json())?.success === true
     } catch (e) {
       console.warn('Report user error:', e)
       return false
@@ -7096,6 +7101,10 @@ export const useChatStore = create((set, get) => ({
 
   fetchContactSuggestions: async () => {
     const token = get().chatToken
+    const uid = get().chatUser?.id
+    const epoch = getChatSessionEpoch()
+    const syncedAt = get().contactsSyncedAt
+    const current = () => epoch === getChatSessionEpoch() && sameId(get().chatUser?.id, uid) && !!get().chatToken
     if (!token) return null
 
     try {
@@ -7103,7 +7112,7 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()
-      if (res.ok && json.success && json.data) {
+      if (current() && get().contactsSyncedAt === syncedAt && !get().contactsSyncing && res.ok && json.success && json.data) {
         set({
           contactSuggestions: (json.data.registered || []).filter((entry) => !isTeamSystemIdentity(entry)),
           unregisteredContacts: json.data.unregistered || [],
@@ -7119,8 +7128,16 @@ export const useChatStore = create((set, get) => ({
 
   syncDeviceContacts: async ({ requestPermission = false, manualContacts = null } = {}) => {
     const token = get().chatToken
+    const uid = get().chatUser?.id
+    const epoch = getChatSessionEpoch()
+    const current = () => epoch === getChatSessionEpoch() && sameId(get().chatUser?.id, uid) && !!get().chatToken
     if (!token) return { success: false, error: 'Not authenticated' }
 
+    if (!Array.isArray(manualContacts) && isCapacitorNative() && !contactSyncEnabled(uid)) {
+      return { success: false, cancelled: true }
+    }
+    if (get().contactsSyncing) return { success: false, error: 'Contact sync already in progress.' }
+    const cancelled = { success: false, cancelled: true }
     set({ contactsSyncing: true })
     try {
       let contactsList = Array.isArray(manualContacts) ? manualContacts : null
@@ -7137,9 +7154,11 @@ export const useChatStore = create((set, get) => ({
         }
 
         let perm = await checkNativeContactsPermission()
+        if (!current() || !contactSyncEnabled(uid)) return cancelled
         if (!perm.granted && requestPermission) {
           perm = await requestNativeContactsPermission()
         }
+        if (!current() || !contactSyncEnabled(uid)) return cancelled
         set({ contactsPermission: perm.state })
 
         if (!perm.granted) {
@@ -7149,6 +7168,7 @@ export const useChatStore = create((set, get) => ({
         }
 
         const nativeRead = await readNativeDeviceContacts()
+        if (!current() || !contactSyncEnabled(uid)) return cancelled
         if (!nativeRead.granted) {
           // Access can be revoked between the permission check and read.
           // Do not replace synced contacts with an empty phonebook.
@@ -7167,6 +7187,7 @@ export const useChatStore = create((set, get) => ({
         body: JSON.stringify({ contacts: contactsList })
       })
       const json = await res.json()
+      if (!current()) return cancelled
       if (!res.ok || !json.success) {
         set({ contactsSyncing: false })
         return { success: false, error: json.message || 'Could not sync contacts' }
@@ -7187,8 +7208,9 @@ export const useChatStore = create((set, get) => ({
       }
       return { success: true, ...data }
     } catch (err) {
-      set({ contactsSyncing: false })
       return { success: false, error: err?.message || 'Could not sync contacts' }
+    } finally {
+      if (current() && get().contactsSyncing) set({ contactsSyncing: false })
     }
   },
 

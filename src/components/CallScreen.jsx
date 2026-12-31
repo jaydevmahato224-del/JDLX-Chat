@@ -240,11 +240,11 @@ export default function CallScreen({ nickname }) {
     // notification (foreground service), which stays until disconnect. The
     // native bridge enforces the same gate, so this is belt and braces.
     syncNativeCallPip({
-      active: Boolean(activeCall) && Boolean(isVideo),
+      active: activeCall?.state === 'active' && Boolean(isVideo),
       isVideo: Boolean(isVideo),
       muted: Boolean(callIsMuted),
     })
-  }, [Boolean(activeCall), activeCall?.state, isVideo, callIsMuted])
+  }, [activeCall?.state, isVideo, callIsMuted])
 
   useEffect(() => {
     return () => {
@@ -515,7 +515,8 @@ export default function CallScreen({ nickname }) {
       ongoingConnectedAtRef.current = 0
       return
     }
-    const callState = activeCall?.state || 'active'
+    const rawCallState = activeCall?.state || 'active'
+    const callState = rawCallState === 'active' && isConnecting ? 'connecting' : rawCallState
     if (callState === 'active') {
       if (!ongoingConnectedAtRef.current) {
         ongoingConnectedAtRef.current = Date.now() - ((callTimerSecondsRef.current || 0) * 1000)
@@ -533,18 +534,20 @@ export default function CallScreen({ nickname }) {
       callState,
       connectedAt: ongoingConnectedAtRef.current
     })
-  }, [showCallScreen, currentPeerName, currentPeerAvatar, isVideo, callIsMuted, activeCall?.state])
+  }, [showCallScreen, currentPeerName, currentPeerAvatar, isVideo, callIsMuted, activeCall?.state, isConnecting])
 
   // Notification shade Mute / Hang up actions reuse the exact same store
   // actions as the on-screen buttons (Speaker switches natively in Java and
-  // syncs back via subscribeNativeAudioRoutes above).
+  // syncs back via subscribeNativeAudioRoutes above). Include the brief
+  // callee _answering window so Hang up still clears JS state cleanly.
+  const canHandleNotificationActions = Boolean(showCallScreen || activeCall?._answering)
   useEffect(() => {
-    if (!showCallScreen) return undefined
+    if (!canHandleNotificationActions) return undefined
     return subscribeNativeCallNotificationActions((action) => {
       if (action === 'end') endCall()
       else if (action === 'mute') toggleMute()
     })
-  }, [showCallScreen, endCall, toggleMute])
+  }, [canHandleNotificationActions, endCall, toggleMute])
 
   const callPresence = useAnimatedPresence(
     showCallScreen

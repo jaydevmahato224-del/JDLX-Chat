@@ -26,16 +26,21 @@ for file in node_modules android/keystore.properties android/jdlx-chat-release.k
 done
 
 cd "$work"
+VITE_APP_VERSION=$(node -p "require('./android/play-release.json').versionName")
+export VITE_APP_VERSION
 JDLX_ANDROID_CHANNEL=play npm run android:sync
 assets=android/app/src/main/assets/public
 # These are website hosting files. The sponsored page contains a direct APK link.
 rm -f "$assets/sponsored.html" "$assets/_headers" "$assets/_redirects"
 node scripts/check-play-assets.mjs "$assets"
 cd android
-./gradlew --no-daemon --max-workers=2 -PjdlxPlay=true :app:bundleRelease :app:assembleRelease
+gradle_args=()
+if [[ "${JDLX_GRADLE_OFFLINE:-0}" == 1 ]]; then gradle_args+=(--offline); fi
+./gradlew --no-daemon --max-workers=2 "${gradle_args[@]}" -PjdlxPlay=true :app:testReleaseUnitTest :app:bundleRelease :app:assembleRelease
 outputs=app/build/outputs
 bundle="$outputs/bundle/release/app-release.aab"
 apk="$outputs/apk/release/app-release.apk"
+node ../scripts/check-play-apk.mjs "$apk"
 jarsigner -J-Duser.language=en -verify "$bundle" | grep -F 'jar verified.'
 signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
 certificate_digest() {

@@ -52,7 +52,6 @@ import {
 import { parseLocationMessage } from '../utils/locationHelpers'
 import LocationMessageCard from './LocationMessageCard'
 import { ViewOnceBubble, ViewOnceOpenedBubble } from './ViewOnce'
-import { useChatStore } from '../store/useChatStore'
 import SwipeableMessageBubble from './SwipeableMessageBubble'
 import { useDecryptedMediaUrl } from '../hooks/useDecryptedMediaUrl'
 import { EncryptedChatVideo } from './EncryptedMedia'
@@ -359,11 +358,11 @@ function CellUploadOverlay({ pm, onRetryAnyMessage, onCompressAndRetry, onCancel
   return null
 }
 
+const EMPTY_CALL = Object.freeze({})
 const CallTimelineCard = memo(function CallTimelineCard({
   item,
   showDateDivider,
   isFirstInGroup,
-  isLastInGroup,
   isUser,
   bubbleAnim,
   isLight,
@@ -371,7 +370,7 @@ const CallTimelineCard = memo(function CallTimelineCard({
 }) {
   const [expanded, setExpanded] = useState(false)
   const rawItem = item?.message || item || {}
-  const call = rawItem._call || item?._call || {}
+  const call = rawItem._call || item?._call || EMPTY_CALL
   const pres = useMemo(() => buildCallPresentation(call), [call])
   const footerSummary = pres.timelineSummary || formatMessageTime(rawItem.created_at) || ''
 
@@ -637,7 +636,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const isAlbum = item.type === 'album'
   const m = item.message
   const lastMsg = item.lastMessage || m
-  const album = item.messages || [m]
+  const album = useMemo(() => item.messages || [m], [item.messages, m])
 
   // These hooks must run on every render. They used to sit below the
   // call-event early return, so an instance that switched between a call

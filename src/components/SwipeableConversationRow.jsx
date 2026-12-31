@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { Pin, Trash2, X, Eye, EyeOff, Lock, LockOpen } from 'lucide-react'
+import { Pin, Trash2, X, Eye, Lock, LockOpen } from 'lucide-react'
 import { triggerHaptic } from '../utils/haptics'
 import { useSheetSwipeDismiss } from '../hooks/useSheetSwipeDismiss'
 

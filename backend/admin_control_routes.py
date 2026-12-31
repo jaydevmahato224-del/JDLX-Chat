@@ -58,6 +58,7 @@ from chat_routes import (
     chat_password_policy_error,
     clean_and_validate_chat_username,
     delete_chat_account_data,
+    clear_deleted_upload_cache,
     format_utc_iso,
     get_client_ip_address,
     get_or_create_chat_room,
@@ -1269,13 +1270,15 @@ def admin_control_delete_user(uid):
             return error_response("This account cannot be modified from the admin panel", 403)
 
         try:
-            deleted = delete_chat_account_data(c, uid)
+            removed_uploads = []
+            deleted = delete_chat_account_data(c, uid, removed_uploads=removed_uploads)
         except PermissionError as exc:
             return error_response(str(exc), 400)
         if not deleted:
             return error_response("Chat user not found", 404)
         _log_chat_admin_audit(conn, 'ADMIN_DELETE_USER', 'chat_users', uid, f"Deleted @{row['username']}")
         conn.commit()
+        clear_deleted_upload_cache(removed_uploads)
         invalidate_chat_auth_cache(uid)
         return success_response({'deleted_user_id': uid}, 'Chat user deleted')
     finally:
@@ -1820,7 +1823,9 @@ def admin_control_list_reports():
                 FROM chat_reports rep
                 LEFT JOIN chat_users u1 ON u1.id = rep.reporter_id
                 LEFT JOIN chat_users u2 ON u2.id = rep.reported_id
-                WHERE {where} ORDER BY rep.id DESC LIMIT 150""",
+                WHERE {where} ORDER BY
+                  CASE WHEN rep.reason='child_safety' AND COALESCE(rep.status,'open')='open'
+                       THEN 0 ELSE 1 END, rep.id DESC LIMIT 150""",
             params,
         ).fetchall()], 'created_at')
         return success_response({'reports': reports}, 'Reports retrieved')

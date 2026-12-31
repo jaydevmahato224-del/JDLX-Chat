@@ -7,13 +7,13 @@ import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 const DEFAULT_DELETION_POLICY = `# Account & Data Deletion Policy
 
 ## 1. Your Right to Delete
-You can permanently delete your JDLX Chat account and the personal data associated with it at any time. Deletion is free and does not require contacting support.
+You can permanently delete your JDLX Chat account and the personal data associated with it at any time. Deletion is free. You can also request it by emailing ${DEFAULT_SUPPORT_EMAIL}. We may need to verify ownership. Never send a password, sign-in code or recovery PIN by email.
 
 ## 2. Delete Your Account in the App
-Open the app, tap your profile picture, and choose Delete Account (available on the profile and security tabs, and on the About screen). Confirm with your password and type DELETE to finish. Your account is removed immediately.
+Open the app, tap your profile picture, and choose Delete Account (available on the profile and security tabs, and on the About screen). Confirm with your password if you have one, then type DELETE. Google-only accounts can leave the password blank after signing in.
 
 ## 3. Delete Your Account on the Website
-Visit the Delete Account page on this website. Enter your username, email address, or mobile number and your password, then type DELETE to confirm. The same permanent deletion runs on our servers.
+Open https://jdlx-chat.vercel.app/delete-account. If you use Google without a password, sign in first and choose About → Delete Account. For password accounts, you can also use the form while signed out. Enter your username, email address, or mobile number and your password, then type DELETE to confirm. The same permanent deletion runs on our servers.
 
 ## 4. What Is Deleted
 When your account is deleted, we remove:
@@ -22,14 +22,15 @@ When your account is deleted, we remove:
 - Your contacts, friend requests, blocks, and reports you filed.
 - Your statuses, moods, memories, ghost-mode settings, reconnect settings, and message capsules.
 - Your push notification subscriptions and device tokens.
-- Your messages in direct chats, together with the direct conversations themselves.
-- Your group memberships. If you were a group admin, admin rights pass to the earliest remaining member; a group with no members left is deleted with its content.
+- Direct conversations and their messages, messages you authored in groups, call records, live locations, linked support tickets, Vibe profile songs, hosted listening sessions and memberships. Unused uploads linked to your account are removed.
+- Your group memberships. If you were a group admin, another admin takes over or the earliest remaining member becomes admin, and a group with no members left is deleted with its content.
 
 ## 5. What May Be Retained
-- Safety and moderation records required to protect other users (for example, reports filed against an account) may be retained for a limited period as required by law and our safety obligations.
+- Copies other users saved, exported or forwarded, files still used by other accounts, and information those users keep in their own address books. Deleting your account cannot erase copies on other devices.
+- Limited records of the deletion and other safety records needed for legal or security obligations.
 - Records we must keep to comply with legal obligations, resolve disputes, or enforce agreements.
 - Aggregate, non-identifying analytics counters that cannot be linked back to you.
-Retained records are deleted when the applicable retention period ends.
+We remove retained safety records when the applicable retention period ends.
 
 ## 6. Processing Time
 In-app and website deletion takes effect immediately on our active systems. Backup copies, if any, are purged within 30 days. Some data may be retained longer only where the law requires it.

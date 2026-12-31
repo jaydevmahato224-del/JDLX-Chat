@@ -30,6 +30,15 @@ public class CallBridgePipTest {
     }
 
     @Test
+    public void callPipDismissesOnlyWhenActiveCallEndsInCallPip() {
+        assertTrue(CallBridgePlugin.shouldDismissCallPipOnEnd(true, false, true, false));
+        assertFalse(CallBridgePlugin.shouldDismissCallPipOnEnd(true, true, true, false));
+        assertFalse(CallBridgePlugin.shouldDismissCallPipOnEnd(false, false, true, false));
+        assertFalse(CallBridgePlugin.shouldDismissCallPipOnEnd(true, false, false, false));
+        assertFalse(CallBridgePlugin.shouldDismissCallPipOnEnd(true, false, true, true));
+    }
+
+    @Test
     public void onlyScreenOffBroadcastPausesVibeVideo() {
         assertTrue(CallBridgePlugin.shouldPauseVibeForAction(Intent.ACTION_SCREEN_OFF));
         assertFalse(CallBridgePlugin.shouldPauseVibeForAction(CallBridgePlugin.ACTION_PIP_TOGGLE_MUTE));

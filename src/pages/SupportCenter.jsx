@@ -79,6 +79,8 @@ export default function SupportCenter() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const requestedTicketId = searchParams.get('ticket')
+  const guardianRequest = !requestedTicketId && searchParams.get('request') === 'guardian'
+  const initialSubject = guardianRequest ? 'Parent or guardian request' : ''
 
   const {
     officialChatName,
@@ -101,7 +103,7 @@ export default function SupportCenter() {
   const chatBrandName = officialChatName || 'JDLX Chat'
   const isAuthed = Boolean(chatToken && chatUser?.id)
 
-  const [mode, setMode] = useState('tickets')
+  const [mode, setMode] = useState(guardianRequest ? 'new' : 'tickets')
   const [tickets, setTickets] = useState([])
   const [ticketsLoading, setTicketsLoading] = useState(false)
   const [activeTicket, setActiveTicket] = useState(null)
@@ -112,8 +114,8 @@ export default function SupportCenter() {
   const [busyAction, setBusyAction] = useState('')
   const [error, setError] = useState('')
 
-  const [category, setCategory] = useState('account')
-  const [subject, setSubject] = useState('')
+  const [category, setCategory] = useState(guardianRequest ? 'security' : 'account')
+  const [subject, setSubject] = useState(initialSubject)
   const [description, setDescription] = useState('')
   const [urgent, setUrgent] = useState(false)
   const [evidence, setEvidence] = useState(null)
@@ -126,8 +128,8 @@ export default function SupportCenter() {
     name: '',
     email: '',
     phone: '',
-    category: 'harassment',
-    subject: '',
+    category: guardianRequest ? 'security' : 'harassment',
+    subject: initialSubject,
     description: '',
   })
   const [publicSubmitting, setPublicSubmitting] = useState(false)
@@ -850,6 +852,14 @@ export default function SupportCenter() {
 
       <div className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-3.5 sm:px-6 pb-[env(safe-area-inset-bottom)]">
         <main className="flex w-full flex-1 flex-col gap-3 pt-4 sm:pt-6 pb-4 sm:pb-8">
+          {guardianRequest && !publicSubmitted && (isAuthed ? mode === 'new' : true) && (
+            <section className={`rounded-2xl border p-4 text-xs leading-relaxed ${cardClass}`}>
+              <h2 className="mb-1 font-semibold">Parent or guardian request</h2>
+              Report an under-13 account, withdraw permission or request data review or deletion.
+              Use your own contact details. Do not send passwords, codes, ID documents, chats,
+              photos or abuse material. We may contact you for verification.
+            </section>
+          )}
           {confirmation && isAuthed && mode !== 'detail' && (
             <div className={`rounded-2xl border p-4 ${isLight ? 'border-emerald-200 bg-emerald-50/70' : 'border-emerald-500/20 bg-emerald-500/[0.06]'}`}>
               <div className="flex items-start gap-2.5">
@@ -958,8 +968,11 @@ export default function SupportCenter() {
                 </p>
                 <div className={`mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-semibold ${mutedText}`}>
                   <span className="inline-flex items-center gap-1"><Clock className="h-3 w-3" /> Acknowledgement in 24h</span>
-                  <span className="inline-flex items-center gap-1"><CheckCircle2 className="h-3 w-3" /> Resolution in 15 days</span>
+                  <span className="inline-flex items-center gap-1"><CheckCircle2 className="h-3 w-3" /> General resolution within 7 days</span>
                 </div>
+                <Link to="/child-safety" className="mt-2 block text-xs font-semibold underline">
+                  Child safety and parent requests
+                </Link>
                 <Link
                   to="/grievance"
                   className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold text-amber-500 hover:underline"

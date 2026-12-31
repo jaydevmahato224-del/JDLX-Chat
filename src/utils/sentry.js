@@ -53,6 +53,9 @@ export function scrubSentryEvent(event) {
   try {
     if (!event || typeof event !== 'object') return event
     event.user = undefined
+    // Console, navigation and request breadcrumbs can carry private text,
+    // deep links and query strings that never appear in the error itself.
+    delete event.breadcrumbs
     if (event.request && typeof event.request === 'object') {
       delete event.request.data
       delete event.request.cookies
@@ -72,6 +75,8 @@ export function scrubSentryEvent(event) {
       for (const key of Object.keys(event.extra)) {
         if (SENSITIVE_KEY_PATTERN.test(key)) {
           event.extra[key] = '[REDACTED]'
+        } else if (event.extra[key] && typeof event.extra[key] === 'object') {
+          delete event.extra[key]
         } else if (typeof event.extra[key] === 'string') {
           event.extra[key] = scrubSensitiveText(event.extra[key])
         }
@@ -91,14 +96,7 @@ export function scrubSentryEvent(event) {
     }
     return event
   } catch {
-    try {
-      delete event.request
-      delete event.user
-      delete event.extra
-    } catch {
-      /* ignore */
-    }
-    return event
+    return null
   }
 }
 
@@ -111,7 +109,7 @@ export function initSentry() {
     Sentry.init({
       dsn: dsn.trim(),
       sendDefaultPii: false,
-      tracesSampleRate: 0.1,
+      tracesSampleRate: 0,
       environment: import.meta.env?.MODE || 'production',
       release: import.meta.env?.VITE_APP_VERSION || '1.0.0',
       beforeSend(event) {
