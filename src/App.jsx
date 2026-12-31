@@ -66,6 +66,8 @@ function AdsRouteSync() {
 const ChatLogin = lazy(() => import('./pages/ChatLogin'))
 const ChatConversation = lazy(() => import('./pages/ChatConversation'))
 const RecoveryPinModal = lazy(() => import('./components/RecoveryPinModal'))
+const BirthdayWishModal = lazy(() => import('./components/BirthdayWishModal'))
+const BirthdaySetupModal = lazy(() => import('./components/BirthdaySetupModal'))
 const TermsAndConditions = lazy(() => import('./pages/TermsAndConditions'))
 const AboutApp = lazy(() => import('./pages/AboutApp'))
 const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'))
@@ -858,6 +860,18 @@ function App() {
       {isChatAuthed && termsAccepted && (
         <Suspense fallback={null}>
           <RecoveryPinModal key={chatUser.id} />
+          <BirthdayWishModal
+            key={`bday-${chatUser.id}`}
+            user={chatUser}
+            isLight={!isDark}
+            suppressed={hasAnyActiveCall}
+          />
+          <BirthdaySetupModal
+            key={`dob-setup-${chatUser.id}`}
+            user={chatUser}
+            isLight={!isDark}
+            suppressed={hasAnyActiveCall}
+          />
         </Suspense>
       )}
 

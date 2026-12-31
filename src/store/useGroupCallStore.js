@@ -639,6 +639,7 @@ export const useGroupCallStore = create((set, get) => {
       isMuted: false,
       isVideoOn: false,
       cameraFacing: 'user',
+      cameraBusy: false,
       iceServers: [],
       starting: false,
     })
@@ -740,6 +741,7 @@ export const useGroupCallStore = create((set, get) => {
     isMuted: false,
     isVideoOn: false,
     cameraFacing: 'user',
+    cameraBusy: false,
     starting: false,
 
     wakePolling() {
@@ -762,11 +764,12 @@ export const useGroupCallStore = create((set, get) => {
     noteGroupInvites(rawList) {
       const invites = extractGroupInvites({ group_calls: rawList })
       const state = get()
-      if (state.session) return
+      if (state.session || state.starting) return
       if (!invites.length) {
         if (state.incoming) {
           set({ incoming: null })
           try { stopIncomingRingtone() } catch {}
+          if (!useChatStore.getState().activeCall) setNativeCallLockScreenMode(false)
         }
         return
       }
@@ -822,13 +825,13 @@ export const useGroupCallStore = create((set, get) => {
         const payload = { ...json.data, group_name: json.data.group_name || groupName }
         outgoingRinging = true
         try { stopAllCallSounds() } catch {}
-        await beginSession({ payload, stream })
+        if (!await beginSession({ payload, stream })) return { success: false, error: 'Call cancelled' }
         return { success: true }
       } catch (err) {
         if (stream) stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
         return { success: false, error: 'Could not start the group call. Check camera/microphone permission.' }
       } finally {
-        set({ starting: false })
+        if (seq === sessionSeq) set({ starting: false })
       }
     },
 
@@ -861,6 +864,7 @@ export const useGroupCallStore = create((set, get) => {
       let stream = null
       try {
         unlockSounds()
+        stopIncomingRingtone()
         stream = await acquireGroupMedia(normalized.callType)
         if (seq !== sessionSeq || !chatAuth().token || useChatStore.getState().activeCall || get().session) {
           stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
@@ -879,20 +883,27 @@ export const useGroupCallStore = create((set, get) => {
         if (!res.ok || !json?.success) {
           stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
           const message = json?.message || json?.error || 'Could not join the group call'
-          if (/ended|no longer|not invited/i.test(message)) set({ incoming: null })
-          try { stopIncomingRingtone() } catch {}
+          if (/ended|no longer|not invited/i.test(message)) {
+            set({ incoming: null })
+            if (!useChatStore.getState().activeCall) setNativeCallLockScreenMode(false)
+          }
+          try {
+            if (get().incoming) startIncomingRingtone()
+            else stopIncomingRingtone()
+          } catch {}
           return { success: false, error: message }
         }
         try { stopIncomingRingtone() } catch {}
         const payload = { ...json.data, group_name: json.data.group_name || normalized.groupName }
-        await beginSession({ payload, stream })
+        if (!await beginSession({ payload, stream })) return { success: false, error: 'Call cancelled' }
         try { triggerHaptic('light') } catch {}
         return { success: true }
       } catch {
         if (stream) stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+        if (seq === sessionSeq && get().incoming && !useChatStore.getState().activeCall) startIncomingRingtone()
         return { success: false, error: 'Could not join the group call. Check camera/microphone permission.' }
       } finally {
-        set({ starting: false })
+        if (seq === sessionSeq) set({ starting: false })
       }
     },
 
@@ -900,7 +911,10 @@ export const useGroupCallStore = create((set, get) => {
       const groupCallId = invite?.groupCallId ?? invite?.group_call_id
       const roomId = invite?.roomId ?? invite?.room_id
       try { stopIncomingRingtone() } catch {}
-      if (get().incoming && sameId(get().incoming.groupCallId, groupCallId)) set({ incoming: null })
+      if (get().incoming && sameId(get().incoming.groupCallId, groupCallId)) {
+        set({ incoming: null })
+        if (!get().session && !useChatStore.getState().activeCall) setNativeCallLockScreenMode(false)
+      }
       if (groupCallId && roomId) {
         try {
           await groupCallApi(roomId, `/${groupCallId}/decline`, { method: 'POST', body: JSON.stringify({}), timeoutMs: 6000 })
@@ -946,6 +960,9 @@ export const useGroupCallStore = create((set, get) => {
 
     async toggleVideo() {
       if (!localStream) return { success: false, error: 'Call is not ready yet' }
+      if (get().cameraBusy) return { success: false, busy: true }
+      const seq = sessionSeq
+      set({ cameraBusy: true })
       try {
         if (get().isVideoOn) {
           localStream.getVideoTracks().forEach((t) => { try { t.stop() } catch {} })
@@ -959,7 +976,6 @@ export const useGroupCallStore = create((set, get) => {
           }
           localStream = new MediaStream(localStream.getAudioTracks())
         } else {
-          const seq = sessionSeq
           const facing = get().cameraFacing === 'environment' ? 'environment' : 'user'
           const videoStream = await requestCapture({
             audio: false,
@@ -990,12 +1006,16 @@ export const useGroupCallStore = create((set, get) => {
         return { success: true }
       } catch {
         return { success: false, error: 'Could not change camera' }
+      } finally {
+        if (seq === sessionSeq) set({ cameraBusy: false })
       }
     },
 
     async switchCamera() {
       if (!localStream || !get().isVideoOn) return { success: false, error: 'Camera is off' }
+      if (get().cameraBusy) return { success: false, busy: true }
       const seq = sessionSeq
+      set({ cameraBusy: true })
       const prevFacing = get().cameraFacing === 'environment' ? 'environment' : 'user'
       const nextFacing = prevFacing === 'user' ? 'environment' : 'user'
       const oldTracks = localStream.getVideoTracks()
@@ -1017,13 +1037,16 @@ export const useGroupCallStore = create((set, get) => {
         }
         const newTrack = videoStream.getVideoTracks()[0]
         if (!newTrack) throw new Error('No camera track')
+        // Make the new lens visible to cleanup before awaiting any peer.
+        localStream = new MediaStream([...localStream.getAudioTracks(), newTrack])
         for (const entry of peers.values()) {
+          if (seq !== sessionSeq) return { success: false, error: 'Call ended' }
           const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'video')
           if (sender && typeof sender.replaceTrack === 'function') {
             await sender.replaceTrack(newTrack).catch(() => {})
           }
         }
-        localStream = new MediaStream([...localStream.getAudioTracks(), newTrack])
+        if (seq !== sessionSeq) return { success: false, error: 'Call ended' }
         set({ localStream, cameraFacing: nextFacing })
         return { success: true }
       } catch (err) {
@@ -1052,13 +1075,15 @@ export const useGroupCallStore = create((set, get) => {
             } else {
               const restoreTrack = restoreStream.getVideoTracks()[0]
               if (restoreTrack) {
+                localStream = new MediaStream([...localStream.getAudioTracks(), restoreTrack])
                 for (const entry of peers.values()) {
+                  if (seq !== sessionSeq) return { success: false, error: 'Call ended' }
                   const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'video')
                   if (sender && typeof sender.replaceTrack === 'function') {
                     await sender.replaceTrack(restoreTrack).catch(() => {})
                   }
                 }
-                localStream = new MediaStream([...localStream.getAudioTracks(), restoreTrack])
+                if (seq !== sessionSeq) return { success: false, error: 'Call ended' }
                 set({ localStream, cameraFacing: prevFacing, isVideoOn: true })
                 restored = true
               }
@@ -1078,6 +1103,8 @@ export const useGroupCallStore = create((set, get) => {
           set({ localStream, isVideoOn: false })
         }
         return { success: false, error: 'Could not switch camera on this device' }
+      } finally {
+        if (seq === sessionSeq) set({ cameraBusy: false })
       }
     },
 

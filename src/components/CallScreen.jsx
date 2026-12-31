@@ -447,13 +447,10 @@ export default function CallScreen({ nickname }) {
 
   // Outgoing ringback while the peer's phone is ringing.
   useEffect(() => {
-    const isRinging = Boolean(
-      activeCall && activeCall.state === 'ringing' && sameId(activeCall.callerId, chatUser?.id)
-    )
-    if (isRinging) startOutgoingRingback()
+    if (isCallerRinging && !activeCall?._connecting) startOutgoingRingback()
     else stopOutgoingRingback()
     return () => stopOutgoingRingback()
-  }, [activeCall?.state, activeCall?.callerId, chatUser?.id])
+  }, [isCallerRinging, activeCall?._connecting])
 
   // One "picked up" tone when the media path actually comes up, plus re-sync
   // the selected Loud/Ear/Headset route in case WebRTC initialization changed it.
@@ -516,7 +513,7 @@ export default function CallScreen({ nickname }) {
       return
     }
     const rawCallState = activeCall?.state || 'active'
-    const callState = rawCallState === 'active' && isConnecting ? 'connecting' : rawCallState
+    const callState = activeCall?._connecting || isConnecting ? 'connecting' : rawCallState
     if (callState === 'active') {
       if (!ongoingConnectedAtRef.current) {
         ongoingConnectedAtRef.current = Date.now() - ((callTimerSecondsRef.current || 0) * 1000)
@@ -534,7 +531,7 @@ export default function CallScreen({ nickname }) {
       callState,
       connectedAt: ongoingConnectedAtRef.current
     })
-  }, [showCallScreen, currentPeerName, currentPeerAvatar, isVideo, callIsMuted, activeCall?.state, isConnecting])
+  }, [showCallScreen, currentPeerName, currentPeerAvatar, isVideo, callIsMuted, activeCall?.state, activeCall?._connecting, isConnecting])
 
   // Notification shade Mute / Hang up actions reuse the exact same store
   // actions as the on-screen buttons (Speaker switches natively in Java and
@@ -578,7 +575,7 @@ export default function CallScreen({ nickname }) {
   const displayTimerSeconds = showCallScreen ? callTimerSeconds : (snapshot.callTimerSeconds || 0)
 
   const statusLabel = viewIsCallerRinging
-    ? 'Ringing…'
+    ? (activeCall?._connecting ? 'Calling…' : 'Ringing…')
     : viewIsReconnecting
       ? 'Reconnecting…'
       : viewIsConnecting
@@ -589,7 +586,7 @@ export default function CallScreen({ nickname }) {
   const formattedTimer = formatCallTimer(displayTimerSeconds)
 
   const statusDetailText = viewIsCallerRinging
-    ? 'Ringing…'
+    ? (activeCall?._connecting ? 'Calling…' : 'Ringing…')
     : viewIsReconnecting
       ? 'Reconnecting…'
       : viewIsConnecting
@@ -1322,7 +1319,7 @@ export default function CallScreen({ nickname }) {
             }}
             disabled={!canSwapFeeds}
             aria-label={canSwapFeeds ? 'Swap camera view' : 'Local camera preview'}
-            className={`absolute right-4 aspect-[3/4] w-24 overflow-hidden rounded-2xl border border-white/25 bg-black shadow-2xl ring-1 ring-white/30 transition-all sm:w-32 ${
+            className={`call-video-preview absolute right-4 aspect-[3/4] w-24 overflow-hidden rounded-2xl border border-white/25 bg-black shadow-2xl ring-1 ring-white/30 transition-all sm:w-32 ${
               canSwapFeeds ? 'cursor-pointer active:scale-95' : 'cursor-default'
             } ${
               controlsHidden
@@ -1431,7 +1428,7 @@ export default function CallScreen({ nickname }) {
 
   return (
     <div
-      className={`fixed inset-0 z-[115] flex flex-col ${isLight ? 'bg-[#f6f7f9] bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(217,119,6,0.05),_transparent_62%)]' : 'bg-[#0b0c0e] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(250,204,21,0.05),_transparent_62%)]'} pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(callPresence.isClosing)}`}
+      className={`call-voice fixed inset-0 z-[115] flex flex-col ${isLight ? 'bg-[#f6f7f9] bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(217,119,6,0.05),_transparent_62%)]' : 'bg-[#0b0c0e] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(250,204,21,0.05),_transparent_62%)]'} pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(callPresence.isClosing)}`}
       role="dialog"
       aria-modal="true"
       aria-label="Active call"
@@ -1472,9 +1469,9 @@ export default function CallScreen({ nickname }) {
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-          <div className="flex min-h-full flex-col items-center justify-center py-5 sm:py-7 px-4 sm:px-6">
+          <div className="call-voice-body flex min-h-full flex-col items-center justify-center py-5 sm:py-7 px-4 sm:px-6">
           {/* Peer avatar + live connection indicator */}
-          <div className="relative w-full aspect-square max-w-[190px] sm:max-w-[220px] mx-auto mb-4 sm:mb-5">
+          <div className="call-voice-avatar relative w-full aspect-square max-w-[190px] sm:max-w-[220px] mx-auto mb-4 sm:mb-5">
             <span
               aria-hidden="true"
               className={`pointer-events-none absolute -inset-5 rounded-full blur-2xl ${
@@ -1503,7 +1500,7 @@ export default function CallScreen({ nickname }) {
             </div>
           </div>
 
-          <div className="text-center mb-5 sm:mb-6 flex flex-col items-center gap-2">
+          <div className="call-voice-status text-center mb-5 sm:mb-6 flex flex-col items-center gap-2">
             <p className={`font-black tracking-tight tabular-nums ${
               timerReady
                 ? `text-3xl sm:text-4xl ${isLight ? 'text-slate-900' : 'text-white'}`
@@ -1539,7 +1536,7 @@ export default function CallScreen({ nickname }) {
           </div>
 
           {/* Controls */}
-          <div className="flex w-full flex-col items-center gap-5 px-2 pb-2">
+          <div className="call-voice-actions flex w-full flex-col items-center gap-5 px-2 pb-2">
             <SpeakerSwitch
               mode={callSpeakerMode}
               onChange={setSpeakerMode}

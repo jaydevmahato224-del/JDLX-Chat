@@ -32,6 +32,7 @@ from werkzeug.utils import secure_filename
 
 import database as _db_module
 import panel_sync
+from auth import chat_email
 from auth.google_config import google_credentials
 from database import get_db
 from media_signing import refresh_media_url, signed_media_url
@@ -978,6 +979,7 @@ def admin_control_list_users():
 
 @admin_control_bp.route('/admin/users', methods=['POST'])
 @admin_token_required
+@chat_email.conflict_response
 def admin_control_create_user():
     denied = _require_chat_config_admin()
     if denied:
@@ -986,7 +988,7 @@ def admin_control_create_user():
     full_name = (data.get('full_name') or data.get('name') or '').strip()
     raw_username = (data.get('username') or '').strip()
     phone = normalize_chat_phone(data.get('phone'))
-    email = (data.get('email') or '').strip().lower()
+    email = chat_email.clean_address(data.get('email'))
     gender = (data.get('gender') or 'prefer_not_to_say').strip().lower()
     role = (data.get('role') or 'customer').strip().lower() or 'customer'
     password = data.get('password') or ''
@@ -1015,7 +1017,7 @@ def admin_control_create_user():
             return error_response(f"Username @{clean_u} is already taken", 409)
         if c.execute("SELECT id FROM chat_users WHERE phone = ? LIMIT 1", (phone,)).fetchone():
             return error_response("Mobile number is already registered", 409)
-        if email and c.execute("SELECT id FROM chat_users WHERE LOWER(email) = ? LIMIT 1", (email,)).fetchone():
+        if chat_email.taken(c, email):
             return error_response("Email is already registered", 409)
 
         pw_hash = generate_password_hash(password)
@@ -1102,6 +1104,7 @@ def admin_control_get_user(uid):
 
 @admin_control_bp.route('/admin/users/<int:uid>', methods=['PATCH'])
 @admin_token_required
+@chat_email.conflict_response
 def admin_control_patch_user(uid):
     denied = _require_chat_config_admin()
     if denied:
@@ -1147,13 +1150,13 @@ def admin_control_patch_user(uid):
 
         email = row['email']
         if 'email' in data:
-            raw_email = str(data.get('email') or '').strip().lower()
+            raw_email = chat_email.clean_address(data.get('email'))
             if not raw_email:
                 email = None
             else:
                 if not is_valid_chat_email(raw_email):
                     return error_response("Invalid email address", 400)
-                if c.execute("SELECT id FROM chat_users WHERE LOWER(email) = ? AND id != ? LIMIT 1", (raw_email, uid)).fetchone():
+                if raw_email != (email or '').strip().lower() and chat_email.taken(c, raw_email, excluding=uid):
                     return error_response("Email is already registered", 409)
                 email = raw_email
 

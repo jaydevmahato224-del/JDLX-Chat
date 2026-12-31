@@ -1,13 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  buildUsernameCandidates,
   formatIndianPhone,
   GENDER_OPTIONS,
+  getEmailValidationError,
   getIdentifierType,
   getPasswordPolicyError,
   getPasswordRequirements,
   getPasswordStrength,
+  getSignupBuddyGuide,
+  getSignupStepForError,
+  getUsernameValidationError,
+  isReservedOrEmailProviderUsername,
+  joinFullName,
   normalizeIndianPhoneDigits,
+  SIGNUP_STEPS,
+  splitFullName,
 } from './loginFormHelpers.js'
 
 test('getPasswordPolicyError and getPasswordRequirements enforce 8+ mixed-case + number policy', () => {
@@ -68,4 +77,114 @@ test('GENDER_OPTIONS covers all supported registration options', () => {
     GENDER_OPTIONS.map((o) => o.value),
     ['male', 'female', 'other', 'prefer_not_to_say']
   )
+})
+
+test('SIGNUP_STEPS follows low-friction progressive order', () => {
+  assert.deepEqual(
+    SIGNUP_STEPS.map((s) => s.id),
+    ['name', 'username', 'dob', 'gender', 'contact', 'security']
+  )
+})
+
+test('splitFullName and joinFullName round-trip cleanly', () => {
+  assert.deepEqual(splitFullName('  Jaydev   Mahato  '), { firstName: 'Jaydev', lastName: 'Mahato' })
+  assert.deepEqual(splitFullName('Jaydev Kumar Mahato'), { firstName: 'Jaydev', lastName: 'Kumar Mahato' })
+  assert.deepEqual(splitFullName('Aarav'), { firstName: 'Aarav', lastName: '' })
+  assert.deepEqual(splitFullName('   '), { firstName: '', lastName: '' })
+  assert.equal(joinFullName('Jaydev', 'Mahato'), 'Jaydev Mahato')
+  assert.equal(joinFullName('  Aarav ', '  '), 'Aarav')
+})
+
+test('buildUsernameCandidates generates valid unique handles derived from name', () => {
+  const candidates = buildUsernameCandidates('Jaydev', 'Mahato', {
+    extraSeeds: ['42', '108', '777'],
+    count: 6,
+  })
+  assert.equal(candidates.length, 6)
+  assert.equal(new Set(candidates).size, 6)
+  assert.equal(candidates[0], 'jaydev_mahato')
+  assert.equal(candidates[1], 'jaydevmahato')
+  assert.equal(candidates[2], 'jaydev_m')
+  for (const c of candidates) {
+    assert.equal(getUsernameValidationError(c), null, `candidate ${c} should be valid`)
+    assert.equal(isReservedOrEmailProviderUsername(c), false)
+  }
+
+  // Filters out email provider words and falls back cleanly for non-Latin names.
+  const safeFromEmail = buildUsernameCandidates('ज़यदेव', '', {
+    email: 'gmailuser@gmail.com',
+    extraSeeds: ['25', '309'],
+    count: 4,
+  })
+  assert.ok(safeFromEmail.length >= 2)
+  for (const c of safeFromEmail) {
+    assert.equal(getUsernameValidationError(c), null, `fallback ${c} should be valid`)
+    assert.equal(isReservedOrEmailProviderUsername(c), false)
+  }
+
+  // Very long names stay strictly <= 30 chars even with numeric suffixes.
+  const longCandidates = buildUsernameCandidates('AlexandriaSuperLongFirstName', 'EvenLongerFamilySurnameHere', {
+    extraSeeds: ['9876', '432'],
+    count: 6,
+  })
+  for (const c of longCandidates) {
+    assert.ok(c.length >= 3 && c.length <= 30, `length out of range for ${c}`)
+    assert.equal(getUsernameValidationError(c), null)
+  }
+})
+
+test('email/username validation and error-to-step routing stay aligned with backend', () => {
+  assert.equal(getEmailValidationError('user@example.com'), null)
+  assert.ok(getEmailValidationError('not-an-email'))
+  assert.equal(getUsernameValidationError('jdlx_team'), 'This username is reserved for JDLX Chat Team.')
+  assert.ok(getUsernameValidationError('my_gmail_acc'))
+  assert.ok(getUsernameValidationError('123456'))
+  assert.equal(getUsernameValidationError('jaydev_01'), null)
+
+  assert.equal(getSignupStepForError('Please enter your full name (at least 2 characters).'), 0)
+  assert.equal(getSignupStepForError("Username '@jaydev' is already taken."), 1)
+  assert.equal(getSignupStepForError('Children under 13 cannot create or use a JDLX Chat account.'), 2)
+  assert.equal(getSignupStepForError('Users aged 13–17 need permission and supervision from a parent or guardian.'), 2)
+  assert.equal(getSignupStepForError('Please select a valid gender.'), 3)
+  assert.equal(getSignupStepForError('An Official Chat account already exists with this mobile number.'), 4)
+  assert.equal(getSignupStepForError('An account with this email already exists.'), 4)
+  assert.equal(getSignupStepForError('Password must include at least one uppercase letter.'), 5)
+  assert.equal(getSignupStepForError('Please accept the Terms & Conditions to create an account.'), 5)
+  assert.equal(getSignupStepForError('Too many registration attempts.'), null)
+})
+
+test('getSignupBuddyGuide produces empathetic state-aware hints without leaking sensitive fields', () => {
+  const nameReady = getSignupBuddyGuide({ stepId: 'name', firstName: 'Jaydev', fullNameValid: true })
+  assert.equal(nameReady.state, 'celebrate')
+  assert.match(nameReady.message, /Jaydev/)
+
+  const checking = getSignupBuddyGuide({ stepId: 'username', firstName: 'Jaydev', autoSuggesting: true })
+  assert.equal(checking.state, 'search')
+
+  const available = getSignupBuddyGuide({
+    stepId: 'username',
+    usernameStatus: { checking: false, available: true, message: '@jaydev is available!' },
+  })
+  assert.equal(available.tone, 'success')
+
+  const contact = getSignupBuddyGuide({
+    stepId: 'contact',
+    email: 'secret@example.com',
+    phone: '98765',
+  })
+  assert.doesNotMatch(contact.message, /secret@example\.com|98765/)
+  assert.match(contact.message, /5 digit/)
+
+  const pwWeak = getSignupBuddyGuide({ stepId: 'security', password: 'password123' })
+  assert.equal(pwWeak.tone, 'warn')
+  assert.doesNotMatch(pwWeak.message, /password123/)
+
+  const ready = getSignupBuddyGuide({
+    stepId: 'security',
+    firstName: 'Jaydev',
+    password: 'StrongPass1',
+    termsAgreed: true,
+  })
+  assert.equal(ready.state, 'love')
+  assert.match(ready.message, /Create account/)
 })

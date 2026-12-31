@@ -1,0 +1,66 @@
+/* Keep the call actions in view on smaller phones and in split screen.
+   These are layout changes only. Rotation must not remount media elements. */
+@media (max-height: 700px) {
+  .call-incoming, .call-voice {
+    padding-top: max(.5rem, env(safe-area-inset-top, 0px));
+    padding-bottom: max(.75rem, env(safe-area-inset-bottom, 0px));
+  }
+  .call-incoming { padding-inline: .75rem; }
+  .call-incoming-profile { padding-block: .75rem; }
+  .call-incoming-profile > div:first-child {
+    height: 6rem;
+    transform: scale(.58);
+  }
+  .call-incoming-profile h2 { margin-top: .75rem; font-size: 1.5rem; }
+  .call-incoming-actions, .call-voice-actions { gap: .75rem; }
+  .call-voice-body { padding-block: .75rem; }
+  .call-voice-avatar { max-width: 7rem; margin-bottom: .75rem; }
+  .call-voice-status { margin-bottom: .75rem; }
+  .call-incoming-card-body { padding: .75rem; }
+  .call-incoming-card-body > div + div { margin-top: .75rem; }
+}
+
+@media (max-height: 515px) {
+  .call-incoming-profile > div:first-child,
+  .call-incoming-card-body > div:first-child,
+  .call-voice-avatar { display: none; }
+  .call-incoming-profile { padding-block: 0; }
+  .call-incoming-card-body > div + div { margin-top: .25rem; }
+  .call-voice-body { padding-block: .25rem; }
+  .call-voice-status { margin-bottom: .25rem; gap: .25rem; }
+  .call-video-preview {
+    width: clamp(4rem, 23dvh, 7rem);
+    aspect-ratio: 4/3;
+    top: 39%;
+    bottom: auto;
+    transform: translateY(-50%);
+    z-index: 1;
+  }
+}
+
+@media (max-height: 400px) {
+  .group-incoming-avatar { display: none; }
+  .group-incoming-avatar + h2 { margin-top: 0; }
+}
+
+@media (max-height: 515px) and (min-width: 520px) {
+  .call-incoming, .call-incoming-card-body, .call-voice-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(16rem, 1.15fr);
+    align-items: center;
+    align-content: center;
+    column-gap: .75rem;
+  }
+  .call-incoming-actions, .call-voice-actions {
+    grid-column: 2;
+    grid-row: 1 / 3;
+  }
+  .call-voice-status { grid-column: 1; }
+  .call-incoming-card { max-width: 42rem; }
+  .call-voice > div > div:first-child { padding-block: .25rem; }
+  .call-incoming-profile > div:first-child { display: flex; }
+  .call-voice-avatar { display: block; max-width: min(23dvh, 6rem); }
+}
+@media (max-height: 355px) and (min-width: 520px) {
+  .call-voice-avatar, .call-incoming-profile > div:first-child { display: none; }
+}

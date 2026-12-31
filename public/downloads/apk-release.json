@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.48",
-  "versionCode": 51,
+  "versionName": "1.2.49",
+  "versionCode": 52,
   "channel": "production",
-  "releaseTitle": "Call PiP & Foreground Service Fixes, Privacy Controls & Biometric Lock Fix",
-  "releasedAt": "2026-12-31T03:07:51Z",
-  "sizeBytes": 4799509,
-  "sha256": "90568e1b330311152a44a4594ef8e2c865c0a575565a80ef834acfa0796e6571",
+  "releaseTitle": "Multi-Step Signup, Birthday Wishes, Email Hardening & Call Fixes",
+  "releasedAt": "2026-12-31T17:36:42Z",
+  "sizeBytes": 4830627,
+  "sha256": "96821d3ea16cf5dc02a5f9893cc7a70ee493f2aa234824ff1eb1b29b4fcd244a",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Fixes video-call PiP auto-dismiss on hang-up, ringing PiP gating, notification connecting status and answer-time Hang up handling, group voice-to-video foreground service upgrades, opt-in contact sync consent, biometric app lock reliability, Sentry event scrubbing, and updated privacy/reporting disclosures.",
+  "summary": "Introduces a 6-step animated signup wizard with auto-suggested unique usernames and Buddy guidance, Date of Birth eligibility and Profile editing, custom animated Month picker, full-screen real-physics Birthday Wishes, existing-user birthday prompt, chat email canonicalization hardening, and call lifecycle/PiP improvements.",
   "highlights": [
     {
-      "category": "Calls, PiP & Notifications",
-      "description": "Closes the floating video-call PiP window automatically when a call ends, arms PiP only once a video call is active, keeps the ongoing notification on Connecting… until media connects, handles Hang up during the answering window, upgrades group voice calls to microphone|camera when enabling video, and removes blanket E2EE claims on incoming-call screens."
+      "category": "Multi-Step Signup & Buddy Guide",
+      "description": "Replaces the long single-page registration form with a clean 6-step wizard featuring directional animations, clickable progress bar, rate-limit-safe unique @username auto-suggestions, server error-to-step recovery, and an inline Buddy step guide."
     },
     {
-      "category": "Privacy & Consent Controls",
-      "description": "Adds explicit per-account contact sync consent, removes broad auto-prompting for contacts, narrows Android FileProvider paths, strips breadcrumbs/nested extras from Sentry reports, and stops setting a hard-coded Start.io privacy string."
+      "category": "Date of Birth & Real-Physics Birthday Wishes",
+      "description": "Adds a custom animated 3x4 Month picker, private Date of Birth storage with 13+ eligibility and 13–17 parental permission checks, existing-user birthday prompt with 7-day snooze, inline Profile DOB updates with countdown, and a full-screen real-physics Birthday Wish celebration with balloons, confetti cannons, interactive cake, and tossable party-hat Buddy."
     },
     {
-      "category": "Safety, App Lock & Release Hardening",
-      "description": "Improves in-app message reporting with child-safety priority, adds guardian help guidance, fixes Capacitor biometric plugin Proxy resolution that could hang the PIN gate, tightens account deletion upload cleanup, and clarifies privacy/terms/deletion/ad disclosures."
+      "category": "Calls & Account Hardening",
+      "description": "Improves direct/group call lifecycle, PiP, notification navigation, and chat email canonicalization and Google identity conflict handling."
     }
   ]
 }

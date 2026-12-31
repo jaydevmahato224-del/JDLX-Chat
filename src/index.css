@@ -5,6 +5,7 @@
 
 @import "tailwindcss";
 @import "./components/privacy-shield.css";
+@import "./components/callLayout.css";
 
 /* The app toggles dark mode via a `.dark` wrapper class (see useChatStore theme +
    App.jsx `dark` class) and overrides the CSS variables under `.dark {}`
@@ -3717,6 +3718,137 @@ button, a, [role="button"], input, textarea, select {
 
 .pt-safe {
   padding-top: max(0.5rem, env(safe-area-inset-top, 0px));
+}
+
+/* Date of Birth picker tray & existing-user Birthday Setup animations (GPU-only). */
+@keyframes jdlxMonthCardIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxMonthPillIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxDobOverlayIn {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+@keyframes jdlxDobCardIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0) scale(0.94);
+  }
+  68% {
+    opacity: 1;
+    transform: translate3d(0, -4px, 0) scale(1.01);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxDobCardOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.96);
+  }
+}
+
+@keyframes jdlxDobSparkPop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.5);
+  }
+  55% {
+    opacity: 1;
+    transform: translate3d(0, -8px, 0) scale(1.1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -18px, 0) scale(0.8);
+  }
+}
+
+.jdlx-month-tray,
+.jdlx-dob-expand {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 190ms ease;
+}
+
+.jdlx-month-tray[data-open="true"],
+.jdlx-dob-expand[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.jdlx-month-tray-inner,
+.jdlx-dob-expand-inner {
+  overflow: hidden;
+}
+
+.jdlx-month-card-anim {
+  transform-origin: top center;
+  animation: jdlxMonthCardIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.jdlx-month-pill {
+  animation: jdlxMonthPillIn 240ms cubic-bezier(0.34, 1.45, 0.64, 1) var(--pill-delay, 0ms) both;
+}
+
+.jdlx-dob-backdrop {
+  animation: jdlxDobOverlayIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.jdlx-dob-card {
+  animation: jdlxDobCardIn 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.jdlx-dob-card[data-closing="true"] {
+  animation: jdlxDobCardOut 200ms ease-in both;
+}
+
+.jdlx-dob-spark {
+  animation: jdlxDobSparkPop 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jdlx-month-tray,
+  .jdlx-dob-expand {
+    transition: none !important;
+  }
+  .jdlx-month-card-anim,
+  .jdlx-month-pill,
+  .jdlx-dob-backdrop,
+  .jdlx-dob-card,
+  .jdlx-dob-spark {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
 }
 
 

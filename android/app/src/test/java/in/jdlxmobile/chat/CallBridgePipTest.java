@@ -1,6 +1,7 @@
 package in.jdlxmobile.chat;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -10,6 +11,24 @@ import android.content.Intent;
 import org.junit.Test;
 
 public class CallBridgePipTest {
+    @Test
+    public void declineOnlyTargetsTheIntendedCallType() {
+        assertEquals("/chat/rooms/7/call/end", CallNotificationHelper.declinePath("7", "4", false));
+        assertEquals("/chat/rooms/7/group-call/4/decline", CallNotificationHelper.declinePath("7", "4", true));
+    }
+
+    @Test
+    public void onlyExplicitActionsForTheMatchingCallAreAllowed() {
+        assertTrue(CallNotificationHelper.validCallAction("answer", "42", "42"));
+        assertTrue(CallNotificationHelper.validCallAction("decline", "42", ""));
+        assertTrue(CallNotificationHelper.validCallAction("ring", "42", "42"));
+        assertFalse(CallNotificationHelper.validCallAction("answer", "42", "43"));
+        assertFalse(CallNotificationHelper.validCallAction("answer", "", ""));
+        assertFalse(CallNotificationHelper.validCallAction("answer", "42/43", ""));
+        assertFalse(CallNotificationHelper.validCallAction("unknown", "42", "42"));
+        assertFalse(CallNotificationHelper.validCallAction(null, "42", "42"));
+    }
+
 
     @Test
     public void systemPipIsArmedOnlyForActiveVideoCalls() {

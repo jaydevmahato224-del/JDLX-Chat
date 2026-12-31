@@ -2287,6 +2287,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const [usernameError, setUsernameError] = useState('')
   const [editBio, setEditBio] = useState('')
   const [editGender, setEditGender] = useState('prefer_not_to_say')
+  const [editDob, setEditDob] = useState('')
+  const [isSavingDob, setIsSavingDob] = useState(false)
   const [isSavingProfile, setIsSavingProfile] = useState(false)
   const [isUploadingAvatar, setIsUploadingAvatar] = useState(false)
   const avatarFileInputRef = useRef(null)
@@ -2532,6 +2534,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     // as if the user had written it.
     setEditBio(currentUser.bio || '')
     setEditGender(currentUser.gender || 'prefer_not_to_say')
+    setEditDob(currentUser.date_of_birth || '')
     // The field is prefilled with a saved (already clean) handle, so any error
     // left over from an earlier edit no longer applies.
     setUsernameError('')
@@ -2726,16 +2729,30 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       toast.error('Full Name cannot be empty')
       return
     }
+    if (editDob) {
+      const { validateSignupDob } = await import('../utils/birthdayWish')
+      const dobCheck = validateSignupDob(editDob)
+      if (!dobCheck.valid) {
+        toast.error(dobCheck.error)
+        return
+      }
+    }
     setIsSavingProfile(true)
     try {
-      const res = await updateChatProfile({
+      const payload = {
         name: editName.trim(),
         username: editUsername.trim() || '',
         bio: editBio.trim(),
-        gender: editGender
-      })
+        gender: editGender,
+      }
+      if (editDob) payload.date_of_birth = editDob
+      const res = await updateChatProfile(payload)
       if (res.success) {
         setUsernameError('')
+        if (editDob) {
+          const { clearDobSetupPromptSnooze } = await import('../utils/birthdayWish')
+          clearDobSetupPromptSnooze(chatUser?.id, typeof localStorage !== 'undefined' ? localStorage : null)
+        }
         toast.success('Profile updated successfully!')
       } else {
         toast.error(res.error || 'Failed to update profile')
@@ -2744,6 +2761,34 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       toast.error(err.message || 'Error updating profile')
     } finally {
       setIsSavingProfile(false)
+    }
+  }
+
+  const handleSaveDobOnly = async (dobIso) => {
+    const { clearDobSetupPromptSnooze, isBirthdayToday, validateSignupDob } = await import('../utils/birthdayWish')
+    const dobCheck = validateSignupDob(dobIso)
+    if (!dobCheck.valid) {
+      toast.error(dobCheck.error)
+      return false
+    }
+    setIsSavingDob(true)
+    try {
+      const res = await updateChatProfile({ date_of_birth: dobCheck.iso })
+      if (!res.success) {
+        toast.error(res.error || 'Could not update birthday')
+        return false
+      }
+      clearDobSetupPromptSnooze(chatUser?.id, typeof localStorage !== 'undefined' ? localStorage : null)
+      toast.success('Birthday updated!')
+      if (isBirthdayToday(dobCheck.iso).isBirthday) {
+        window.dispatchEvent(new CustomEvent('jdlx:replay-birthday-wish'))
+      }
+      return true
+    } catch (err) {
+      toast.error(err.message || 'Error updating birthday')
+      return false
+    } finally {
+      setIsSavingDob(false)
     }
   }
 
@@ -5834,7 +5879,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       const data = event?.detail || {}
       useChatStore.getState().wakeIncomingCallWatcher?.()
       if (data.call_id) {
-        handleCallDeepLink(String(data.call_id), 'ring').catch(() => {})
+        handleCallDeepLink(String(data.call_id), 'ring', data.group_call_id ? 'group' : 'direct').catch(() => {})
       }
     }
     const onCallEndedPush = () => {
@@ -6640,7 +6685,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       window.history.replaceState(window.history.state, document.title, window.location.pathname)
     }
     if (tap.callId) {
-      handleCallDeepLink(tap.callId, tap.action).catch(() => {})
+      handleCallDeepLink(tap.callId, tap.action, tap.callKind).catch(() => {})
       if (!tap.home && (!tap.roomId || (appLockEnabled && !appLockUnlocked))) return
     }
     if (tap.open === 'mood') {
@@ -15885,6 +15930,10 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         setEditBio={setEditBio}
         editGender={editGender}
         setEditGender={setEditGender}
+        editDob={editDob}
+        setEditDob={setEditDob}
+        onSaveDob={handleSaveDobOnly}
+        isSavingDob={isSavingDob}
         isSavingProfile={isSavingProfile}
         onSaveProfile={handleSaveProfile}
         blockedUsers={blockedUsers}

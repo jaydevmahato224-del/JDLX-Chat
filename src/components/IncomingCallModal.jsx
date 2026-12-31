@@ -33,76 +33,61 @@ export default function IncomingCallModal({ nickname }) {
   // fired another answer request (the later ones get 404 "No ringing call")
   // and the call appeared not to connect. The ref blocks the extra taps
   // immediately; the state only drives the disabled/spinner UI.
-  const answeringRef = useRef(false)
-  const [answering, setAnswering] = useState(false)
+  const answeringRef = useRef(null)
+  const [answeringId, setAnsweringId] = useState(null)
+  const answering = Boolean(activeCall?._answering || sameId(answeringId, activeCall?.callId))
   const [fullScreenUi, setFullScreenUi] = useState(() => isFullScreenCallUiEnabled())
 
   useEffect(() => subscribeFullScreenCallUi(setFullScreenUi), [])
 
   const handleAnswer = async () => {
-    if (answeringRef.current) return
-    answeringRef.current = true
+    const callId = activeCall?.callId
+    if (!isIncomingVisible || !callId || answering || sameId(answeringRef.current, callId)) return
+    answeringRef.current = callId
     stopIncomingRingtone()
-    setAnswering(true)
-    // Answering silences the ringtone immediately. If it fails while the call
-    // is still ringing (mic denied, expired offer), resume it — the modal
-    // staying open but silent reads as a missed call.
-    const resumeRingingIfStillIncoming = () => {
-      const state = useChatStore.getState()
-      const call = state.activeCall
-      if (call && call.state === 'ringing' && String(call.callerId) !== String(state.chatUser?.id)) {
-        startIncomingRingtone()
-      }
+    setAnsweringId(callId)
+    const reportFailure = (message) => {
+      const call = useChatStore.getState().activeCall
+      if (call && !sameId(call.callId, callId)) return
+      if (message !== 'Call ended' && message !== 'Call cancelled') toast.error(message || 'Call failed')
     }
     try {
       const res = await answerCall()
-      if (res && !res.success) {
-        toast.error(res.error || 'Call failed')
-        resumeRingingIfStillIncoming()
-      }
+      if (res && !res.success) reportFailure(res.error)
     } catch (e) {
-      toast.error(e?.message || 'Call failed')
-      resumeRingingIfStillIncoming()
+      reportFailure(e?.message)
     } finally {
-      answeringRef.current = false
-      setAnswering(false)
+      if (sameId(answeringRef.current, callId)) {
+        answeringRef.current = null
+        setAnsweringId(null)
+      }
     }
   }
 
-  // Stop ringing on the same clock the caller uses (CALL_RING_TIMEOUT_MS), so
-  // the two sides never disagree about whether the call is still live. The
-  // guard lives INSIDE the effect so the hook order stays stable across renders
-  // (early returns must come after all hooks — rules of hooks).
-  useEffect(() => {
-    const isIncoming = Boolean(
-      activeCall && activeCall.state === 'ringing' && !sameId(activeCall.callerId, chatUser?.id)
-    )
-    if (!isIncoming) return undefined
-    const t = setTimeout(() => {
-      toast('Call timed out')
-      endCall()
-    }, CALL_RING_TIMEOUT_MS)
-    return () => clearTimeout(t)
-  }, [activeCall?.id, activeCall?.callId, activeCall?.roomId, activeCall?.callerId, activeCall?.state, chatUser?.id, endCall])
-
-  // Ring the phone while the prompt is up. Stops on answer/decline, when the
-  // caller hangs up (activeCall cleared) or when this modal unmounts.
-  useEffect(() => {
-    const isIncoming = Boolean(
-      activeCall && activeCall.state === 'ringing' && !sameId(activeCall.callerId, chatUser?.id)
-    )
-    if (!isIncoming) {
-      stopIncomingRingtone()
-      return undefined
-    }
-    unlockSounds()
-    startIncomingRingtone()
-    return () => stopIncomingRingtone()
-  }, [activeCall?.state, activeCall?.callerId, activeCall?.roomId, chatUser?.id])
-
+  const incomingId = activeCall?.callId
   const isIncomingVisible = Boolean(
     activeCall && activeCall.state === 'ringing' && !sameId(activeCall.callerId, chatUser?.id)
   )
+
+  // Use stable call identity so a permission prompt or store update does
+  // not restart the timeout. Never let the old timer end a newer call.
+  useEffect(() => {
+    if (!isIncomingVisible) return undefined
+    const t = setTimeout(() => {
+      const live = useChatStore.getState().activeCall
+      if (live?.state !== 'ringing' || !sameId(live.callId, incomingId)) return
+      toast('Call timed out')
+      endCall({ reason: 'timeout' })
+    }, CALL_RING_TIMEOUT_MS)
+    return () => clearTimeout(t)
+  }, [isIncomingVisible, incomingId, endCall])
+
+  useEffect(() => {
+    if (!isIncomingVisible || answering) return undefined
+    unlockSounds()
+    startIncomingRingtone()
+    return () => stopIncomingRingtone()
+  }, [isIncomingVisible, incomingId, answering])
 
   useEffect(() => {
     if (!isIncomingVisible) return undefined
@@ -165,7 +150,7 @@ export default function IncomingCallModal({ nickname }) {
     const AcceptIcon = isVideo ? Video : Phone
     return (
       <div
-        className={`fixed inset-0 z-[110] flex flex-col justify-between overflow-y-auto overscroll-contain ${isLight ? 'bg-[#f6f7f9] bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(217,119,6,0.06),_transparent_62%),radial-gradient(ellipse_at_bottom,_rgba(5,150,105,0.08),_transparent_55%)]' : 'bg-[#090a0c] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.12),_transparent_55%),radial-gradient(circle_at_center,_rgba(250,204,21,0.07),_transparent_62%),radial-gradient(ellipse_at_bottom,_rgba(16,185,129,0.12),_transparent_55%)]'} px-6 pt-[max(1.5rem,env(safe-area-inset-top,0px))] pb-[max(2.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}
+        className={`call-incoming fixed inset-0 z-[110] flex flex-col justify-between overflow-y-auto overscroll-contain ${isLight ? 'bg-[#f6f7f9] bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(217,119,6,0.06),_transparent_62%),radial-gradient(ellipse_at_bottom,_rgba(5,150,105,0.08),_transparent_55%)]' : 'bg-[#090a0c] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.12),_transparent_55%),radial-gradient(circle_at_center,_rgba(250,204,21,0.07),_transparent_62%),radial-gradient(ellipse_at_bottom,_rgba(16,185,129,0.12),_transparent_55%)]'} px-6 pt-[max(1.5rem,env(safe-area-inset-top,0px))] pb-[max(2.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}
         role="dialog"
         aria-modal="true"
         aria-label="Incoming call"
@@ -182,7 +167,7 @@ export default function IncomingCallModal({ nickname }) {
         </div>
 
         {/* Center hero: calm soft halo + circular caller avatar + name */}
-        <div className={`my-auto flex flex-col items-center justify-center py-8 text-center ${modalMotionClass(presence.isClosing)}`}>
+        <div className={`call-incoming-profile my-auto flex min-w-0 flex-col items-center justify-center py-8 text-center ${modalMotionClass(presence.isClosing)}`}>
           <div className="relative flex items-center justify-center">
             <span
               aria-hidden="true"
@@ -228,7 +213,7 @@ export default function IncomingCallModal({ nickname }) {
         </div>
 
         {/* Bottom WhatsApp-style action dock */}
-        <div className="mx-auto flex w-full max-w-sm flex-col items-center gap-6 shrink-0">
+        <div className="call-incoming-actions mx-auto flex w-full max-w-sm flex-col items-center gap-6 shrink-0">
           <div className="flex w-full flex-wrap items-center justify-center gap-3">
             <SpeakerSwitch
               mode={callSpeakerMode}
@@ -258,13 +243,13 @@ export default function IncomingCallModal({ nickname }) {
               <button
                 type="button"
                 onClick={endCall}
-                disabled={answering}
+                disabled={!isIncomingVisible}
                 className="flex h-[72px] w-[72px] items-center justify-center rounded-full border border-rose-400/50 bg-rose-600 text-white shadow-[0_0_32px_rgba(239,68,68,0.45)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
-                aria-label="Decline call"
+                aria-label={answering ? 'Cancel joining call' : 'Decline call'}
               >
                 <PhoneOff className="h-8 w-8" />
               </button>
-              <span className="text-[13px] font-bold text-rose-500">Decline</span>
+              <span className="text-[13px] font-bold text-rose-500">{answering ? 'Cancel' : 'Decline'}</span>
             </div>
 
             <div className="flex flex-col items-center gap-2">
@@ -272,7 +257,7 @@ export default function IncomingCallModal({ nickname }) {
                 <button
                   type="button"
                   onClick={handleAnswer}
-                  disabled={answering}
+                  disabled={answering || !isIncomingVisible}
                   className="relative z-10 flex h-[72px] w-[72px] items-center justify-center rounded-full border border-emerald-400/60 bg-emerald-500 text-white shadow-[0_12px_32px_-8px_rgba(16,185,129,0.58)] transition-all hover:bg-emerald-400 hover:scale-105 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
                   aria-label={answering ? 'Connecting call' : 'Accept call'}
                 >
@@ -297,7 +282,7 @@ export default function IncomingCallModal({ nickname }) {
       aria-label="Incoming call"
     >
       <div
-        className={`relative w-full max-w-md max-h-[94dvh] rounded-3xl sm:rounded-[32px] border shadow-2xl overflow-hidden flex flex-col ${isLight ? 'border-slate-200 bg-white shadow-slate-900/20' : 'border-white/10 bg-[#090a0c]'} ${modalMotionClass(presence.isClosing)}`}
+        className={`call-incoming-card relative w-full max-w-md max-h-[94dvh] rounded-3xl sm:rounded-[32px] border shadow-2xl overflow-hidden flex flex-col ${isLight ? 'border-slate-200 bg-white shadow-slate-900/20' : 'border-white/10 bg-[#090a0c]'} ${modalMotionClass(presence.isClosing)}`}
       >
         {/* Soft ambient sheen behind the hero */}
         <div
@@ -313,7 +298,7 @@ export default function IncomingCallModal({ nickname }) {
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-          <div className="flex min-h-full flex-col items-center justify-center py-6 sm:py-8 px-4 sm:px-6">
+          <div className="call-incoming-card-body flex min-h-full flex-col items-center justify-center py-6 sm:py-8 px-4 sm:px-6">
           <div className="relative flex items-center justify-center">
             <span
               aria-hidden="true"
@@ -330,7 +315,7 @@ export default function IncomingCallModal({ nickname }) {
             {renderAvatar('h-28 w-28 sm:h-32 sm:w-32')}
           </div>
 
-          <div className="mt-6 sm:mt-7 text-center">
+          <div className="mt-6 sm:mt-7 min-w-0 max-w-full text-center">
             <p className={`text-[22px] sm:text-2xl font-extrabold tracking-tight truncate max-w-full px-2 ${isLight ? 'text-slate-900' : 'text-white'}`}>{displayName}</p>
             <div className="mt-2.5 flex justify-center">
               <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold ${isLight ? 'border-slate-200 bg-slate-50 text-slate-600' : 'border-white/10 bg-white/5 text-zinc-300'}`}>
@@ -370,13 +355,13 @@ export default function IncomingCallModal({ nickname }) {
                 <button
                   type="button"
                   onClick={endCall}
-                  disabled={answering}
+                  disabled={!isIncomingVisible}
                   className="h-14 w-14 shrink-0 rounded-full border border-rose-500/50 bg-rose-600 flex items-center justify-center text-white shadow-[0_0_22px_rgba(239,68,68,0.35)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
-                  aria-label="Decline call"
+                  aria-label={answering ? 'Cancel joining call' : 'Decline call'}
                 >
                   <PhoneOff className="h-6 w-6" />
                 </button>
-                <span className="text-[11px] font-medium text-rose-400">Decline</span>
+                <span className="text-[11px] font-medium text-rose-400">{answering ? 'Cancel' : 'Decline'}</span>
               </div>
               <div className="flex flex-col items-center gap-1.5">
                 <button
@@ -405,11 +390,11 @@ export default function IncomingCallModal({ nickname }) {
                 <button
                   type="button"
                   onClick={handleAnswer}
-                  disabled={answering}
+                  disabled={answering || !isIncomingVisible}
                   className="h-14 w-14 shrink-0 rounded-full border border-emerald-500/50 bg-emerald-600 flex items-center justify-center text-white shadow-[0_0_24px_rgba(16,185,129,0.35)] transition-all hover:bg-emerald-500 hover:scale-105 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
                   aria-label={answering ? 'Connecting call' : 'Accept call'}
                 >
-                  {answering ? <Loader2 className="h-6 w-6 animate-spin" /> : <Phone className="h-6 w-6" />}
+                  {answering ? <Loader2 className="h-6 w-6 animate-spin" /> : isVideo ? <Video className="h-6 w-6" /> : <Phone className="h-6 w-6" />}
                 </button>
                 <span className="text-[11px] font-medium text-emerald-400">
                   {answering ? 'Joining…' : 'Accept'}

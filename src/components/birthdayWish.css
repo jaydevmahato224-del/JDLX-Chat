@@ -1,0 +1,102 @@
+/* Full-screen real-physics Birthday Wish animations (GPU transform/opacity only). */
+
+@keyframes jdlxBdayFadeIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes jdlxBdayCardIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 26px, 0) scale(0.92);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -4px, 0) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxBdayGlow {
+  0%, 100% {
+    opacity: 0.65;
+    transform: translate3d(-50%, 0, 0) scale(0.94);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(-50%, -10px, 0) scale(1.08);
+  }
+}
+
+@keyframes jdlxFlameFlicker {
+  0%, 100% {
+    transform: scaleY(1) scaleX(1) rotate(-3deg);
+    opacity: 0.96;
+  }
+  33% {
+    transform: scaleY(1.16) scaleX(0.9) rotate(4deg);
+    opacity: 1;
+  }
+  66% {
+    transform: scaleY(0.88) scaleX(1.08) rotate(-2deg);
+    opacity: 0.9;
+  }
+}
+
+@keyframes jdlxBdayBubblePop {
+  0% {
+    opacity: 0;
+    transform: translate3d(-50%, 8px, 0) scale(0.9);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0) scale(1);
+  }
+}
+
+.jdlx-bday-overlay {
+  animation: jdlxBdayFadeIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.jdlx-bday-card {
+  animation: jdlxBdayCardIn 540ms cubic-bezier(0.22, 1, 0.36, 1) 80ms both;
+}
+
+.jdlx-bday-glow {
+  animation: jdlxBdayGlow 5.4s ease-in-out infinite;
+}
+
+.jdlx-bday-flame {
+  transform-origin: center bottom;
+  animation: jdlxFlameFlicker 0.68s ease-in-out infinite;
+}
+
+.jdlx-bday-flame:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.jdlx-bday-flame:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.jdlx-bday-speech {
+  animation: jdlxBdayBubblePop 260ms cubic-bezier(0.34, 1.48, 0.64, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jdlx-bday-overlay,
+  .jdlx-bday-card,
+  .jdlx-bday-glow,
+  .jdlx-bday-flame,
+  .jdlx-bday-speech {
+    animation: none !important;
+    opacity: 1 !important;
+  }
+}

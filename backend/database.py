@@ -19,6 +19,7 @@ from urllib3.util import Timeout
 from dotenv import load_dotenv
 
 import music_schema
+from auth import chat_email
 
 # Prefer IPv4 over broken/unreachable IPv6/NAT64 routes.
 # On networks where IPv6 is configured but blackholed, glibc's default IPv6-first
@@ -1642,7 +1643,7 @@ def _check_chat_schema(*, migrate):
         },
         "chat_users": {
             "password_hash", "public_key", "identity_backup", "min_token_iat",
-            "gender", "bio", "profile_image", "last_seen_at",
+            "gender", "date_of_birth", "bio", "profile_image", "last_seen_at",
             "identity_backup_verifier",
         },
         "chat_support_tickets": {
@@ -1711,12 +1712,15 @@ def _check_chat_schema(*, migrate):
         if missing_indexes and not (migrate and missing_indexes <= {"idx_chat_mood_zone", *music_schema.INDEXES}):
             return False
         required_triggers = ("chat_reset_saves_changed", "chat_reset_saves_removed")
+        objects = (*required_triggers, *chat_email.SCHEMA_OBJECTS)
         cur.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?)",
-            required_triggers,
+            "SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger') "
+            f"AND name IN ({','.join('?' for _ in objects)})",
+            objects,
         )
-        found_triggers = {row[0] for row in cur.fetchall()}
-        if not set(required_triggers).issubset(found_triggers):
+        found_objects = {row[0] for row in cur.fetchall()}
+        email_upgrade = not chat_email.schema_ready(found_objects)
+        if not set(required_triggers).issubset(found_objects) or (email_upgrade and not migrate):
             return False
         cur.execute(
             "SELECT COUNT(*) FROM system_settings WHERE key IN ('official_chat_logo', 'official_chat_name')"
@@ -1726,7 +1730,9 @@ def _check_chat_schema(*, migrate):
             return False
         # Apply independent additive upgrades on the fast path. Avoid holding a
         # remote write transaction across hundreds of unrelated startup queries.
-        if missing_tables or missing_indexes:
+        if missing_tables or missing_indexes or email_upgrade:
+            if email_upgrade:
+                chat_email.ensure_schema(cur)
             if "chat_mood_checkins" in missing_tables or "idx_chat_mood_zone" in missing_indexes:
                 _ensure_mood_checkins(cur)
             if missing_tables.intersection(music_schema.TABLES) or missing_indexes.intersection(music_schema.INDEXES):
@@ -3626,6 +3632,7 @@ def init_db():
     )''')
     cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_users_username ON chat_users(LOWER(username))')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_users_phone ON chat_users(phone)')
+    chat_email.ensure_schema(cursor)
     ensure_columns('chat_users', [
         ('password_hash', 'TEXT'),
         # True E2EE: the client-generated ECDH public key (SPKI, base64) is the
@@ -3646,6 +3653,9 @@ def init_db():
         # Required on the Google sign-up completion form so Chat has a
         # discoverable, complete profile before any account is created.
         ('gender', 'TEXT'),
+        # Private ISO date of birth (YYYY-MM-DD) stored only on the owner's
+        # own profile for 13+ eligibility and annual birthday wishes.
+        ('date_of_birth', 'TEXT'),
         # User profile bio / status (WhatsApp style about statement)
         ('bio', "TEXT DEFAULT 'Hey there! I am using JDLX Chat'"),
         # Presence + profile fields referenced by the inbox and group member

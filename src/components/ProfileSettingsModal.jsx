@@ -5,6 +5,7 @@ import {
   Ban,
   Bell,
   Bookmark,
+  Cake,
   Camera,
   Check,
   CheckCircle2,
@@ -52,6 +53,14 @@ import { getFullScreenCallUiPlatformHint, getNativeFullScreenSettingsAction } fr
 import { triggerHaptic } from '../utils/haptics'
 import { pauseBlurShield, protectedMediaProps } from '../utils/screenProtection'
 import BuddySettingsCard from './buddy/BuddySettingsCard'
+import DateOfBirthFields from './DateOfBirthFields'
+import {
+  formatBirthdayCountdown,
+  formatDobDisplay,
+  getDaysUntilNextBirthday,
+  isBirthdayToday,
+  validateSignupDob,
+} from '../utils/birthdayWish'
 
 const BIO_PRESETS = [
   '🌟 Available',
@@ -235,6 +244,10 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   setEditBio,
   editGender,
   setEditGender,
+  editDob = '',
+  setEditDob = null,
+  onSaveDob = null,
+  isSavingDob = false,
   isSavingProfile,
   onSaveProfile,
   blockedUsers = [],
@@ -325,6 +338,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   onStartDirectChat,
 }) {
   const [showGenderEditor, setShowGenderEditor] = useState(false)
+  const [showDobEditor, setShowDobEditor] = useState(false)
   const [showBlockedUsers, setShowBlockedUsers] = useState(false)
   const [blockedSearch, setBlockedSearch] = useState('')
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false)
@@ -333,6 +347,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   useEffect(() => {
     if (!presence?.mounted || profileTab !== 'profile') {
       setShowGenderEditor(false)
+      setShowDobEditor(false)
       setShowBlockedUsers(false)
       setBlockedSearch('')
     }
@@ -868,6 +883,175 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                       )}
                     </div>
                   </div>
+
+                  {/* Date of Birth — private, powers annual Buddy birthday wish */}
+                  {setEditDob && (() => {
+                    const effectiveDob = editDob || chatUser?.date_of_birth || ''
+                    const savedDob = chatUser?.date_of_birth || ''
+                    const formattedDob = formatDobDisplay(effectiveDob)
+                    const dobCheck = editDob ? validateSignupDob(editDob) : null
+                    const bdayToday = Boolean(effectiveDob && isBirthdayToday(effectiveDob).isBirthday)
+                    const countdown = effectiveDob ? getDaysUntilNextBirthday(effectiveDob) : null
+                    const hasDobChanges = Boolean(dobCheck?.valid && dobCheck.iso !== savedDob)
+                    const inlineSaveDisabled = isSavingDob || !dobCheck?.valid || !hasDobChanges
+                    return (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 ml-0.5">
+                          <span className={`text-[10.5px] font-black uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            Date of Birth
+                          </span>
+                          <span className={`text-[10px] font-semibold ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
+                            Private · Only you
+                          </span>
+                        </div>
+                        <div
+                          className={`rounded-2xl border overflow-hidden transition-all duration-200 ${
+                            !formattedDob
+                              ? isLight
+                                ? 'bg-gradient-to-r from-amber-50/90 via-white to-rose-50/60 border-amber-300/80 shadow-[0_8px_22px_-16px_rgba(245,158,11,0.45)]'
+                                : 'bg-gradient-to-r from-amber-500/[0.11] via-[#12141a] to-rose-500/[0.06] border-amber-400/35'
+                              : isLight
+                                ? 'bg-white border-slate-200'
+                                : 'bg-[#0f1114] border-white/[0.08]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            aria-expanded={showDobEditor}
+                            aria-label="Edit date of birth"
+                            onClick={() => {
+                              triggerHaptic('light')
+                              setShowDobEditor((prev) => !prev)
+                            }}
+                            className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                              isLight ? 'hover:bg-amber-50/40' : 'hover:bg-white/[0.03]'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
+                                formattedDob
+                                  ? isLight ? 'bg-amber-100 text-amber-700' : 'bg-amber-400/15 text-[#facc15]'
+                                  : isLight ? 'bg-amber-200/70 text-amber-800' : 'bg-amber-400/20 text-[#facc15]'
+                              }`}>
+                                <Cake className="w-4 h-4" />
+                              </span>
+                              <span className="min-w-0">
+                                <span className={`block text-xs sm:text-sm font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                                  {formattedDob || 'Add your birthday'}
+                                </span>
+                                <span className={`block text-[10.5px] font-medium truncate ${
+                                  bdayToday
+                                    ? isLight ? 'text-amber-700' : 'text-amber-300'
+                                    : isLight ? 'text-slate-500' : 'text-zinc-400'
+                                }`}>
+                                  {formattedDob
+                                    ? (countdown !== null ? `Next wish: ${formatBirthdayCountdown(countdown)}` : 'Birthday wishes active')
+                                    : 'Unlock Buddy’s special birthday wish'}
+                                </span>
+                              </span>
+                            </span>
+                            <span className="flex items-center gap-1.5 shrink-0">
+                              <span
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase tracking-wider border ${
+                                  showDobEditor
+                                    ? isLight
+                                      ? 'bg-slate-100 border-slate-300 text-slate-600'
+                                      : 'bg-white/[0.06] border-white/15 text-zinc-300'
+                                    : isLight
+                                      ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                      : 'bg-yellow-500/15 border-[#facc15]/35 text-[#facc15]'
+                                }`}
+                              >
+                                {showDobEditor ? 'Close' : formattedDob ? 'Edit' : 'Set'}
+                              </span>
+                              <ChevronDown
+                                className={`w-4 h-4 transition-transform duration-200 ${
+                                  showDobEditor ? 'rotate-180' : ''
+                                } ${isLight ? 'text-slate-400' : 'text-zinc-400'}`}
+                              />
+                            </span>
+                          </button>
+
+                          <div className="jdlx-dob-expand" data-open={showDobEditor ? 'true' : 'false'}>
+                            <div className="jdlx-dob-expand-inner">
+                              {showDobEditor && (
+                                <div
+                                  className={`p-3 border-t space-y-2.5 ${
+                                    isLight
+                                      ? 'border-slate-200/80 bg-slate-50/75'
+                                      : 'border-white/[0.06] bg-white/[0.02]'
+                                  }`}
+                                >
+                                  <DateOfBirthFields
+                                    idPrefix="profile-dob"
+                                    value={editDob}
+                                    isLight={isLight}
+                                    compact
+                                    onChange={(iso) => setEditDob(iso)}
+                                  />
+                                  {dobCheck && !dobCheck.valid && (
+                                    <p className="text-[11px] font-semibold text-rose-500" role="alert">
+                                      {dobCheck.error}
+                                    </p>
+                                  )}
+                                  {dobCheck?.valid && (
+                                    <p className={`text-[11px] font-medium ${isLight ? 'text-emerald-700' : 'text-emerald-400'}`}>
+                                      Age {dobCheck.age}
+                                      {dobCheck.requiresParentPermission ? ' · Parent permission applies (13–17)' : ''}
+                                      {' · '}Kept private on your profile.
+                                    </p>
+                                  )}
+                                  {onSaveDob && (
+                                    <div className="flex items-center justify-end gap-2 pt-0.5">
+                                      <button
+                                        type="button"
+                                        disabled={inlineSaveDisabled}
+                                        onClick={async () => {
+                                          triggerHaptic('medium')
+                                          const ok = await onSaveDob(editDob)
+                                          if (ok) setShowDobEditor(false)
+                                        }}
+                                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2 text-[11.5px] font-bold text-[#171204] shadow-sm transition-all active:scale-95 disabled:cursor-not-allowed disabled:opacity-45 hover:bg-amber-300`}
+                                      >
+                                        {isSavingDob ? (
+                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                        ) : (
+                                          <Check className="h-3.5 w-3.5 stroke-[2.6]" />
+                                        )}
+                                        <span>{savedDob ? 'Update Birthday' : 'Save Birthday'}</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {bdayToday && (
+                            <div className={`px-3.5 py-2 border-t flex items-center justify-between gap-2 ${
+                              isLight ? 'border-amber-200/80 bg-amber-50/75' : 'border-amber-400/20 bg-amber-400/[0.08]'
+                            }`}>
+                              <span className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${isLight ? 'text-amber-900' : 'text-amber-200'}`}>
+                                <Sparkles className="w-3.5 h-3.5" />
+                                <span>It&apos;s your birthday today!</span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  window.dispatchEvent(new CustomEvent('jdlx:replay-birthday-wish'))
+                                }}
+                                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1 text-[10.5px] font-bold text-[#171204] hover:bg-amber-300 transition-colors active:scale-95"
+                              >
+                                <Cake className="w-3 h-3" />
+                                <span>Open Wish</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })()}
                 </div>
               </div>
 

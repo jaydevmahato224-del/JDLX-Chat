@@ -27,6 +27,42 @@ import java.util.Map;
  * must work while the WebView is not running (answer / decline).
  */
 public final class CallNotificationHelper {
+    private static final String EXTRA_CALL_ORIGIN = "in.jdlxmobile.chat.CALL_ORIGIN";
+
+    // MainActivity is exported. Bind our own explicit notification action to
+    // its exact URI with a system-issued immutable token. No credentials or
+    // user metadata are carried in the marker.
+    private static PendingIntent callOrigin(Context context, Uri uri, int flags) {
+        Intent marker = new Intent(context, CallActionReceiver.class)
+            .setAction(EXTRA_CALL_ORIGIN)
+            .setData(uri);
+        return PendingIntent.getBroadcast(context, 104, marker, PendingIntent.FLAG_IMMUTABLE | flags);
+    }
+
+    private static void markCallIntent(Context context, Intent intent) {
+        intent.putExtra(EXTRA_CALL_ORIGIN, callOrigin(context, intent.getData(), 0));
+    }
+
+    static boolean validCallAction(String action, String id, String currentId) {
+        if (id == null || id.trim().isEmpty() || id.contains("/")) return false;
+        if (currentId != null && !currentId.isEmpty() && !currentId.equals(id)) return false;
+        return "answer".equals(action) || "ring".equals(action) || "decline".equals(action);
+    }
+
+    @SuppressWarnings("deprecation")
+    static boolean isTrustedCallIntent(Context context, Intent intent) {
+        try {
+            Uri uri = intent.getData();
+            if (uri == null || !Intent.ACTION_VIEW.equals(intent.getAction())
+                || uri.getPathSegments().size() != 1
+                || !validCallAction(uri.getQueryParameter("action"), uri.getLastPathSegment(),
+                    prefs(context).getString(PREF_ACTIVE_CALL_ID, ""))) return false;
+            PendingIntent origin = intent.getParcelableExtra(EXTRA_CALL_ORIGIN);
+            return origin != null && origin.equals(callOrigin(context, uri, PendingIntent.FLAG_NO_CREATE));
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
 
     public static final String CHANNEL_CHAT = "chat";
     public static final String CHANNEL_SILENT = "incoming_call_native";
@@ -39,6 +75,7 @@ public final class CallNotificationHelper {
     public static final String ACTION_DISMISS = "in.jdlxmobile.chat.CALL_DISMISS";
 
     public static final String EXTRA_CALL_ID = "call_id";
+    private static final String EXTRA_GROUP_CALL_ID = "group_call_id";
     public static final String EXTRA_ROOM_ID = "room_id";
     public static final String EXTRA_CALL_TYPE = "call_type";
     public static final String EXTRA_CALLER_NAME = "caller_name";
@@ -59,6 +96,19 @@ public final class CallNotificationHelper {
     private static final long RING_TIMEOUT_MS = 60_000L;
 
     private CallNotificationHelper() { }
+
+    static String declinePath(String roomId, String callId, boolean group) {
+        String base = "/chat/rooms/" + roomId;
+        return group ? base + "/group-call/" + callId + "/decline" : base + "/call/end";
+    }
+
+    private static Uri callUri(Bundle extras, String action) {
+        String id = extras.getString(EXTRA_CALL_ID, "");
+        return new Uri.Builder().scheme("jdlxchat").authority("call").appendPath(id)
+            .appendQueryParameter("action", action)
+            .appendQueryParameter("kind", id.equals(extras.getString(EXTRA_GROUP_CALL_ID)) ? "group" : "direct")
+            .build();
+    }
 
     public static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -169,9 +219,10 @@ public final class CallNotificationHelper {
 
         Intent ringAppIntent = new Intent(
             Intent.ACTION_VIEW,
-            Uri.parse("jdlxchat://call/" + Uri.encode(callId) + "?action=ring")
+            callUri(extras, "ring")
         );
         ringAppIntent.setClass(context, MainActivity.class);
+        markCallIntent(context, ringAppIntent);
         ringAppIntent.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -189,9 +240,10 @@ public final class CallNotificationHelper {
         // 12+ blocks for background activity starts.
         Intent answerIntent = new Intent(
             Intent.ACTION_VIEW,
-            Uri.parse("jdlxchat://call/" + Uri.encode(callId) + "?action=answer")
+            callUri(extras, "answer")
         );
         answerIntent.setClass(context, MainActivity.class);
+        markCallIntent(context, answerIntent);
         answerIntent.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -314,8 +366,9 @@ public final class CallNotificationHelper {
     }
 
     public static void launchAnswer(Context context, Bundle extras) {
-        cancel(context);
-        sendDismiss(context, extras);
+        String callId = extras.getString(EXTRA_CALL_ID, "");
+        if (!validCallAction("answer", callId, prefs(context).getString(PREF_ACTIVE_CALL_ID, ""))) return;
+        dismissForCall(context, callId);
         launchDeepLink(context, extras, "answer");
     }
 
@@ -324,11 +377,14 @@ public final class CallNotificationHelper {
     }
 
     public static void decline(Context context, Bundle extras, final android.content.BroadcastReceiver.PendingResult pendingResult) {
-        cancel(context);
-        sendDismiss(context, extras);
-
         final String callId = extras != null ? extras.getString(EXTRA_CALL_ID, "") : "";
+        if (!validCallAction("decline", callId, prefs(context).getString(PREF_ACTIVE_CALL_ID, ""))) {
+            if (pendingResult != null) pendingResult.finish();
+            return;
+        }
+        dismissForCall(context, callId);
         final String roomId = extras != null ? extras.getString(EXTRA_ROOM_ID, "") : "";
+        final boolean group = callId.equals(extras.getString(EXTRA_GROUP_CALL_ID));
         final String token = prefs(context).getString(PREF_TOKEN, "");
         final String apiBase = prefs(context).getString(PREF_API_BASE, DEFAULT_API_BASE);
 
@@ -349,7 +405,7 @@ public final class CallNotificationHelper {
             HttpURLConnection connection = null;
             try {
                 String base = apiBase.endsWith("/") ? apiBase.substring(0, apiBase.length() - 1) : apiBase;
-                URL url = new URL(base + "/chat/rooms/" + Uri.encode(roomId) + "/call/end");
+                URL url = new URL(base + declinePath(Uri.encode(roomId), Uri.encode(callId), group));
                 connection = (HttpURLConnection) url.openConnection();
                 connection.setRequestMethod("POST");
                 connection.setConnectTimeout(8000);
@@ -378,10 +434,9 @@ public final class CallNotificationHelper {
     }
 
     private static void launchDeepLink(Context context, Bundle extras, String action) {
-        String callId = extras != null ? extras.getString(EXTRA_CALL_ID, "") : "";
-        String uri = "jdlxchat://call/" + Uri.encode(callId) + "?action=" + action;
-        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));
+        Intent intent = new Intent(Intent.ACTION_VIEW, callUri(extras, action));
         intent.setClass(context, MainActivity.class);
+        markCallIntent(context, intent);
         intent.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_CLEAR_TOP

@@ -29,6 +29,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         NativeCrashReporter.install(this);
+        filterCallIntent(getIntent());
         registerPlugin(ScreenProtectionPlugin.class);
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(CallBridgePlugin.class);
@@ -97,6 +98,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onNewIntent(Intent intent) {
+        filterCallIntent(intent);
         setIntent(intent);
         super.onNewIntent(intent);
         if (isCallDeepLink(intent)) {
@@ -108,12 +110,20 @@ public class MainActivity extends BridgeActivity {
         ShareIntentPlugin.captureIntent(this, intent);
     }
 
+    private void filterCallIntent(Intent intent) {
+        // Validate before Capacitor forwards a link to the WebView or the
+        // activity changes its lock-screen visibility.
+        if (isCallDeepLink(intent) && !CallNotificationHelper.isTrustedCallIntent(this, intent)) {
+            intent.setData(null);
+        }
+    }
+
     private static boolean isCallDeepLink(Intent intent) {
         if (intent == null) return false;
         Uri data = intent.getData();
         return data != null
-            && "jdlxchat".equals(data.getScheme())
-            && "call".equals(data.getHost());
+            && "jdlxchat".equalsIgnoreCase(data.getScheme())
+            && "call".equalsIgnoreCase(data.getHost());
     }
 
     /**
@@ -175,10 +185,7 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         if (!"call".equals(data.getHost())) return;
-        CallNotificationHelper.cancel(this);
-        Intent dismiss = new Intent(CallNotificationHelper.ACTION_DISMISS);
-        dismiss.setPackage(getPackageName());
-        sendBroadcast(dismiss);
+        CallNotificationHelper.dismissForCall(this, data.getLastPathSegment());
     }
 
     // Pure helper for unit tests: keeps sourceRectHint strictly inside the

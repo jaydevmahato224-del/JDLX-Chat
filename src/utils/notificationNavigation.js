@@ -60,6 +60,7 @@ export function notificationDataUrl(data) {
   if (data?.room_id != null) params.set('room', data.room_id)
   if (data?.open) params.set('open', data.open)
   if (data?.type === 'incoming_call' && data.call_id) params.set('incoming_call', data.call_id)
+  if (data?.group_call_id) params.set('group_call', '1')
   const query = params.toString()
   return query ? '/chat?' + query : '/chat'
 }
@@ -76,7 +77,10 @@ export function parseNotificationTap(raw, origin, source = 'push') {
       if (!id || id.includes('/')) return null
       if (url.hostname === 'call') {
         const action = url.searchParams.get('action')
-        return { callId: id, action: ['decline', 'ring'].includes(action) ? action : 'answer' }
+        const kind = url.searchParams.get('kind')
+        const call = { callId: id, action: ['decline', 'answer'].includes(action) ? action : 'ring' }
+        if (kind === 'group' || kind === 'direct') call.callKind = kind
+        return call
       }
       if (!['room', 'reconnect', 'capsule'].includes(url.hostname)) return null
       return { roomId: id, reconnect: url.hostname === 'reconnect', capsule: url.hostname === 'capsule' }
@@ -87,7 +91,7 @@ export function parseNotificationTap(raw, origin, source = 'push') {
     const open = params.get('open')
     const callId = params.get('incoming_call')?.trim()
     if (source === 'launch' && !['/chat', '/vibe', '/'].includes(url.pathname)) return null
-    if (callId) return { callId, action: 'ring', roomId }
+    if (callId) return { callId, action: 'ring', roomId, ...(params.get('group_call') === '1' ? { callKind: 'group' } : {}) }
     if (['team', 'requests', 'suggestions'].includes(open)) return { open }
     if (roomId) return { roomId, reconnect: params.get('reconnect') === '1', capsule: params.has('capsule') }
     if (open === 'mood') return { open }
@@ -104,6 +108,7 @@ export function resolveNotificationTap(target, userId, storage) {
   // room. Explicit Answer and Decline buttons only perform their call action.
   if (target.callId) {
     const call = { callId: target.callId, action: target.action }
+    if (target.callKind) call.callKind = target.callKind
     return target.action === 'ring' ? { ...call, home } : call
   }
   return { home }

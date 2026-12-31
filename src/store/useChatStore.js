@@ -4,7 +4,7 @@ import {
   clearPendingMedia, getPendingUpload, nextLocalMessageId, pendingMediaForRoom, registerUpload, releaseUpload,
 } from './pendingMedia'
 import { buildReactionTargetLabel, findAddedReactionEmoji } from '../utils/chatListPreview'
-import toast from 'react-hot-toast'
+import { toast } from 'react-hot-toast'
 import {
   apiFetch,
   bootstrapChatSession,
@@ -412,6 +412,23 @@ const resetCallRestartState = () => {
 // initiateCall still awaiting the mic prompt / ICE fetch can tell the user
 // cancelled and must not resurrect the call when those promises resolve.
 let callStartGeneration = 0
+let outgoingRingTimer = null
+let pendingCallCapture = null
+
+// A captured stream can be live while ICE configuration is still in flight.
+// Hang-up must release it even before it is attached to the connection.
+async function waitForCallIce(stream, icePromise, isCurrent) {
+  if (!isCurrent()) {
+    stream.getTracks().forEach((track) => track.stop())
+    return null
+  }
+  pendingCallCapture = stream
+  try {
+    return await icePromise
+  } finally {
+    if (pendingCallCapture === stream) pendingCallCapture = null
+  }
+}
 let callOutputRevision = 0
 let manualCallOutput = false
 
@@ -553,7 +570,7 @@ function startCallOutput(get, video) {
     peerName,
     peerAvatar: rawPeerAvatar ? resolveMediaUrl(rawPeerAvatar) : '',
     muted: Boolean(state.callIsMuted),
-    callState: activeCall?._answering ? 'connecting' : (activeCall?.state || 'active'),
+    callState: activeCall?._answering || activeCall?._connecting ? 'connecting' : (activeCall?.state || 'active'),
     isGroup: false,
   })
     .then((payload) => {
@@ -654,6 +671,7 @@ const takeIdleCallMicTrack = () => {
 // Park the microphone after a call instead of stopping it, so the next call in
 // this app launch does not trigger the iOS permission prompt again.
 const parkCallMic = (stream) => {
+  if (!isIOSDevice()) return false
   const track = stream?.getAudioTracks().find((t) => t.readyState === 'live')
   if (!track) return false
   if (idleCallMicStream?.getAudioTracks().includes(track)) return true
@@ -3364,8 +3382,11 @@ export const useChatStore = create((set, get) => ({
       { retryOnTransient: true }
     ),
 
-  // Register with Full Name, Username, Phone, Gender, Password
-  registerWithPassword: async ({ fullName, username, phone, gender = '', password, email = '' }) =>
+  // Register with Full Name, Username, Phone, Gender, Date of Birth, Password
+  registerWithPassword: async ({
+    fullName, username, phone, gender = '', password, email = '',
+    dateOfBirth = '', parentalPermission = undefined,
+  }) =>
     performStoreAuth(
       set,
       get,
@@ -3375,6 +3396,8 @@ export const useChatStore = create((set, get) => ({
         username: (username || '').trim(),
         phone: (phone || '').trim(),
         gender: (gender || '').trim(),
+        date_of_birth: (dateOfBirth || '').trim(),
+        ...(parentalPermission !== undefined ? { parental_permission: Boolean(parentalPermission) } : {}),
         password,
         email: (email || '').trim(),
       },
@@ -3382,8 +3405,11 @@ export const useChatStore = create((set, get) => ({
     ),
 
   // Finish a Google sign-up: Google only verifies the email, so the chat
-  // account (username, password, mobile, gender) is created here.
-  completeGoogleSignup: async ({ ticket, fullName, username, phone, gender, password }) =>
+  // account (username, password, mobile, gender, date of birth) is created here.
+  completeGoogleSignup: async ({
+    ticket, fullName, username, phone, gender, password,
+    dateOfBirth = '', parentalPermission = undefined,
+  }) =>
     performStoreAuth(
       set,
       get,
@@ -3394,16 +3420,18 @@ export const useChatStore = create((set, get) => ({
         username: (username || '').trim(),
         phone: (phone || '').trim(),
         gender,
+        date_of_birth: (dateOfBirth || '').trim(),
+        ...(parentalPermission !== undefined ? { parental_permission: Boolean(parentalPermission) } : {}),
         password,
       },
       'Could not complete Google sign-up'
     ),
 
-  // Update Profile details (name, username, bio, gender, profile_image)
-  updateChatProfile: async ({ name, username, bio, gender, profile_image }) => {
+  // Update Profile details (name, username, bio, gender, date_of_birth, profile_image)
+  updateChatProfile: async ({ name, username, bio, gender, date_of_birth, profile_image }) => {
     const token = get().chatToken
     const userId = get().chatUser?.id
-    const fields = { name, username, bio, gender, profile_image }
+    const fields = { name, username, bio, gender, date_of_birth, profile_image }
     set({ loading: true })
     if (!token) {
       set({ loading: false })
@@ -7575,8 +7603,10 @@ export const useChatStore = create((set, get) => ({
   startCallTimer: () => {
     const state = get()
     if (state.callTimerRef) return
+    const started = Date.now() - 1000 * (state.callTimerSeconds || 0)
     const ref = setInterval(() => {
-      set((s) => ({ callTimerSeconds: (s.callTimerSeconds || 0) + 1 }))
+      // WebView timers can be throttled while the screen is off.
+      set((s) => ({ callTimerSeconds: Math.max(s.callTimerSeconds || 0, Math.floor((Date.now() - started) / 1000)) }))
     }, 1000)
     set({ callTimerRef: ref })
   },
@@ -7592,6 +7622,10 @@ export const useChatStore = create((set, get) => ({
     // Invalidate any initiateCall still in flight (mic prompt, ICE fetch,
     // offer POST) so a cancel cannot be undone by a late resolution.
     callStartGeneration += 1
+    clearTimeout(outgoingRingTimer)
+    outgoingRingTimer = null
+    pendingCallCapture?.getTracks().forEach((track) => { try { track.stop() } catch {} })
+    pendingCallCapture = null
     callOutputRevision++
     manualCallOutput = false
     // The call is over: let the keyguard take the app back over.
@@ -8137,7 +8171,8 @@ export const useChatStore = create((set, get) => ({
     if (!activeCall) return
     const outgoing = String(activeCall.callerId) === String(get().chatUser?.id)
     const reason = typeof options?.reason === 'string' ? options.reason : null
-    const fallbackOutcome = reason === 'failed'
+    const fallbackOutcome = reason === 'timeout' ? (outgoing ? 'no_answer' : 'missed')
+      : reason === 'failed'
       ? 'failed'
       : (outgoing ? 'cancelled' : 'declined')
     get().finishCallWithSummary(fallbackOutcome)
@@ -8233,9 +8268,9 @@ export const useChatStore = create((set, get) => ({
 
   toggleVideoCamera: () => {
     const { activeCall, callLocalStream, callIsCameraOff } = get()
-    if (activeCall?.callType !== 'video' || !callLocalStream) return
+    if (activeCall?.callType !== 'video') return
     const nextOff = !callIsCameraOff
-    callLocalStream.getVideoTracks().forEach((t) => { t.enabled = !nextOff })
+    callLocalStream?.getVideoTracks().forEach((t) => { t.enabled = !nextOff })
     set({ callIsCameraOff: nextOff })
   },
 
@@ -8270,7 +8305,12 @@ export const useChatStore = create((set, get) => ({
             ? pc.getTransceivers().find((t) => t.receiver?.track?.kind === 'video')?.sender
             : null)
         if (sender && typeof sender.replaceTrack === 'function') {
-          await sender.replaceTrack(newTrack)
+          try {
+            await sender.replaceTrack(newTrack)
+          } catch (error) {
+            newTrack.stop()
+            throw error
+          }
         }
       }
       const currentStream = get().callLocalStream
@@ -8278,6 +8318,7 @@ export const useChatStore = create((set, get) => ({
         try { newTrack.stop() } catch {}
         return
       }
+      newTrack.enabled = !get().callIsCameraOff
       const updatedStream = new MediaStream([...currentStream.getAudioTracks(), newTrack])
       set({ callLocalStream: updatedStream, callCameraFacing: facing })
     }
@@ -8384,7 +8425,7 @@ export const useChatStore = create((set, get) => ({
       }
       return { success: false, error: 'Could not switch camera' }
     } finally {
-      switchingCallCamera = false
+      if (generation === callStartGeneration) switchingCallCamera = false
     }
   },
 
@@ -8521,6 +8562,7 @@ export const useChatStore = create((set, get) => ({
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return { success: false, error: 'You are offline. Turn on mobile data or Wi-Fi to make a call.' }
     }
+    const beforePreflight = callStartGeneration
     // Busy preflight (advisory): if either side is already in a live call,
     // fail right here with the server's message instead of showing the
     // ringing screen, playing ringback and prompting for the mic — the
@@ -8546,12 +8588,20 @@ export const useChatStore = create((set, get) => ({
         }
       }
     } catch {}
-    // Unlock the audio context inside this tap, otherwise the ringback and the
-    // connect tone are blocked by the autoplay policy.
+    // An incoming call, another tap or logout can win during the busy check.
+    const group = (await import('./useGroupCallStore')).useGroupCallStore.getState()
+    const current = get()
+    if (current.activeCall) {
+      return sameId(current.activeCall.roomId, roomId) && sameId(current.activeCall.callerId, chatUser.id)
+        ? { success: true }
+        : { success: false, error: 'You are already in a call' }
+    }
+    if (group.session || group.starting || group.incoming) return { success: false, error: 'A group call is in progress' }
+    if (beforePreflight !== callStartGeneration || !current.chatToken || !sameId(current.chatUser?.id, chatUser.id)) {
+      return { success: false, error: 'Call cancelled' }
+    }
     unlockSounds()
-    // Starting a call must also silence any ringtone still playing.
     stopAllCallSounds()
-    // Generation for THIS attempt; cleanupCallResources() bumps it on cancel.
     const startGeneration = ++callStartGeneration
 
     const roomConversation = get().conversations.find((c) => sameId(c.id, roomId))
@@ -8600,7 +8650,7 @@ export const useChatStore = create((set, get) => ({
       if (startGeneration === callStartGeneration) get().cleanupCallResources()
       return { success: false, error: errorMsg }
     }
-    const iceServers = await iceServersPromise
+    const iceServers = await waitForCallIce(localStream, iceServersPromise, () => startGeneration === callStartGeneration)
     // The user may have tapped end while the permission prompt / ICE fetch was
     // still pending. Continuing used to set the call up again and POST an
     // offer, ringing the peer after the caller had already cancelled.
@@ -8608,13 +8658,11 @@ export const useChatStore = create((set, get) => ({
       localStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
       return { success: false, error: 'Call cancelled' }
     }
-    set({
-      callLocalStream: localStream,
-      callIsMuted: false,
-      callIsCameraOff: false,
-      callCameraFacing: 'user',
-      callIsMinimized: false
-    })
+    // Mute, camera and minimize controls work during the permission prompt.
+    const { callIsMuted, callIsCameraOff } = get()
+    if (callIsMuted) localStream.getAudioTracks().forEach((track) => { track.enabled = false })
+    if (callIsCameraOff) localStream.getVideoTracks().forEach((track) => { track.enabled = false })
+    set({ callLocalStream: localStream, callCameraFacing: 'user' })
     startCallOutput(get, callType === 'video')
 
     // ICE gathering starts as soon as setLocalDescription() runs, which is
@@ -8735,6 +8783,14 @@ export const useChatStore = create((set, get) => ({
       if (sameId(get().activeRoomId, roomId)) {
         get().fetchRoomCalls(roomId).catch(() => {})
       }
+      // The poll can back off for a long time on a lost network. Give ringing
+      // its own deadline, scoped to this offer, independent of HTTP success.
+      outgoingRingTimer = setTimeout(() => {
+        if (startGeneration === callStartGeneration && get().activeCall?.state === 'ringing') {
+          toast('No answer')
+          get().endCall({ reason: 'timeout' })
+        }
+      }, CALL_RING_TIMEOUT_MS)
       get().pollCallState(roomId, true)
       return { success: true }
     } catch (e) {
@@ -8754,7 +8810,7 @@ export const useChatStore = create((set, get) => ({
     // different conversation now that incoming calls are detected globally.
     const roomId = activeCall?.roomId || activeRoomId
     if (!roomId) return { success: false, error: 'No room' }
-    if (!activeCall || activeCall.state !== 'ringing' || activeCall._answering) {
+    if (!activeCall?.callId || activeCall.state !== 'ringing' || activeCall._answering || sameId(activeCall.callerId, chatUser.id)) {
       return { success: false, error: 'Call is no longer waiting for an answer' }
     }
     const generation = callStartGeneration
@@ -8788,7 +8844,7 @@ export const useChatStore = create((set, get) => ({
       }
       return { success: false, error: describeCallMediaError(e, isVideo) }
     }
-    const iceServers = await iceServersPromise
+    const iceServers = await waitForCallIce(localStream, iceServersPromise, stillCurrent)
     // Respect a mute chosen while the call was still ringing: the mute button
     // is available in the incoming-call modal, and resetting it here turned
     // the microphone on the moment the user answered.
@@ -8843,12 +8899,14 @@ export const useChatStore = create((set, get) => ({
           console.warn('fetch call offer fallback error:', e)
         }
       }
+      if (!stillCurrent()) return { success: false, error: 'Call ended' }
       if (!offerSdp) {
-        if (stillCurrent()) get().cleanupCallResources()
+        get().cleanupCallResources()
         return { success: false, error: 'Call offer not available' }
       }
 
       await pc.setRemoteDescription({ type: 'offer', sdp: get().sanitizeRemoteSdp(offerSdp) })
+      if (!stillCurrent()) return { success: false, error: 'Call ended' }
       callAppliedOfferSdp = offerSdp
       for (const init of pendingCallCandidates.splice(0)) {
         try { await pc.addIceCandidate(init) } catch { /* stale candidate */ }
@@ -8973,18 +9031,16 @@ export const useChatStore = create((set, get) => ({
       restoreOffer()
       return { success: false, error: describeCallMediaError(e, isVideo) }
     }
-    const iceServers = await iceServersPromise
+    const iceServers = await waitForCallIce(localStream, iceServersPromise, () => startGeneration === callStartGeneration)
     if (startGeneration !== callStartGeneration) {
       localStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
       return { success: false, error: 'Call cancelled' }
     }
-    set({
-      callLocalStream: localStream,
-      callIsMuted: false,
-      callIsCameraOff: false,
-      callCameraFacing: 'user',
-      callIsMinimized: false
-    })
+    // Mute, camera and minimize controls work during the permission prompt.
+    const { callIsMuted, callIsCameraOff } = get()
+    if (callIsMuted) localStream.getAudioTracks().forEach((track) => { track.enabled = false })
+    if (callIsCameraOff) localStream.getVideoTracks().forEach((track) => { track.enabled = false })
+    set({ callLocalStream: localStream, callCameraFacing: 'user' })
     startCallOutput(get, isVideo)
 
     try {
@@ -9105,6 +9161,7 @@ export const useChatStore = create((set, get) => ({
     const { chatToken } = get()
     if (!chatToken) return
     const callId = get().activeCall?.callId
+    get().stopPollCallState()
     const abort = new AbortController()
     set({ callAbortController: abort })
     const ringingSince = Date.now()
@@ -9146,15 +9203,15 @@ export const useChatStore = create((set, get) => ({
               calleeId: call.callee_id || null,
               state: 'ringing',
               offerSdp: call.offer_sdp || null,
-              startedAt: call.started_at ? new Date(call.started_at).getTime() : Date.now()
+              startedAt: callEpochMs(call.started_at) || Date.now()
             }
           })
         } else if (state === 'ringing' && isCaller) {
           // No-answer guard: never ring forever, otherwise the stale 'ringing'
           // row keeps blocking new offers ("A call is already in progress").
-          if (Date.now() - ringingSince > CALL_RING_TIMEOUT_MS) {
+          if (get().activeCall?.state === 'ringing' && Date.now() - ringingSince > CALL_RING_TIMEOUT_MS) {
             toast('No answer')
-            await get().endCall()
+            await get().endCall({ reason: 'timeout' })
             break
           }
         } else if (state === 'active') {
@@ -9537,62 +9594,79 @@ export const useChatStore = create((set, get) => ({
   // Native full-screen call screen / notification action lands here through
   // jdlxchat://call/<id>?action=answer|decline. The app may have been killed,
   // so fetch the ringing offer fresh instead of relying on in-memory state.
-  handleCallDeepLink: async (callId, action = 'answer') => {
+  handleCallDeepLink: async (callId, action = 'ring', callKind = null) => {
     const token = get().chatToken
     if (!token) {
       setNativeCallLockScreenMode(false)
       return { success: false, error: 'Not signed in' }
     }
 
-    const actionKey = `${callId || 'latest'}:${action}`
-    if (get().callDeepLinkHandled === actionKey) return { success: true }
-    if (get().activeCall?.state === 'active' || get().activeCall?.state === 'connecting') {
-      setNativeCallLockScreenMode(false)
-      return { success: true }
+    if (!callId || !['ring', 'open', 'answer', 'decline'].includes(action)) {
+      if (!get().activeCall) setNativeCallLockScreenMode(false)
+      return { success: false, error: 'Invalid call action.' }
     }
+    const generation = callStartGeneration
+    const owner = get().chatUser?.id
+    const actionKey = `${callKind || 'unknown'}:${callId}:${action}`
+    if (get().callDeepLinkHandled === actionKey) return { success: true }
+    const conflicts = () => {
+      const active = get().activeCall
+      return active && (active.state !== 'ringing' || active._answering || !sameId(active.callId, callId) || sameId(active.callerId, owner))
+    }
+    if (conflicts()) return { success: true }
+    const stale = () => generation !== callStartGeneration || !get().chatToken ||
+      !sameId(get().chatUser?.id, owner) || get().callDeepLinkHandled !== actionKey || conflicts()
     set({ callDeepLinkHandled: actionKey })
 
     try {
       const res = await apiFetch('/chat/calls/incoming', {
-        headers: { Authorization: `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 10000,
       })
       const json = await res.json()
-      const call = json?.data
+      if (stale()) return { success: true }
+      const { useGroupCallStore } = await import('./useGroupCallStore')
+      if (stale()) return { success: true }
+      const groupStore = useGroupCallStore.getState()
+      if (groupStore.starting || groupStore.session) {
+        set({ callDeepLinkHandled: null })
+        return { success: true }
+      }
+      const call = res.ok && json?.success ? json.data : null
       const groupInvite = (Array.isArray(call?.group_calls) ? call.group_calls : [])
         .find((g) => !callId || String(g.group_call_id) === String(callId))
-      if (groupInvite) {
+      if (groupInvite && !get().activeCall && callKind !== 'direct' && (callKind === 'group' || !sameId(call.call_id, callId))) {
         try {
-          const { useGroupCallStore } = await import('../store/useGroupCallStore')
-          const groupStore = useGroupCallStore.getState()
+          set({ callDeepLinkHandled: null })
           if (action === 'decline') {
             await groupStore.declineGroupInvite(groupInvite)
+            setNativeCallLockScreenMode(false)
             return { success: true }
           }
           if (action === 'ring' || action === 'open') {
             groupStore.noteGroupInvites([groupInvite])
             return { success: true }
           }
-          return groupStore.acceptGroupInvite(groupInvite)
+          const result = await groupStore.acceptGroupInvite(groupInvite)
+          if (!result?.success && !get().activeCall) setNativeCallLockScreenMode(false)
+          return result
         } catch {
+          if (!get().activeCall) setNativeCallLockScreenMode(false)
           return { success: false, error: 'Group call could not be handled' }
         }
       }
-      if (!res.ok || !json.success || call?.state !== 'ringing') {
+      if (callKind === 'group' || !res.ok || !json.success || call?.state !== 'ringing') {
         set({ callDeepLinkHandled: null })
         setNativeCallLockScreenMode(false)
         return { success: false, error: 'This call is no longer ringing.' }
       }
-      if ((action === 'answer' || action === 'decline') && !callId) {
-        set({ callDeepLinkHandled: null })
-        setNativeCallLockScreenMode(false)
-        return { success: false, error: 'Missing call identifier.' }
-      }
-      if (callId && String(call.call_id) !== String(callId)) {
+      if (!sameId(call.call_id, callId) || sameId(call.caller_id, owner) || !call.room_id) {
         set({ callDeepLinkHandled: null })
         setNativeCallLockScreenMode(false)
         return { success: false, error: 'This call is no longer available.' }
       }
 
+      if (groupStore.incoming) groupStore.noteGroupInvites([])
       set({
         activeCall: {
           roomId: call.room_id,
@@ -9602,32 +9676,16 @@ export const useChatStore = create((set, get) => ({
           calleeId: call.callee_id || get().chatUser?.id || null,
           state: 'ringing',
           offerSdp: call.offer_sdp || null,
-          startedAt: call.started_at ? new Date(call.started_at).getTime() : Date.now(),
+          startedAt: callEpochMs(call.started_at) || Date.now(),
           peerName: call.caller_name || call.caller_username || 'Incoming call',
           peerAvatar: call.caller_avatar || null
         }
       })
 
       if (action === 'decline') {
-        try {
-          await apiFetch(`/chat/rooms/${call.room_id}/call/end`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ call_id: call.call_id })
-          })
-        } catch (e) {
-          console.warn('decline call deep link error:', e)
-        }
-        if (sameId(get().activeCall?.callId, call.call_id)) get().cleanupCallResources()
-        setNativeCallLockScreenMode(false)
-        if (sameId(get().activeRoomId, call.room_id)) {
-          get().fetchRoomCalls(call.room_id).catch(() => {})
-        }
+        await get().endCall()
         return { success: true }
       }
-
-      // Call notification tapped (PWA / native): only surface the ringing
-      // modal. Answering needs a user gesture for the mic/camera permission.
       if (action === 'ring' || action === 'open') {
         return { success: true }
       }
@@ -9649,6 +9707,7 @@ export const useChatStore = create((set, get) => ({
       }
       return result
     } catch (e) {
+      if (stale()) return { success: true }
       console.warn('call deep link error:', e)
       set({ callDeepLinkHandled: null })
       setNativeCallLockScreenMode(false)
@@ -9666,7 +9725,7 @@ export const useChatStore = create((set, get) => ({
     if (prev) {
       try { prev.abort() } catch {}
     }
-    if (get().activeCall) return
+    // Keep watching after a remount during a call. The loop pauses until idle.
     const abort = new AbortController()
     set({ callWatchAbortController: abort })
 
@@ -9722,15 +9781,16 @@ export const useChatStore = create((set, get) => ({
         const call = json.data || {}
         // Always sync group invites (including empty arrays) so cancelled or
         // expired invites clear the ringing overlay and stop the ringtone.
-        import('../store/useGroupCallStore')
-          .then((m) => {
-            try {
-              m.useGroupCallStore.getState().noteGroupInvites(
-                Array.isArray(call.group_calls) ? call.group_calls : []
-              )
-            } catch {}
-          })
-          .catch(() => {})
+        const { useGroupCallStore } = await import('./useGroupCallStore')
+        if (abort.signal.aborted || currentCall !== get().activeCall) continue
+        const group = useGroupCallStore.getState()
+        if (group.starting || group.session) {
+          await waitForCallWatcherTick(CALL_WATCH_IDLE_MS)
+          continue
+        }
+        // Never stack a second ringing surface over a direct call.
+        group.noteGroupInvites(call.state === 'ringing' || currentCall ? [] : call.group_calls || [])
+
         if (
           call.state === 'ringing'
           && !sameId(call.caller_id, get().chatUser?.id)
@@ -9746,7 +9806,7 @@ export const useChatStore = create((set, get) => ({
               calleeId: call.callee_id || get().chatUser?.id || null,
               state: 'ringing',
               offerSdp: call.offer_sdp || null,
-              startedAt: call.started_at ? new Date(call.started_at).getTime() : Date.now(),
+              startedAt: callEpochMs(call.started_at) || Date.now(),
               peerName: call.caller_name || call.caller_username || 'Incoming call',
               peerAvatar: call.caller_avatar || null
             }

@@ -177,6 +177,13 @@ test('parseOAuthCallbackParams blocks legacy URL token/user injection and requir
   })
 })
 
+test('a conflicting Google identity offers the existing sign-in options without opening signup', () => {
+  const result = parseOAuthCallbackParams('?error=google_account_conflict')
+  assert.equal(result.type, 'error')
+  assert.match(result.message, /username and password/)
+  assert.equal(result.stripUrl, true)
+})
+
 test('Google configuration failures offer password sign-in without exposing provider details', () => {
   for (const code of ['google_not_configured', 'invalid_client', 'redirect_uri_mismatch']) {
     const result = parseOAuthCallbackParams('?error=' + code)

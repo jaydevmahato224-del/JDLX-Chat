@@ -19,6 +19,7 @@ import jwt
 import requests
 from flask import Blueprint, current_app, redirect, request, session
 
+from auth import chat_email
 from auth.google_config import google_credentials, google_redirect_uri
 from auth.oauth_handoff import issue_handoff_code, normalize_challenge
 from chat_routes import (
@@ -70,23 +71,6 @@ def _verify_signed_oauth_nonce(nonce_token, frontend_url, ref, challenge):
         return False
     expected = _sign_oauth_nonce(raw_nonce, issued_at, frontend_url, ref, challenge)
     return hmac.compare_digest(expected, sig)
-
-
-def _is_chat_account_locked(email):
-    if not email:
-        return False
-    try:
-        conn = get_db()
-        try:
-            row = conn.execute(
-                "SELECT is_active FROM chat_users WHERE LOWER(email) = ? LIMIT 1",
-                (email.strip().lower(),),
-            ).fetchone()
-            return bool(row is not None and not row["is_active"])
-        finally:
-            conn.close()
-    except Exception:
-        return False
 
 
 def _redirect_uri():
@@ -152,27 +136,33 @@ def _chat_signup_ticket(email, name, picture, google_sub):
 
 def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, picture):
     """Find/create the chat identity and return the frontend to the app."""
-    if email.lower() == "team@jdlxchat.in":
+    if not challenge and not frontend_url.startswith(("http://", "https://")):
+        return _error_redirect(frontend_url, True, "pkce_required")
+    email = chat_email.clean_address(email)
+    if email == "team@jdlxchat.in":
         return _error_redirect(frontend_url, native, "account_locked")
+    if not google_sub or not email:
+        return _error_redirect(frontend_url, native, "google_email_missing")
     conn = get_db()
     try:
         cursor = conn.cursor()
-        # Match Google identity first; only fall back to email when no google_sub
-        # match exists. This prevents two different Google accounts sharing one
-        # email from being merged into a single chat identity.
-        user = None
-        if google_sub:
+        # A linked subject is stable even if Google changes its email address.
+        cursor.execute(
+            """SELECT id, google_sub, email, profile_image, role, is_active
+                 FROM chat_users WHERE google_sub = ?""",
+            (google_sub,),
+        )
+        user = cursor.fetchone()
+        if not user:
             cursor.execute(
-                "SELECT * FROM chat_users WHERE google_sub = ? ORDER BY id LIMIT 1",
-                (google_sub,),
+                f"""SELECT id, google_sub, email, profile_image, role, is_active
+                      FROM chat_users WHERE ({chat_email.KEY_SQL}) = ? LIMIT 2""",
+                (chat_email.mailbox_key(email),),
             )
-            user = cursor.fetchone()
-        if not user and email:
-            cursor.execute(
-                "SELECT * FROM chat_users WHERE LOWER(email) = ? ORDER BY id LIMIT 1",
-                (email.lower(),),
-            )
-            user = cursor.fetchone()
+            matches = cursor.fetchall()
+            if len(matches) > 1:
+                return _error_redirect(frontend_url, native, "google_account_conflict")
+            user = matches[0] if matches else None
 
         if not user:
             ticket = _chat_signup_ticket(email, name, picture, google_sub)
@@ -183,19 +173,37 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
         user = dict(user)
         if user.get("role") == "team_system" or not user.get("is_active", 1):
             return _error_redirect(frontend_url, native, "account_locked")
-        if google_sub and not user.get("google_sub"):
+        if user.get("google_sub") and user["google_sub"] != google_sub:
+            return _error_redirect(frontend_url, native, "google_account_conflict")
+        if not user.get("google_sub"):
+            # Preserve the verified exact-address flow. Never use an alias
+            # alone to link Google to an existing password account.
+            if user["email"].strip().lower() != email:
+                return _error_redirect(frontend_url, native, "google_account_conflict")
             cursor.execute(
-                "UPDATE chat_users SET google_sub = ? WHERE id = ?",
-                (google_sub, user["id"]),
+                """UPDATE chat_users SET google_sub = ?
+                   WHERE id = ? AND email = ? AND google_sub IS ?
+                     AND is_active = 1 AND role IS NOT 'team_system'
+                   RETURNING id""",
+                (google_sub, user["id"], user["email"], user.get("google_sub")),
             )
+            # Some libSQL cursors report connection-wide row counts. Consume
+            # RETURNING completely before committing the link.
+            if not cursor.fetchall():
+                return _error_redirect(frontend_url, native, "google_account_conflict")
         refresh_google_profile_image(cursor, user["id"], user.get("profile_image"), picture)
         conn.commit()
 
         cursor.execute(
-            "SELECT id, google_sub, email, phone, name, username, profile_image, gender, role, is_active FROM chat_users WHERE id = ?",
+            "SELECT id, google_sub, email, phone, name, username, profile_image, gender, date_of_birth, role, is_active FROM chat_users WHERE id = ?",
             (user["id"],),
         )
-        user = dict(cursor.fetchone())
+        current = cursor.fetchone()
+        if not current or not current["is_active"] or current["role"] == "team_system":
+            return _error_redirect(frontend_url, native, "account_locked")
+        if current["google_sub"] != google_sub:
+            return _error_redirect(frontend_url, native, "google_account_conflict")
+        user = dict(current)
 
         token, refresh_token = issue_chat_token(
             user["id"],
@@ -230,27 +238,14 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
                 frontend_url, native, {"code": code, "flow": "chat"}
             )
 
-        if frontend_url.startswith(("http://", "https://")):
-            # Web client without a PKCE challenge (legacy callers/tests): never
-            # release session tokens or user objects through the URL; return
-            # a single-use short-TTL handoff code instead, and the frontend
-            # refuses code redemption unless it holds a matching PKCE verifier.
-            code = issue_handoff_code(
-                cursor,
-                user["id"],
-                handoff_user,
-                token,
-                "",
-            )
-            conn.commit()
-            return _login_redirect(
-                frontend_url, False, {"code": code, "flow": "chat"}
-            )
-
-        # Native custom-scheme callbacks must always carry a PKCE challenge so
-        # session tokens never appear in custom-scheme URLs or cookies.
+        # Legacy web clients still receive only a short-lived handoff code.
+        code = issue_handoff_code(cursor, user["id"], handoff_user, token, "")
         conn.commit()
-        return _error_redirect(frontend_url, True, "pkce_required")
+        return _login_redirect(frontend_url, False, {"code": code, "flow": "chat"})
+    except Exception as exc:
+        if chat_email.identity_conflict(exc):
+            return _error_redirect(frontend_url, native, "google_account_conflict")
+        raise
     finally:
         conn.close()
 
@@ -356,9 +351,6 @@ def chat_google_callback():
         return _error_redirect(frontend_url, native, "google_email_missing")
     if userinfo.get("email_verified") is not True:
         return _error_redirect(frontend_url, native, "google_email_unverified")
-
-    if _is_chat_account_locked(email):
-        return _error_redirect(frontend_url, native, "account_locked")
 
     name = str(userinfo.get("name") or email.split("@")[0]).strip()[:120]
     picture = str(userinfo.get("picture") or "").strip()

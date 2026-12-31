@@ -175,6 +175,9 @@ export function mapOAuthErrorMessage(errorCode) {
   if (errorCode === 'account_locked') {
     return 'This account is temporarily locked. Please try again later.'
   }
+  if (errorCode === 'google_account_conflict') {
+    return 'Use the Google account you linked earlier, or sign in with your username and password. Contact support if you need help.'
+  }
   if (errorCode === 'google_failed' || errorCode === 'google_auth_failed') {
     return 'Google login failed. Please try again.'
   }

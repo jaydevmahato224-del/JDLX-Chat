@@ -41,6 +41,7 @@ from notifications.dispatch import (
 )
 from notifications.notification_service import send_chat_device_push, send_chat_push
 from utils.response_utils import success_response, error_response, json_dict_body
+from auth import chat_email
 from auth.oauth_handoff import consume_handoff_code, delete_handoff_code
 
 _ORIGINAL_GET_DB = get_db
@@ -1258,7 +1259,7 @@ def _parse_chat_login_identifier(identifier):
     identifier = (identifier or '').strip()
     if is_valid_chat_email(identifier):
         clean_email = identifier.lower()
-        return {'kind': 'email', 'value': clean_email, 'acct_key': f"email:{clean_email}"}
+        return {'kind': 'email', 'value': clean_email, 'acct_key': f"email:{chat_email.mailbox_key(clean_email)}"}
     # Handles may legitimately contain ten digits alongside letters. Only
     # phone-shaped input should lose its formatting and country prefix.
     if re.fullmatch(r'[+0-9().\s-]+', identifier):
@@ -2032,7 +2033,7 @@ def get_chat_user_row(conn, chat_user_id):
     """Fetch the Official Chat identity row (chat_users) or None."""
     cursor = conn.cursor()
     cursor.execute(
-        """SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active,
+        """SELECT id, google_sub, email, phone, name, username, gender, date_of_birth, profile_image, role, is_active,
                   CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
            FROM chat_users WHERE id = ?""",
         (chat_user_id,)
@@ -2091,7 +2092,8 @@ CHAT_EMAIL_RE = re.compile(r'^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$')
 
 def is_valid_chat_email(value):
     """True for a syntactically valid email address (lowercased compare)."""
-    return bool(CHAT_EMAIL_RE.match(str(value or '').strip().lower()))
+    email = str(value or '').strip().lower()
+    return bool(CHAT_EMAIL_RE.fullmatch(email)) and chat_email.mailbox_key(email) != '@gmail.com'
 
 
 def chat_password_policy_error(password):
@@ -2114,6 +2116,34 @@ def chat_password_policy_error(password):
 
 CHAT_GENDERS = {'male', 'female', 'other', 'prefer_not_to_say'}
 MAX_SYNC_CONTACTS = 1000
+CHAT_MIN_AGE = 13
+CHAT_MAX_AGE = 120
+_ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+
+def validate_chat_date_of_birth(raw_dob, today=None):
+    """Validate an ISO YYYY-MM-DD birth date and enforce the 13+ age policy.
+
+    Returns (iso_dob, age_years, error_message).
+    """
+    value = str(raw_dob or '').strip()
+    if not _ISO_DATE_RE.match(value):
+        return None, None, "Please enter a valid date of birth (YYYY-MM-DD)."
+    try:
+        dob = datetime.date.fromisoformat(value)
+    except ValueError:
+        return None, None, "Please enter a valid calendar date of birth."
+
+    today = today or datetime.date.today()
+    if dob > today:
+        return None, None, "Date of birth cannot be in the future."
+
+    age = (today.year - dob.year) - ((today.month, today.day) < (dob.month, dob.day))
+    if age > CHAT_MAX_AGE:
+        return None, None, "Please enter a valid date of birth."
+    if age < CHAT_MIN_AGE:
+        return None, age, "Children under 13 cannot create or use a JDLX Chat account, even with permission."
+    return dob.isoformat(), age, None
 
 
 def normalize_chat_phone(raw_phone):
@@ -2130,6 +2160,7 @@ def normalize_chat_phone(raw_phone):
     return digits if len(digits) == 10 else ''
 
 
+@chat_email.conflict_response
 def create_chat_identity(full_name='', username='', phone='', email='', password=None):
     """Validate + create a NEW CHAT identity. Returns the chat user dict, or an
     (error_response, status) tuple on validation failure.
@@ -2144,7 +2175,7 @@ def create_chat_identity(full_name='', username='', phone='', email='', password
     never read or written here, so Chat and Store sessions/data can never mix.
     """
     full_name = (full_name or '').strip()
-    email = (email or '').strip().lower()
+    email = chat_email.clean_address(email)
     phone = (phone or '').strip()
     cleaned_phone = normalize_chat_phone(phone)
 
@@ -2177,17 +2208,15 @@ def create_chat_identity(full_name='', username='', phone='', email='', password
             if cursor.fetchone():
                 return error_response("An Official Chat account already exists with this mobile number. Please sign in with your password.", 409)
 
-        if email:
-            cursor.execute("SELECT id FROM chat_users WHERE LOWER(email) = ?", (email,))
-            if cursor.fetchone():
-                return error_response("An Official Chat account already exists with this email. Please sign in with your password or use Google login.", 409)
+        if chat_email.taken(cursor, email):
+            return error_response(chat_email.CONFLICT, 409)
 
         cursor.execute(
             "INSERT INTO chat_users (email, phone, name, username, password_hash, role) VALUES (?, ?, ?, ?, ?, 'customer')",
             (email or None, cleaned_phone or None, full_name, clean_username, pw_hash)
         )
         conn.commit()
-        cursor.execute("SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active FROM chat_users WHERE id = ?", (cursor.lastrowid,))
+        cursor.execute("SELECT id, google_sub, email, phone, name, username, gender, date_of_birth, profile_image, role, is_active FROM chat_users WHERE id = ?", (cursor.lastrowid,))
         return dict(cursor.fetchone())
     finally:
         conn.close()
@@ -2626,7 +2655,7 @@ def chat_exchange_handoff():
         # Re-validate the authenticated user row server-side at redemption time
         # and ensure private auth columns never leave the server.
         cursor.execute(
-            """SELECT id, google_sub, email, phone, name, username, profile_image, gender, role, is_active,
+            """SELECT id, google_sub, email, phone, name, username, profile_image, gender, date_of_birth, role, is_active,
                       CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
                FROM chat_users WHERE id = ? LIMIT 1""",
             (chat_user['id'],),
@@ -2795,21 +2824,19 @@ def chat_auth_delete_account():
     try:
         cursor = conn.cursor()
         if parsed['kind'] == 'email':
-            cursor.execute(
-                "SELECT id, email, phone, username, role, password_hash FROM chat_users WHERE LOWER(email) = ? LIMIT 1",
-                (parsed['value'],),
-            )
+            row = chat_email.password_user(cursor, parsed['value'])
         elif parsed['kind'] == 'phone':
             cursor.execute(
                 "SELECT id, email, phone, username, role, password_hash FROM chat_users WHERE phone = ? LIMIT 1",
                 (parsed['value'],),
             )
+            row = cursor.fetchone()
         else:
             cursor.execute(
                 "SELECT id, email, phone, username, role, password_hash FROM chat_users WHERE LOWER(username) = ? LIMIT 1",
                 (parsed['value'],),
             )
-        row = cursor.fetchone()
+            row = cursor.fetchone()
 
         if not row or (row['role'] or '') == 'team_system' or not row['password_hash']:
             # Constant-cost verification prevents account enumeration.
@@ -3341,7 +3368,7 @@ def chat_login_mobile():
     full_name = (data.get('full_name') or data.get('name') or '').strip()
     raw_username = (data.get('username') or '').strip().lstrip('@').lower().strip()
     phone = (data.get('phone') or '').strip()
-    email = (data.get('email') or '').strip().lower()
+    email = chat_email.clean_address(data.get('email'))
     password = data.get('password')
 
     chat_user = create_chat_identity(
@@ -3428,6 +3455,7 @@ def chat_auth_check_username():
 
 
 @chat_bp.route('/auth/register', methods=['POST'])
+@chat_email.conflict_response
 def chat_auth_register():
     """Register a new Official Chat user with full name, unique handle, mobile, and password."""
     client_ip = get_client_ip_address()
@@ -3441,8 +3469,9 @@ def chat_auth_register():
     raw_username = (data.get('username') or '').strip()
     phone = (data.get('phone') or '').strip()
     password = data.get('password') or ''
-    email = (data.get('email') or '').strip().lower()
+    email = chat_email.clean_address(data.get('email'))
     gender = (data.get('gender') or '').strip().lower()
+    raw_dob = (data.get('date_of_birth') or '').strip()
 
     if not full_name or len(full_name) < 2:
         return error_response("Please enter your full name (at least 2 characters).", 400)
@@ -3470,6 +3499,14 @@ def chat_auth_register():
     if gender and gender not in CHAT_GENDERS:
         return error_response("Please select a valid gender.", 400)
 
+    date_of_birth = None
+    if raw_dob:
+        date_of_birth, dob_age, dob_err = validate_chat_date_of_birth(raw_dob)
+        if dob_err:
+            return error_response(dob_err, 400)
+        if dob_age is not None and dob_age < 18 and 'parental_permission' in data and not data.get('parental_permission'):
+            return error_response("Users aged 13–17 need permission and supervision from a parent or guardian.", 400)
+
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -3491,19 +3528,17 @@ def chat_auth_register():
             )
 
         # 3. Check email if provided
-        if email:
-            cursor.execute("SELECT id FROM chat_users WHERE LOWER(email) = ? LIMIT 1", (email,))
-            if cursor.fetchone():
-                return error_response("An account with this email already exists. Please sign in or use Google login.", 409)
+        if chat_email.taken(cursor, email):
+            return error_response(chat_email.CONFLICT, 409)
 
         pw_hash = generate_password_hash(password)
         cursor.execute(
-            """INSERT INTO chat_users (name, username, phone, email, password_hash, gender, role)
-               VALUES (?, ?, ?, ?, ?, ?, 'customer')""",
-            (full_name, clean_u, cleaned_phone, email or None, pw_hash, gender or None)
+            """INSERT INTO chat_users (name, username, phone, email, password_hash, gender, date_of_birth, role)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'customer')""",
+            (full_name, clean_u, cleaned_phone, email or None, pw_hash, gender or None, date_of_birth)
         )
         new_id = cursor.lastrowid
-        cursor.execute("SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active FROM chat_users WHERE id = ?", (new_id,))
+        cursor.execute("SELECT id, google_sub, email, phone, name, username, gender, date_of_birth, profile_image, role, is_active FROM chat_users WHERE id = ?", (new_id,))
         chat_user = dict(cursor.fetchone())
 
         chat_token, refresh_token = issue_chat_token(
@@ -3553,6 +3588,7 @@ def refresh_google_profile_image(cursor, user_id, previous_image, picture):
 
 
 @chat_bp.route('/auth/google/complete', methods=['POST'])
+@chat_email.conflict_response
 def chat_google_complete_signup():
     """Finish a Google sign-up by collecting the details Chat needs.
 
@@ -3581,7 +3617,7 @@ def chat_google_complete_signup():
         return error_response("Invalid Google sign-up session.", 401)
 
     google_sub = (payload.get('google_sub') or '').strip()
-    email = (payload.get('email') or '').strip().lower()
+    email = chat_email.clean_address(payload.get('email'))
     picture = (payload.get('picture') or '').strip() or None
     existing_user_id = payload.get('existing_user_id')
     # An existing account linking Google is a sign-in, not a registration.
@@ -3596,6 +3632,7 @@ def chat_google_complete_signup():
     raw_username = (data.get('username') or '').strip()
     phone = (data.get('phone') or '').strip()
     gender = (data.get('gender') or '').strip().lower()
+    raw_dob = (data.get('date_of_birth') or '').strip()
     password = data.get('password') or ''
 
     if not full_name or len(full_name) < 2:
@@ -3605,6 +3642,13 @@ def chat_google_complete_signup():
         return error_response(u_err, 400)
     if gender not in CHAT_GENDERS:
         return error_response("Please select your gender.", 400)
+    date_of_birth = None
+    if raw_dob:
+        date_of_birth, dob_age, dob_err = validate_chat_date_of_birth(raw_dob)
+        if dob_err:
+            return error_response(dob_err, 400)
+        if dob_age is not None and dob_age < 18 and 'parental_permission' in data and not data.get('parental_permission'):
+            return error_response("Users aged 13–17 need permission and supervision from a parent or guardian.", 400)
     pw_policy_err = chat_password_policy_error(password)
     if pw_policy_err:
         return error_response(pw_policy_err, 400)
@@ -3620,15 +3664,24 @@ def chat_google_complete_signup():
 
         target_id = None
         if existing_user_id:
-            cursor.execute("SELECT id, google_sub, email, profile_image FROM chat_users WHERE id = ?", (existing_user_id,))
+            cursor.execute("SELECT id, google_sub, email, profile_image, is_active, role FROM chat_users WHERE id = ?", (existing_user_id,))
             existing = cursor.fetchone()
             if not existing:
                 return error_response("Account no longer exists. Please sign in with Google again.", 404)
+            if not existing['is_active'] or existing['role'] == 'team_system':
+                return error_response("This chat account is inactive. Please contact support.", 403)
             if existing['google_sub'] and existing['google_sub'] != google_sub:
                 return error_response("This account is linked to a different Google account.", 403)
-            if existing['email'] and existing['email'].lower() != email:
+            if existing['email'] and existing['email'].strip().lower() != email:
                 return error_response("This account email does not match the Google account.", 403)
             target_id = existing['id']
+
+        if chat_email.taken(cursor, email, excluding=target_id):
+            return error_response(chat_email.CONFLICT, 409)
+        cursor.execute("SELECT id FROM chat_users WHERE google_sub = ? AND id IS NOT ? LIMIT 1",
+                       (google_sub, target_id))
+        if cursor.fetchone():
+            return error_response("This Google account is already registered. Please sign in.", 409)
 
         cursor.execute("SELECT id FROM chat_users WHERE LOWER(username) = ? LIMIT 1", (clean_u,))
         taken = cursor.fetchone()
@@ -3643,27 +3696,28 @@ def chat_google_complete_signup():
         if target_id:
             cursor.execute(
                 """UPDATE chat_users
-                   SET name = ?, username = ?, phone = ?, gender = ?, password_hash = ?,
-                       google_sub = ?, email = ?,
-                       is_active = 1
-                   WHERE id = ?""",
-                (full_name, clean_u, cleaned_phone, gender, pw_hash,
-                 google_sub, email, target_id)
+                   SET name = ?, username = ?, phone = ?, gender = ?,
+                       date_of_birth = COALESCE(?, date_of_birth), password_hash = ?,
+                       google_sub = ?, email = ?
+                   WHERE id = ? AND is_active = 1 AND role IS NOT 'team_system'
+                     AND google_sub IS ? AND email IS ?
+                   RETURNING id""",
+                (full_name, clean_u, cleaned_phone, gender, date_of_birth, pw_hash,
+                 google_sub, email, target_id, existing['google_sub'], existing['email'])
             )
+            if not cursor.fetchall():
+                return error_response("Account details changed. Please sign in again.", 409)
             refresh_google_profile_image(cursor, target_id, existing['profile_image'], picture)
         else:
-            cursor.execute("SELECT id FROM chat_users WHERE LOWER(email) = ? LIMIT 1", (email,))
-            if cursor.fetchone():
-                return error_response("An account already exists with this email. Please sign in instead.", 409)
             cursor.execute(
-                """INSERT INTO chat_users (google_sub, email, phone, name, username, password_hash, gender, profile_image, role)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'customer')""",
-                (google_sub, email, cleaned_phone, full_name, clean_u, pw_hash, gender, picture)
+                """INSERT INTO chat_users (google_sub, email, phone, name, username, password_hash, gender, date_of_birth, profile_image, role)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'customer')""",
+                (google_sub, email, cleaned_phone, full_name, clean_u, pw_hash, gender, date_of_birth, picture)
             )
             target_id = cursor.lastrowid
 
         cursor.execute(
-            "SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active FROM chat_users WHERE id = ?",
+            "SELECT id, google_sub, email, phone, name, username, gender, date_of_birth, profile_image, role, is_active FROM chat_users WHERE id = ?",
             (target_id,)
         )
         chat_user = dict(cursor.fetchone())
@@ -3732,20 +3786,16 @@ def chat_auth_login():
         cursor = conn.cursor()
         user_row = None
         if parsed['kind'] == 'email':
-            cursor.execute(
-                "SELECT id, google_sub, email, phone, name, username, password_hash, profile_image, gender, role, is_active FROM chat_users WHERE LOWER(email) = ? LIMIT 1",
-                (parsed['value'],)
-            )
-            user_row = cursor.fetchone()
+            user_row = chat_email.password_user(cursor, parsed['value'])
         elif parsed['kind'] == 'phone':
             cursor.execute(
-                "SELECT id, google_sub, email, phone, name, username, password_hash, profile_image, gender, role, is_active FROM chat_users WHERE phone = ? LIMIT 1",
+                "SELECT id, google_sub, email, phone, name, username, password_hash, profile_image, gender, date_of_birth, role, is_active FROM chat_users WHERE phone = ? LIMIT 1",
                 (parsed['value'],)
             )
             user_row = cursor.fetchone()
         else:
             cursor.execute(
-                "SELECT id, google_sub, email, phone, name, username, password_hash, profile_image, gender, role, is_active FROM chat_users WHERE LOWER(username) = ? LIMIT 1",
+                "SELECT id, google_sub, email, phone, name, username, password_hash, profile_image, gender, date_of_birth, role, is_active FROM chat_users WHERE LOWER(username) = ? LIMIT 1",
                 (parsed['value'],)
             )
             user_row = cursor.fetchone()
@@ -7829,7 +7879,7 @@ def chat_auth_session():
     try:
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT id, name, username, email, phone, gender, profile_image, role, bio,
+            """SELECT id, name, username, email, phone, gender, date_of_birth, profile_image, role, bio,
                       CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
                FROM chat_users WHERE id = ?""",
             (user_id,)
@@ -7872,7 +7922,7 @@ def chat_user_profile():
         cursor = conn.cursor()
         if request.method == 'GET':
             cursor.execute(
-                """SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active, bio, created_at, public_key,
+                """SELECT id, google_sub, email, phone, name, username, gender, date_of_birth, profile_image, role, is_active, bio, created_at, public_key,
                           CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
                    FROM chat_users WHERE id = ?""",
                 (user_id,)
@@ -7930,6 +7980,18 @@ def chat_user_profile():
         if gender not in valid_genders:
             gender = current_user.get('gender')
 
+        # 4b. Date of Birth (private to owner; enforces 13+ policy whenever updated)
+        date_of_birth = current_user.get('date_of_birth')
+        has_dob_update = False
+        if 'date_of_birth' in data:
+            raw_dob = str(data.get('date_of_birth') or '').strip()
+            if raw_dob:
+                validated_dob, _dob_age, dob_err = validate_chat_date_of_birth(raw_dob)
+                if dob_err:
+                    return error_response(dob_err, 400)
+                date_of_birth = validated_dob
+                has_dob_update = True
+
         # 5. Profile Image
         if 'profile_image' in data:
             profile_image = (str(profile_image).strip() or None) if profile_image is not None else None
@@ -7951,6 +8013,8 @@ def chat_user_profile():
         validated = {'name': name, 'username': final_username, 'bio': bio,
                      'gender': gender, 'profile_image': profile_image}
         updates = {column: value for column, value in validated.items() if column in data}
+        if has_dob_update:
+            updates['date_of_birth'] = date_of_birth
         if updates:
             assignments = ', '.join(f"{column} = ?" for column in updates)
             cursor.execute(f"UPDATE chat_users SET {assignments} WHERE id = ?",
@@ -7958,7 +8022,7 @@ def chat_user_profile():
         conn.commit()
 
         cursor.execute(
-            """SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active, bio, created_at, public_key,
+            """SELECT id, google_sub, email, phone, name, username, gender, date_of_birth, profile_image, role, is_active, bio, created_at, public_key,
                       CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
                FROM chat_users WHERE id = ?""",
             (user_id,)
@@ -14971,12 +15035,26 @@ def _group_call_expire_if_stale(cursor, gc, now_ts):
             )
             return 'ended'
     if state == 'active':
+        # An active call may outlive several rounds of invitations. For an
+        # invited row last_seen is the invite time. Joined rows use it for
+        # heartbeats. Older invitations fall back to the call creation time.
+        created = _parse_epoch_seconds(gc['created_at'])
+        cutoff = now_ts - _GROUP_CALL_RING_TTL_SECONDS
         cursor.execute(
-            """SELECT COUNT(*) AS n FROM official_chat_group_call_participants
-                WHERE group_call_id = ? AND state = 'joined' AND COALESCE(last_seen, 0) >= ?""",
-            (gc['id'], now_ts - _GROUP_CALL_STALE_SECONDS),
+            """SELECT COUNT(CASE WHEN state = 'joined' AND last_seen >= ? THEN 1 END) AS n,
+                      MIN(CASE WHEN state = 'invited' THEN COALESCE(last_seen, ?) END) AS oldest_invite
+                 FROM official_chat_group_call_participants
+                WHERE group_call_id = ? AND state IN ('joined', 'invited')""",
+            (now_ts - _GROUP_CALL_STALE_SECONDS, created, gc['id']),
         )
         row = cursor.fetchone()
+        if row and row['oldest_invite'] is not None and row['oldest_invite'] < cutoff:
+            cursor.execute(
+                """UPDATE official_chat_group_call_participants SET state = 'left'
+                    WHERE group_call_id = ? AND state = 'invited'
+                      AND COALESCE(last_seen, ?) < ?""",
+                (gc['id'], created, cutoff),
+            )
         if row and not row['n']:
             cursor.execute(
                 "UPDATE official_chat_group_calls SET state = 'ended', ended_at = ? WHERE id = ? AND state = 'active'",
@@ -15085,7 +15163,7 @@ def _user_in_live_call(cursor, user_id, now_ts, exclude_group_call_id=None):
             if row['p_last_seen'] is None or now_ts - int(row['p_last_seen']) < _GROUP_CALL_STALE_SECONDS:
                 return True
         elif row['p_state'] == 'invited':
-            created = _parse_epoch_seconds(row['gc_created'])
+            created = row['p_last_seen'] or _parse_epoch_seconds(row['gc_created'])
             if created and now_ts - created <= _GROUP_CALL_RING_TTL_SECONDS:
                 return True
     return False
@@ -15102,18 +15180,24 @@ def _group_call_invites_for_user(cursor, user_id, now_ts):
     try:
         cursor.execute(
             """SELECT gc.id, gc.room_id, gc.call_type, gc.initiator_id, gc.created_at,
+                      p.last_seen AS invited_at,
                       r.title AS group_name, u.name AS initiator_name, u.profile_image AS initiator_avatar
                  FROM official_chat_group_call_participants p
                  JOIN official_chat_group_calls gc ON gc.id = p.group_call_id
                  JOIN official_chat_rooms r ON r.id = gc.room_id
                  LEFT JOIN chat_users u ON u.id = gc.initiator_id
-                WHERE p.user_id = ? AND p.state = 'invited' AND gc.state = 'ringing'
+                WHERE p.user_id = ? AND p.state = 'invited'
+                  AND (gc.state = 'ringing' OR (gc.state = 'active' AND EXISTS (
+                      SELECT 1 FROM official_chat_group_call_participants live
+                       WHERE live.group_call_id = gc.id AND live.state = 'joined'
+                         AND live.last_seen >= ?
+                  )))
                 ORDER BY gc.id DESC LIMIT 5""",
-            (user_id,),
+            (user_id, now_ts - _GROUP_CALL_STALE_SECONDS),
         )
         invites = []
         for row in cursor.fetchall():
-            created = _parse_epoch_seconds(row['created_at'])
+            created = row['invited_at'] or _parse_epoch_seconds(row['created_at'])
             if created and now_ts - created > _GROUP_CALL_RING_TTL_SECONDS:
                 continue
             invites.append({
@@ -15221,8 +15305,8 @@ def chat_group_call_start(room_id):
         )
         for uid in invitees:
             cursor.execute(
-                "INSERT INTO official_chat_group_call_participants (group_call_id, user_id, state) VALUES (?, ?, 'invited')",
-                (gid, uid),
+                "INSERT INTO official_chat_group_call_participants (group_call_id, user_id, state, last_seen) VALUES (?, ?, 'invited', ?)",
+                (gid, uid, now_ts),
             )
         conn.commit()
 
@@ -15294,13 +15378,13 @@ def chat_group_call_invite(room_id, group_call_id):
         for uid in new_invitees:
             if uid in existing:
                 cursor.execute(
-                    "UPDATE official_chat_group_call_participants SET state = 'invited' WHERE group_call_id = ? AND user_id = ?",
-                    (group_call_id, uid),
+                    "UPDATE official_chat_group_call_participants SET state = 'invited', last_seen = ?, joined_at = NULL WHERE group_call_id = ? AND user_id = ?",
+                    (now_ts, group_call_id, uid),
                 )
             else:
                 cursor.execute(
-                    "INSERT INTO official_chat_group_call_participants (group_call_id, user_id, state) VALUES (?, ?, 'invited')",
-                    (group_call_id, uid),
+                    "INSERT INTO official_chat_group_call_participants (group_call_id, user_id, state, last_seen) VALUES (?, ?, 'invited', ?)",
+                    (group_call_id, uid, now_ts),
                 )
         conn.commit()
 

@@ -105,7 +105,7 @@ public class IncomingCallActivity extends Activity {
             if (!isFinishing()) {
                 // Unanswered ring timeout: dismiss/cancel locally without falsely
                 // launching MainActivity in the background or marking as declined.
-                CallNotificationHelper.cancel(this);
+                CallNotificationHelper.dismissForCall(this, extras.getString(CallNotificationHelper.EXTRA_CALL_ID, ""));
                 finish();
             }
         }, RING_TIMEOUT_MS);

@@ -204,6 +204,103 @@
   animation: jdlxWelcomeRise 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* Multi-step account creation wizard transitions (GPU transform/opacity only). */
+@keyframes jdlxStepEnterForward {
+  0% {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxStepEnterBackward {
+  0% {
+    opacity: 0;
+    transform: translate3d(-28px, 0, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxBuddyCue {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  38% {
+    transform: translate3d(0, -6px, 0) scale(1.06);
+  }
+  72% {
+    transform: translate3d(0, 1px, 0) scale(0.97);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxBuddyBubbleIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(8px, 2px, 0) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxPopCheck {
+  0% {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.jdlx-step-enter-forward {
+  animation: jdlxStepEnterForward 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.jdlx-step-enter-backward {
+  animation: jdlxStepEnterBackward 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.jdlx-step-stagger-1 {
+  animation: jdlxWelcomeRise 300ms cubic-bezier(0.22, 1, 0.36, 1) 45ms both;
+}
+
+.jdlx-step-stagger-2 {
+  animation: jdlxWelcomeRise 320ms cubic-bezier(0.22, 1, 0.36, 1) 90ms both;
+}
+
+.jdlx-buddy-cue {
+  animation: jdlxBuddyCue 460ms cubic-bezier(0.34, 1.48, 0.64, 1) both;
+}
+
+.jdlx-buddy-bubble {
+  animation: jdlxBuddyBubbleIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.jdlx-pop-check {
+  animation: jdlxPopCheck 260ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+.jdlx-signup-progress-fill {
+  transform-origin: left center;
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 /* Google OAuth return loading animations (GPU transform/opacity only). */
 @keyframes jdlxOauthSpin {
   0% {
@@ -316,6 +413,13 @@
   .jdlx-welcome-rise-3,
   .jdlx-welcome-rise-4,
   .jdlx-auth-enter,
+  .jdlx-step-enter-forward,
+  .jdlx-step-enter-backward,
+  .jdlx-step-stagger-1,
+  .jdlx-step-stagger-2,
+  .jdlx-buddy-cue,
+  .jdlx-buddy-bubble,
+  .jdlx-pop-check,
   .jdlx-oauth-ring,
   .jdlx-oauth-ring-slow,
   .jdlx-oauth-bar-indeterminate,
@@ -323,6 +427,10 @@
     animation: none !important;
     opacity: 1 !important;
     transform: none !important;
+  }
+
+  .jdlx-signup-progress-fill {
+    transition: none !important;
   }
 
   .jdlx-oauth-bar-indeterminate {

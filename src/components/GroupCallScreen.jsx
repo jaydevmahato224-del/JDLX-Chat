@@ -44,7 +44,7 @@ function formatElapsed(totalSeconds) {
   return `${mins}:${String(secs).padStart(2, '0')}`
 }
 
-function ParticipantTile({ participant, stream, isSelf = false }) {
+function ParticipantTile({ participant, stream, isSelf = false, besidePreview = false }) {
   const videoRef = useRef(null)
 
   useEffect(() => {
@@ -94,9 +94,9 @@ function ParticipantTile({ participant, stream, isSelf = false }) {
           )}
         </div>
       )}
-      <div className="absolute bottom-2 left-2 flex max-w-[85%] items-center gap-1.5 rounded-full bg-black/55 px-2.5 py-1 backdrop-blur-sm">
+      <div className={`absolute bottom-2 left-2 flex items-center gap-1.5 rounded-full bg-black/55 px-2.5 py-1 backdrop-blur-sm ${besidePreview ? 'max-w-[calc(100%-7.5rem)]' : 'max-w-[85%]'}`}>
         <span className="truncate text-[11px] font-bold text-white">
-          {isSelf ? `${participant.name} (You)` : participant.name}
+          {isSelf ? 'You' : participant.name}
         </span>
         {participant.audioOn === false && (
           <MicOff className="h-3 w-3 shrink-0 text-rose-400" />
@@ -108,7 +108,7 @@ function ParticipantTile({ participant, stream, isSelf = false }) {
 
 function ControlButton({ label, onClick, className = '', children, disabled = false }) {
   return (
-    <div className="flex flex-col items-center gap-1.5">
+    <div className="flex min-w-0 flex-col items-center gap-1.5 text-center">
       <button
         type="button"
         onClick={onClick}
@@ -118,7 +118,7 @@ function ControlButton({ label, onClick, className = '', children, disabled = fa
       >
         {children}
       </button>
-      <span className="text-[10px] font-bold text-slate-300">{label}</span>
+      <span className="text-[10px] font-bold leading-tight text-slate-300">{label}</span>
     </div>
   )
 }
@@ -132,6 +132,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
     localStream,
     isMuted,
     isVideoOn,
+    cameraBusy,
     starting,
     acceptGroupInvite,
     declineGroupInvite,
@@ -146,6 +147,9 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
   const toggleSpeaker = useChatStore((s) => s.toggleSpeaker)
   const [addOpen, setAddOpen] = useState(false)
   const [elapsed, setElapsed] = useState(0)
+  useEffect(() => {
+    if (!session) setAddOpen(false)
+  }, [session])
 
   useEffect(() => {
     if (!session) return undefined
@@ -214,9 +218,9 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
       .filter(Boolean)
     const previewText = previewNames.length
       ? `With ${previewNames.slice(0, 2).join(', ')}${previewNames.length > 2 ? ` and ${previewNames.length - 2} more` : ''}`
-      : 'Group voice call'
+      : incoming.callType === 'video' ? 'Group video call' : 'Group voice call'
     return (
-      <div className="fixed inset-0 z-[110] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100">
+      <div className="fixed inset-0 z-[110] flex flex-col overflow-x-hidden overflow-y-auto overscroll-contain bg-[#0a0c0f] text-slate-100">
         {incoming.initiatorAvatar && (
           <AvatarImage
             src={incoming.initiatorAvatar}
@@ -226,8 +230,8 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
         )}
         <div className="pointer-events-none absolute inset-0 bg-[#0a0c0f]/55" />
         <div className="pointer-events-none absolute left-1/2 top-1/3 h-72 w-72 -translate-x-1/2 -translate-y-1/2 rounded-full bg-amber-500/10 blur-3xl" />
-        <div className="relative flex flex-1 flex-col items-center justify-center px-6 text-center">
-          <div className="relative flex items-center justify-center">
+        <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 pt-[max(1.5rem,env(safe-area-inset-top,0px))] text-center">
+          <div className="group-incoming-avatar relative flex shrink-0 items-center justify-center">
             <span
               aria-hidden="true"
               className="pointer-events-none absolute -inset-5 rounded-full bg-amber-400/[0.12] blur-2xl"
@@ -247,15 +251,15 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
               )}
             />
           </div>
-          <h2 className="mt-6 max-w-sm truncate text-2xl font-black tracking-tight text-white">
+          <h2 className="mt-6 w-full max-w-sm shrink-0 truncate text-2xl font-black tracking-tight text-white">
             {incoming.groupName}
           </h2>
-          <p className="mt-1.5 text-sm font-medium text-slate-400">
+          <p className="mt-1.5 max-w-full break-words text-sm font-medium text-slate-400">
             {incoming.initiatorName} started a group {incoming.callType} call
           </p>
-          <p className="mt-1 text-xs font-medium text-slate-500">{previewText}</p>
+          <p className="mt-1 max-w-full break-words text-xs font-medium text-slate-400">{previewText}</p>
         </div>
-        <div className="relative flex items-start justify-center gap-12 pb-12 pt-4">
+        <div className="relative flex shrink-0 items-start justify-center gap-12 pb-[max(1rem,env(safe-area-inset-bottom,0px))] pt-4 portrait:pb-[max(3rem,env(safe-area-inset-bottom,0px))]">
           <div className="flex flex-col items-center gap-2">
             <button
               type="button"
@@ -281,7 +285,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
             >
               {starting ? <Loader2 className="h-7 w-7 animate-spin" /> : <Phone className="h-7 w-7" />}
             </button>
-            <span className="text-xs font-bold text-slate-300">Answer</span>
+            <span className="text-xs font-bold text-slate-300">{starting ? 'Joining…' : 'Answer'}</span>
           </div>
         </div>
       </div>
@@ -346,43 +350,51 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
                 others.length === 1
                   ? 'grid h-full grid-cols-1 gap-1.5 p-1.5'
                   : others.length === 2
-                    ? 'grid h-full grid-cols-1 grid-rows-2 gap-1.5 p-1.5'
+                    ? 'grid h-full grid-cols-1 grid-rows-2 gap-1.5 p-1.5 landscape:grid-cols-2 landscape:grid-rows-1'
                     : others.length === 3
                       ? 'grid h-full grid-cols-2 grid-rows-2 gap-1.5 p-1.5'
                       : 'grid max-h-full grid-cols-2 content-start gap-3 overflow-y-auto overscroll-contain p-3'
               }
             >
-              {others.map((participant) => (
+              {others.map((participant, index) => (
                 <div
                   key={String(participant.userId)}
                   className={`${others.length >= 4 ? 'aspect-[4/5] w-full' : 'h-full min-h-0'} animate-fade-in`}
                 >
                   <ParticipantTile
                     participant={participant}
+                    besidePreview={others.length <= 2 && index === others.length - 1}
                     stream={remoteStreams[participant.userId] || remoteStreams[String(participant.userId)]}
                   />
                 </div>
               ))}
-              {others.length === 3 && canAddMore && (
-                <button
-                  type="button"
-                  onClick={() => setAddOpen(true)}
-                  className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-white/15 text-slate-400 transition-[color,border-color,transform] duration-150 hover:border-amber-500/40 hover:text-amber-400 active:scale-[0.98]"
-                >
-                  <UserPlus className="h-6 w-6" />
-                  <span className="text-xs font-bold">Add people</span>
-                </button>
+              {others.length >= 3 && (
+                <div className={`relative ${others.length >= 4 ? 'aspect-[4/5] w-full' : 'h-full min-h-0'}`}>
+                  <ParticipantTile participant={selfParticipant} stream={localStream} isSelf />
+                  {others.length === 3 && canAddMore && (
+                    <button
+                      type="button"
+                      aria-label="Add people"
+                      onClick={() => setAddOpen(true)}
+                      className="absolute right-1 top-1 flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white hover:text-amber-400"
+                    >
+                      <UserPlus className="h-5 w-5" />
+                    </button>
+                  )}
+                </div>
               )}
             </div>
-            <div className="pointer-events-none absolute bottom-3 left-3 z-10 aspect-[3/4] w-24 rounded-2xl shadow-2xl ring-2 ring-white/25 sm:w-28">
-              <ParticipantTile participant={selfParticipant} stream={localStream} isSelf />
-            </div>
+            {others.length <= 2 && (
+              <div className="pointer-events-none absolute bottom-3 right-3 z-10 aspect-[3/4] max-h-[45%] w-24 rounded-2xl shadow-2xl ring-2 ring-white/25 landscape:aspect-video">
+                <ParticipantTile participant={selfParticipant} stream={localStream} isSelf />
+              </div>
+            )}
           </>
         )}
       </div>
 
-      <div className="flex items-start justify-center px-4 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] pt-2">
-        <div className="flex items-start gap-3 rounded-full border border-white/10 bg-black/45 px-4 py-3 shadow-2xl backdrop-blur-md sm:gap-4">
+      <div className="flex shrink-0 justify-center px-1 pb-[max(1rem,env(safe-area-inset-bottom,0px))] pt-2">
+        <div className={`grid w-full max-w-[420px] items-start gap-y-3 rounded-3xl border border-white/10 bg-black/45 px-1 py-3 shadow-2xl backdrop-blur-md ${isVideoOn ? 'grid-cols-3 min-[320px]:grid-cols-6' : 'grid-cols-5'}`}>
         <ControlButton
           label={isMuted ? 'Unmute' : 'Mute'}
           onClick={() => toggleMute()}
@@ -392,6 +404,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
         </ControlButton>
         <ControlButton
           label={isVideoOn ? 'Camera off' : 'Camera on'}
+          disabled={cameraBusy}
           onClick={handleToggleVideo}
           className={isVideoOn ? 'bg-white/10 text-white hover:bg-white/15' : 'bg-white/10 text-slate-400 hover:bg-white/15'}
         >
@@ -400,6 +413,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
         {isVideoOn && (
           <ControlButton
             label="Flip"
+            disabled={cameraBusy}
             onClick={handleSwitchCamera}
             className="bg-white/10 text-white hover:bg-white/15"
           >

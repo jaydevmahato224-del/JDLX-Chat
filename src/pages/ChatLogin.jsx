@@ -22,7 +22,6 @@ import {
   CheckCircle,
   XCircle,
   UserPlus,
-  Users,
   LogIn,
   Loader2,
   Download,
@@ -32,6 +31,8 @@ import {
   PhoneCall,
   MessageCircle,
   Sparkles,
+  RefreshCw,
+  Cake,
 } from 'lucide-react'
 import '../welcomeAuth.css'
 import { useShallow } from 'zustand/react/shallow'
@@ -48,18 +49,29 @@ import {
 } from '../utils/authSessionHelpers'
 import {
   GENDER_OPTIONS,
+  SIGNUP_STEPS,
+  buildUsernameCandidates,
+  getEmailValidationError,
   getPasswordRequirements,
   getPasswordStrength,
   getPasswordPolicyError,
+  getSignupBuddyGuide,
+  getSignupStepForError,
+  getUsernameValidationError,
+  joinFullName,
   normalizeIndianPhoneDigits,
   formatIndianPhone,
   getIdentifierType,
+  splitFullName,
 } from '../utils/loginFormHelpers'
+import { validateSignupDob } from '../utils/birthdayWish'
 import { useScreenProtection } from '../utils/screenProtection'
 import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import GuardianHelp from '../components/GuardianHelp'
+import SignupBuddyGuide from '../components/SignupBuddyGuide'
+import DateOfBirthFields from '../components/DateOfBirthFields'
 import toast from 'react-hot-toast'
 
 const OAUTH_VERIFIER_KEY = 'jdlx_chat_oauth_verifier'
@@ -396,8 +408,38 @@ export default function ChatLogin() {
     errorRef.current?.scrollIntoView({ block: 'center' })
   }, [errorMsg, submitting])
 
-  // Switching between Sign in and Create account should show the new form from
-  // the top instead of preserving the previous form's scroll offset.
+  // Sign In Form States
+  const [loginIdentifier, setLoginIdentifier] = useState('')
+  const [loginPassword, setLoginPassword] = useState('')
+  const [showLoginPassword, setShowLoginPassword] = useState(false)
+
+  // Registration Form States (multi-step wizard)
+  const [regStep, setRegStep] = useState(0)
+  const [regStepDir, setRegStepDir] = useState('forward')
+  const [regFirstName, setRegFirstName] = useState('')
+  const [regLastName, setRegLastName] = useState('')
+  const [regUsername, setRegUsername] = useState('')
+  const [regDob, setRegDob] = useState('')
+  const [parentPermission, setParentPermission] = useState(false)
+  const [regEmail, setRegEmail] = useState('')
+  const [regPhone, setRegPhone] = useState('')
+  const [regGender, setRegGender] = useState('')
+  const [regPassword, setRegPassword] = useState('')
+  const [showRegPassword, setShowRegPassword] = useState(false)
+  const [usernameEdited, setUsernameEdited] = useState(false)
+  const [usernameSuggestions, setUsernameSuggestions] = useState([])
+  const [autoSuggesting, setAutoSuggesting] = useState(false)
+  // Set when the backend redirects a verified Google identity that has no
+  // completed chat profile yet. No account exists until this form is sent.
+  const [googleSignupTicket, setGoogleSignupTicket] = useState('')
+  const [termsAgreed, setTermsAgreed] = useState(false)
+  const regFullName = joinFullName(regFirstName, regLastName)
+  const dobStatus = regDob ? validateSignupDob(regDob) : null
+  const activeRegStep = SIGNUP_STEPS[regStep] || SIGNUP_STEPS[0]
+  const activeRegStepId = activeRegStep.id
+
+  // Switching between Sign in, Create account, or wizard steps should show
+  // the new view from the top instead of preserving the previous scroll offset.
   useEffect(() => {
     if (!authModeMountedRef.current) {
       authModeMountedRef.current = true
@@ -409,25 +451,7 @@ export default function ChatLogin() {
     } else {
       cardRef.current?.scrollIntoView({ block: 'start' })
     }
-  }, [authMode])
-
-  // Sign In Form States
-  const [loginIdentifier, setLoginIdentifier] = useState('')
-  const [loginPassword, setLoginPassword] = useState('')
-  const [showLoginPassword, setShowLoginPassword] = useState(false)
-
-  // Registration Form States
-  const [regFullName, setRegFullName] = useState('')
-  const [regUsername, setRegUsername] = useState('')
-  const [regEmail, setRegEmail] = useState('')
-  const [regPhone, setRegPhone] = useState('')
-  const [regGender, setRegGender] = useState('')
-  const [regPassword, setRegPassword] = useState('')
-  const [showRegPassword, setShowRegPassword] = useState(false)
-  // Set when the backend redirects a verified Google identity that has no
-  // completed chat profile yet. No account exists until this form is sent.
-  const [googleSignupTicket, setGoogleSignupTicket] = useState('')
-  const [termsAgreed, setTermsAgreed] = useState(false)
+  }, [authMode, regStep])
 
   // Change Password form states (only shown when already authenticated)
   const [cpCurrentPassword, setCpCurrentPassword] = useState('')
@@ -455,7 +479,9 @@ export default function ChatLogin() {
 
   useEffect(() => {
     const root = document.documentElement
-    root.dataset.loginSurface = PolicyPage || isGoogleCallbackPending || showIosThemeNotice
+    // The multi-step signup wizard renders its own inline Buddy guide, so mark
+    // its surface as 'dialog' to avoid mounting a second overlapping floating Buddy.
+    root.dataset.loginSurface = PolicyPage || isGoogleCallbackPending || showIosThemeNotice || authMode === 'register'
       ? 'dialog' : authMode === 'welcome' ? 'welcome' : 'form'
     return () => { delete root.dataset.loginSurface }
   }, [PolicyPage, authMode, isGoogleCallbackPending, showIosThemeNotice])
@@ -503,20 +529,34 @@ export default function ChatLogin() {
   // Monotonic id for availability checks: a slow response for an older handle
   // must never overwrite the status of the handle currently in the input.
   const usernameCheckSeqRef = useRef(0)
+  // Separate sequence guard + name cache for automatic unique handle suggestion.
+  const autoSuggestSeqRef = useRef(0)
+  const suggestedNameKeyRef = useRef('')
 
   useEffect(() => () => {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current)
     usernameCheckSeqRef.current += 1
+    autoSuggestSeqRef.current += 1
   }, [])
 
   const resetSignup = useCallback(() => {
     clearTimeout(debounceTimerRef.current)
     usernameCheckSeqRef.current += 1
+    autoSuggestSeqRef.current += 1
+    suggestedNameKeyRef.current = ''
+    setAutoSuggesting(false)
+    setUsernameEdited(false)
+    setUsernameSuggestions([])
     setUsernameStatus({ checking: false, available: null, message: '' })
     setGoogleSignupTicket('')
-    setRegFullName('')
+    setRegStep(0)
+    setRegStepDir('forward')
+    setRegFirstName('')
+    setRegLastName('')
     setRegEmail('')
     setRegUsername('')
+    setRegDob('')
+    setParentPermission(false)
     setRegPhone('')
     setRegGender('')
     setRegPassword('')
@@ -524,12 +564,26 @@ export default function ChatLogin() {
     setTermsAgreed(false)
   }, [])
 
+  const goToRegStep = useCallback((nextIdx, direction) => {
+    const clamped = Math.max(0, Math.min(SIGNUP_STEPS.length - 1, nextIdx))
+    setErrorMsg('')
+    setRegStep((prev) => {
+      if (clamped === prev) return prev
+      setRegStepDir(direction || (clamped > prev ? 'forward' : 'backward'))
+      return clamped
+    })
+  }, [])
+
   const switchAuthMode = useCallback((nextMode) => {
     if (authActionBusy) return
     if (googleSignupTicket && nextMode !== 'register') resetSignup()
+    if (nextMode === 'register' && authMode !== 'register') {
+      setRegStep(0)
+      setRegStepDir('forward')
+    }
     setAuthMode(nextMode === 'register' && registrationClosed ? 'signin' : nextMode)
     setErrorMsg('')
-  }, [authActionBusy, googleSignupTicket, registrationClosed, resetSignup])
+  }, [authActionBusy, authMode, googleSignupTicket, registrationClosed, resetSignup])
 
   // Branding may arrive after someone has already tapped Create account.
   useEffect(() => {
@@ -546,10 +600,14 @@ export default function ChatLogin() {
     if (authActionBusy) return registerNativeBackHandler(() => true)
     if ((authMode !== 'signin' && authMode !== 'register') || wantsPasswordChange) return undefined
     return registerNativeBackHandler(() => {
+      if (authMode === 'register' && regStep > 0) {
+        goToRegStep(regStep - 1, 'backward')
+        return true
+      }
       switchAuthMode(googleSignupTicket ? 'signin' : 'welcome')
       return true
     })
-  }, [authMode, googleSignupTicket, wantsPasswordChange, authActionBusy, switchAuthMode, PolicyPage, navigate, showIosThemeNotice])
+  }, [authMode, regStep, goToRegStep, googleSignupTicket, wantsPasswordChange, authActionBusy, switchAuthMode, PolicyPage, navigate, showIosThemeNotice])
 
   const beginGoogleSignup = useCallback((ticket) => {
     const payload = parseGoogleTicket(ticket)
@@ -565,9 +623,13 @@ export default function ChatLogin() {
       setErrorMsg('Could not read the Google sign-up details. Please try again.')
       return
     }
+    const { firstName, lastName } = splitFullName(typeof payload.name === 'string' ? payload.name : '')
     setGoogleSignupTicket(ticket)
-    setRegFullName(typeof payload.name === 'string' ? payload.name : '')
+    setRegFirstName(firstName)
+    setRegLastName(lastName)
     setRegEmail(payload.email.trim())
+    setRegStep(0)
+    setRegStepDir('forward')
     setAuthMode('register')
   }, [resetSignup])
 
@@ -744,8 +806,14 @@ export default function ChatLogin() {
   }, [setChatAuth, beginGoogleSignup, navigate, wantsPasswordChange])
 
   // Username live sanitizer: strips email domains safely when `@` or `.tld` is pasted
-  const handleUsernameChange = (inputVal) => {
+  const handleUsernameChange = useCallback((inputVal, { markEdited = true, debounceMs = 350 } = {}) => {
     setErrorMsg('')
+    if (markEdited) {
+      setUsernameEdited(true)
+      // Cancel any running auto-suggestion loop so it never overwrites the user's choice.
+      autoSuggestSeqRef.current += 1
+      setAutoSuggesting(false)
+    }
     const clean = sanitizeUsernameInput(inputVal)
 
     setRegUsername(clean)
@@ -789,8 +857,130 @@ export default function ChatLogin() {
           message: res?.message || 'Could not verify this handle right now — we will check it when you submit.'
         })
       }
-    }, 350)
-  }
+    }, debounceMs)
+  }, [checkUsernameAvailability])
+
+  // Auto-suggest a unique handle derived from the user's name on entering Step 2.
+  // Checks up to 4 candidates sequentially (stopping on the first free handle)
+  // so it stays well within the backend's 20/min check-username rate limit.
+  const getSuggestKey = useCallback(() => {
+    const f = regFirstName.trim().toLowerCase()
+    const l = regLastName.trim().toLowerCase()
+    // Only tie the cache key to email when there is no Latin name to derive from.
+    return `${f}|${l}`
+  }, [regFirstName, regLastName])
+
+  const runUsernameAutoSuggest = useCallback(async ({ forceFresh = false } = {}) => {
+    const nameKey = getSuggestKey()
+    if (!forceFresh && suggestedNameKeyRef.current === nameKey && regUsername) {
+      return
+    }
+
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current)
+    usernameCheckSeqRef.current += 1
+    const seq = ++autoSuggestSeqRef.current
+
+    const allCandidates = buildUsernameCandidates(regFirstName, regLastName, {
+      email: regEmail,
+      count: 10,
+    })
+    const pool = forceFresh
+      ? [
+          ...allCandidates.filter((c) => c !== regUsername && !c.match(/^[a-z_]+$/)),
+          ...allCandidates.filter((c) => c !== regUsername),
+        ].filter((c, idx, arr) => arr.indexOf(c) === idx)
+      : allCandidates
+
+    const candidates = pool.length > 0 ? pool : allCandidates
+    const maxProbes = Math.min(4, candidates.length)
+    setErrorMsg('')
+    setAutoSuggesting(true)
+    setUsernameStatus({ checking: true, available: null, message: 'Finding a unique handle for you…' })
+
+    let picked = ''
+    let status = { checking: false, available: null, message: '' }
+    const triedTaken = new Set()
+
+    for (let i = 0; i < maxProbes; i += 1) {
+      const candidate = candidates[i]
+      const res = await checkUsernameAvailability(candidate)
+      if (autoSuggestSeqRef.current !== seq) return
+
+      if (res?.available === true && (!res.sanitized || res.sanitized === candidate)) {
+        picked = candidate
+        status = { checking: false, available: true, message: `@${candidate} is available!` }
+        break
+      }
+      if (res?.available === false) {
+        triedTaken.add(candidate)
+        continue
+      }
+      // Rate-limited or offline: stop probing immediately and keep signup unblocked.
+      picked = candidate
+      status = {
+        checking: false,
+        available: null,
+        message: res?.message || 'Could not verify this handle right now — we will check it when you submit.',
+      }
+      break
+    }
+
+    if (autoSuggestSeqRef.current !== seq) return
+
+    if (!picked) {
+      picked = candidates.find((c) => !triedTaken.has(c)) || candidates[0] || ''
+      status = {
+        checking: false,
+        available: null,
+        message: 'Try another suggestion or type your own handle.',
+      }
+    }
+
+    const alternatives = allCandidates
+      .filter((c) => c !== picked && !triedTaken.has(c))
+      .slice(0, 3)
+
+    suggestedNameKeyRef.current = nameKey
+    setRegUsername(picked)
+    setUsernameSuggestions(alternatives)
+    setUsernameStatus(status)
+    setAutoSuggesting(false)
+    if (forceFresh) setUsernameEdited(false)
+  }, [getSuggestKey, regFirstName, regLastName, regEmail, regUsername, checkUsernameAvailability])
+
+  useEffect(() => {
+    if (authMode !== 'register' || registrationClosed || activeRegStepId !== 'username') return
+    if (usernameEdited) return
+    const nameKey = getSuggestKey()
+    if (suggestedNameKeyRef.current === nameKey && regUsername) return
+    // Always populate local alternative chips instantly while probing availability.
+    if (usernameSuggestions.length === 0) {
+      setUsernameSuggestions(
+        buildUsernameCandidates(regFirstName, regLastName, { email: regEmail, count: 4 }).slice(0, 3)
+      )
+    }
+    const timer = setTimeout(() => {
+      runUsernameAutoSuggest({ forceFresh: false })
+    }, 80)
+    return () => clearTimeout(timer)
+  }, [
+    authMode,
+    registrationClosed,
+    activeRegStepId,
+    usernameEdited,
+    getSuggestKey,
+    regFirstName,
+    regLastName,
+    regEmail,
+    regUsername,
+    usernameSuggestions.length,
+    runUsernameAutoSuggest,
+  ])
+
+  const handleSelectUsernameSuggestion = useCallback((candidate) => {
+    if (!candidate) return
+    handleUsernameChange(candidate, { markEdited: true, debounceMs: 80 })
+  }, [handleUsernameChange])
 
   // A second Enter / tap can arrive before React disables the submit button.
   const submitOnce = (submit) => async (e) => {
@@ -830,8 +1020,84 @@ export default function ChatLogin() {
     }
   })
 
-  // Handle Registration submission
-  const handleRegisterSubmit = submitOnce(async () => {
+  const validateRegStep = useCallback((stepIdx) => {
+    const cleanFullName = regFullName.trim()
+    const cleanUsername = regUsername.trim()
+    const cleanEmail = regEmail.trim().toLowerCase()
+    const cleanPhone = regPhone.replace(/\D/g, '')
+
+    if (stepIdx === 0) {
+      if (!cleanFullName || cleanFullName.length < 2) {
+        return 'Please enter your first name (at least 2 characters).'
+      }
+      return null
+    }
+    if (stepIdx === 1) {
+      const usernameErr = getUsernameValidationError(cleanUsername)
+      if (usernameErr) return usernameErr
+      if (usernameStatus.available === false) {
+        return usernameStatus.message || 'Please choose an available username.'
+      }
+      return null
+    }
+    if (stepIdx === 2) {
+      const check = validateSignupDob(regDob)
+      if (!check.valid) return check.error
+      if (check.requiresParentPermission && !parentPermission) {
+        return 'Please confirm you have parental or guardian permission to continue.'
+      }
+      return null
+    }
+    if (stepIdx === 3) {
+      if (!regGender) return 'Please select your gender.'
+      return null
+    }
+    if (stepIdx === 4) {
+      const emailErr = getEmailValidationError(cleanEmail)
+      if (emailErr) return emailErr
+      if (!cleanPhone) {
+        return googleSignupTicket
+          ? 'Please enter your 10-digit mobile number to finish Google sign-up.'
+          : 'Mobile number is required so your contacts can find you on chat.'
+      }
+      if (cleanPhone.length !== 10) {
+        return 'Please enter a valid 10-digit mobile number.'
+      }
+      return null
+    }
+    if (stepIdx === 5) {
+      const passwordPolicyError = getPasswordPolicyError(regPassword)
+      if (passwordPolicyError) return passwordPolicyError
+      if (!termsAgreed) {
+        return 'Please accept the Terms & Conditions to create an account.'
+      }
+      return null
+    }
+    return null
+  }, [regFullName, regUsername, regDob, parentPermission, regEmail, regPhone, regGender, regPassword, termsAgreed, googleSignupTicket, usernameStatus])
+
+  const handleRegNext = useCallback(() => {
+    if (authActionBusy) return
+    if (activeRegStepId === 'username' && autoSuggesting) return
+    const err = validateRegStep(regStep)
+    if (err) {
+      setErrorMsg(err)
+      return
+    }
+    goToRegStep(regStep + 1, 'forward')
+  }, [authActionBusy, activeRegStepId, autoSuggesting, validateRegStep, regStep, goToRegStep])
+
+  // Handle Registration submission (advances steps 0–4, submits on step 5)
+  const handleRegisterSubmit = (e) => {
+    if (regStep < SIGNUP_STEPS.length - 1) {
+      e.preventDefault()
+      handleRegNext()
+      return
+    }
+    return submitRegisterFinal(e)
+  }
+
+  const submitRegisterFinal = submitOnce(async () => {
     if (registrationClosed) {
       setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
       return
@@ -841,23 +1107,47 @@ export default function ChatLogin() {
     const cleanUsername = regUsername.trim()
     const cleanEmail = regEmail.trim().toLowerCase()
     const cleanPhone = regPhone.replace(/\D/g, '')
+    const dobCheck = validateSignupDob(regDob)
 
     if (!cleanFullName || cleanFullName.length < 2) {
+      goToRegStep(0, 'backward')
       setErrorMsg('Full Name is mandatory so contacts can identify you.')
       return
     }
 
-    if (cleanUsername.length < 3 || cleanUsername.length > 30 || !/[a-z]/.test(cleanUsername)) {
-      setErrorMsg('Use 3–30 characters for your username and include at least one letter.')
+    const usernameErr = getUsernameValidationError(cleanUsername)
+    if (usernameErr) {
+      goToRegStep(1, 'backward')
+      setErrorMsg(usernameErr)
       return
     }
 
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+    if (!dobCheck.valid) {
+      goToRegStep(2, 'backward')
+      setErrorMsg(dobCheck.error)
+      return
+    }
+
+    if (dobCheck.requiresParentPermission && !parentPermission) {
+      goToRegStep(2, 'backward')
+      setErrorMsg('Please confirm you have parental or guardian permission to continue.')
+      return
+    }
+
+    if (!regGender) {
+      goToRegStep(3, 'backward')
+      setErrorMsg('Please select your gender.')
+      return
+    }
+
+    if (!cleanEmail || getEmailValidationError(cleanEmail)) {
+      goToRegStep(4, 'backward')
       setErrorMsg('Please enter a valid email address.')
       return
     }
 
     if (!cleanPhone) {
+      goToRegStep(4, 'backward')
       setErrorMsg(
         googleSignupTicket
           ? 'Please enter your 10-digit mobile number to finish Google sign-up.'
@@ -867,12 +1157,8 @@ export default function ChatLogin() {
     }
 
     if (cleanPhone.length !== 10) {
+      goToRegStep(4, 'backward')
       setErrorMsg('Please enter a valid 10-digit mobile number.')
-      return
-    }
-
-    if (!regGender) {
-      setErrorMsg('Please select your gender.')
       return
     }
 
@@ -888,6 +1174,7 @@ export default function ChatLogin() {
     }
 
     if (usernameStatus.available === false) {
+      goToRegStep(1, 'backward')
       setErrorMsg(usernameStatus.message || 'Please choose an available username.')
       return
     }
@@ -899,6 +1186,8 @@ export default function ChatLogin() {
           username: cleanUsername,
           phone: cleanPhone,
           gender: regGender,
+          dateOfBirth: dobCheck.iso,
+          parentalPermission: dobCheck.requiresParentPermission ? parentPermission : undefined,
           password: regPassword
         })
       : await registerWithPassword({
@@ -907,6 +1196,8 @@ export default function ChatLogin() {
           email: cleanEmail,
           phone: cleanPhone,
           gender: regGender,
+          dateOfBirth: dobCheck.iso,
+          parentalPermission: dobCheck.requiresParentPermission ? parentPermission : undefined,
           password: regPassword
         })
 
@@ -917,7 +1208,17 @@ export default function ChatLogin() {
         : `Account created! Welcome to ${chatBrandName}, @${cleanUsername}!`)
       if (wantsPasswordChange) navigate('/chat', { replace: true })
     } else {
-      setErrorMsg(result.error || 'Registration failed. Please check your information.')
+      const msg = result.error || 'Registration failed. Please check your information.'
+      const targetStep = getSignupStepForError(msg)
+      if (targetStep === 1) {
+        setUsernameEdited(true)
+        setUsernameStatus({ checking: false, available: false, message: msg })
+      }
+      if (targetStep !== null && targetStep !== regStep) {
+        setRegStepDir(targetStep < regStep ? 'backward' : 'forward')
+        setRegStep(targetStep)
+      }
+      setErrorMsg(msg)
     }
   })
 
@@ -1025,7 +1326,27 @@ export default function ChatLogin() {
     typeof document !== 'undefined' && document.documentElement.classList.contains('jdlx-native-apk')
   )
   const isGoogleFinishing = googleAuthPhase === 'finishing'
-  const showGoogleSection = authMode !== 'changepassword' && authMode !== 'welcome' && !googleSignupTicket
+  const isRegisterWizard = authMode === 'register' && !registrationClosed
+  const showGoogleSection = authMode !== 'changepassword' && authMode !== 'welcome' && authMode !== 'register' && !googleSignupTicket
+  const signupBuddyGuide = isRegisterWizard
+    ? getSignupBuddyGuide({
+        stepId: activeRegStepId,
+        firstName: regFirstName,
+        fullNameValid: regFullName.trim().length >= 2,
+        usernameStatus,
+        autoSuggesting,
+        dobStatus,
+        parentPermission,
+        gender: regGender,
+        email: regEmail,
+        phone: regPhone,
+        password: regPassword,
+        termsAgreed,
+        isGoogleSignup: Boolean(googleSignupTicket),
+        submitting,
+        errorMsg,
+      })
+    : null
 
   const compositeBoxClass = (extra = '') =>
     `flex min-h-[48px] w-full items-center rounded-2xl border transition-all ${
@@ -1534,9 +1855,22 @@ export default function ChatLogin() {
             className="jdlx-auth-enter relative m-0 w-full min-w-0 scroll-mt-16 border-0 p-0"
           >
             {/* Native inline top bar inside form column (no sticky page header) */}
-            <div className="mb-5">
-              <div className="mb-5 flex h-10 items-center justify-between gap-2 pr-12 sm:pr-0">
-                {!(wantsPasswordChange && chatToken) && !googleSignupTicket ? (
+            <div className={isRegisterWizard ? 'mb-3.5' : 'mb-5'}>
+              <div className={`${isRegisterWizard ? 'mb-3' : 'mb-5'} flex h-10 items-center justify-between gap-2 pr-12 sm:pr-0`}>
+                {isRegisterWizard && regStep > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => goToRegStep(regStep - 1, 'backward')}
+                    className={`inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
+                      isLight
+                        ? 'border-slate-200/90 bg-white/85 text-slate-800 shadow-xs hover:bg-white'
+                        : 'border-white/[0.1] bg-white/[0.06] text-zinc-100 hover:bg-white/[0.1]'
+                    }`}
+                  >
+                    <ArrowLeft className="h-4 w-4 shrink-0" />
+                    <span>Back</span>
+                  </button>
+                ) : !(wantsPasswordChange && chatToken) && !googleSignupTicket ? (
                   <button
                     type="button"
                     onClick={() => switchAuthMode('welcome')}
@@ -1581,6 +1915,18 @@ export default function ChatLogin() {
                   </span>
                 )}
 
+                {isRegisterWizard && (
+                  <span
+                    className={`inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-bold tabular-nums ${
+                      isLight
+                        ? 'bg-slate-100 text-slate-600'
+                        : 'bg-white/[0.07] text-zinc-300'
+                    }`}
+                  >
+                    {regStep + 1} / {SIGNUP_STEPS.length}
+                  </span>
+                )}
+
                 <div className="flex items-center gap-2">
                   <div className={`h-8 w-8 overflow-hidden rounded-xl border p-0.5 ${
                     isLight ? 'border-slate-200 bg-white shadow-xs' : 'border-[#facc15]/30 bg-white'
@@ -1590,31 +1936,81 @@ export default function ChatLogin() {
                 </div>
               </div>
 
-              <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
-                isLight ? 'text-slate-900' : 'text-white'
-              }`}>
-                {authMode === 'signin'
-                  ? 'Welcome back'
-                  : authMode === 'changepassword'
-                    ? 'Change Password'
-                    : googleSignupTicket ? 'Finish Google sign-up' : 'Create your account'}
-              </h1>
+              {isRegisterWizard ? (
+                <div className="space-y-3">
+                  {/* Interactive step progress bar (tap completed steps to jump back) */}
+                  <div
+                    role="progressbar"
+                    aria-label="Account creation progress"
+                    aria-valuemin={1}
+                    aria-valuemax={SIGNUP_STEPS.length}
+                    aria-valuenow={regStep + 1}
+                    aria-valuetext={`Step ${regStep + 1} of ${SIGNUP_STEPS.length}: ${activeRegStep.label}`}
+                    className="grid grid-cols-6 gap-1.5"
+                  >
+                    {SIGNUP_STEPS.map((step, idx) => {
+                      const done = idx < regStep
+                      const active = idx === regStep
+                      return (
+                        <button
+                          key={step.id}
+                          type="button"
+                          disabled={idx > regStep || authActionBusy}
+                          onClick={() => goToRegStep(idx, 'backward')}
+                          aria-label={done ? `Go back to ${step.label}` : step.label}
+                          title={done ? `Back to ${step.label}` : step.label}
+                          className={`group flex h-4 items-center ${done ? 'cursor-pointer' : 'cursor-default'}`}
+                        >
+                          <span
+                            className={`relative block h-1.5 w-full overflow-hidden rounded-full ${
+                              isLight ? 'bg-slate-200/90' : 'bg-white/[0.1]'
+                            }`}
+                          >
+                            <span
+                              style={{ transform: `scaleX(${done || active ? 1 : 0})` }}
+                              className={`jdlx-signup-progress-fill block h-full w-full rounded-full ${
+                                done
+                                  ? 'bg-emerald-500 group-hover:bg-emerald-400'
+                                  : isLight
+                                    ? 'bg-gradient-to-r from-amber-500 to-yellow-500'
+                                    : 'bg-gradient-to-r from-amber-400 to-[#facc15]'
+                              }`}
+                            />
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
+                    isLight ? 'text-slate-900' : 'text-white'
+                  }`}>
+                    {authMode === 'signin'
+                      ? 'Welcome back'
+                      : authMode === 'changepassword'
+                        ? 'Change Password'
+                        : googleSignupTicket ? 'Finish Google sign-up' : 'Create your account'}
+                  </h1>
 
-              <p className={`mt-1.5 text-[13.5px] leading-relaxed ${
-                isLight ? 'text-slate-600' : 'text-zinc-400'
-              }`}>
-                {authMode === 'signin'
-                  ? 'Sign in with your username, email or mobile number to jump right back into your chats.'
-                  : authMode === 'changepassword'
-                    ? 'Enter your current password and choose a strong new password (8+ chars, uppercase, lowercase and number).'
-                    : googleSignupTicket
-                      ? 'Google verified your email. Add your handle, mobile number and password to complete your Chat profile.'
-                      : 'Set up your unique handle, email and mobile number so contacts can reach you easily.'}
-              </p>
+                  <p className={`mt-1.5 text-[13.5px] leading-relaxed ${
+                    isLight ? 'text-slate-600' : 'text-zinc-400'
+                  }`}>
+                    {authMode === 'signin'
+                      ? 'Sign in with your username, email or mobile number to jump right back into your chats.'
+                      : authMode === 'changepassword'
+                        ? 'Enter your current password and choose a strong new password (8+ chars, uppercase, lowercase and number).'
+                        : googleSignupTicket
+                          ? 'Google verified your email. Add your handle, mobile number and password to complete your Chat profile.'
+                          : 'Set up your unique handle, email and mobile number so contacts can reach you easily.'}
+                  </p>
+                </>
+              )}
             </div>
 
-            {/* Invite Referral Banner */}
-            {inviteRef && (
+            {/* Invite Referral Banner (shown on step 1 during wizard, always on signin) */}
+            {inviteRef && (!isRegisterWizard || regStep === 0) && (
               <div className={`mb-4 flex items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-[12px] font-medium leading-snug ${
                 isLight
                   ? 'border-amber-200 bg-amber-50/80 text-amber-950'
@@ -1643,7 +2039,8 @@ export default function ChatLogin() {
               </div>
             )}
 
-            {/* Tactile Segmented Mode Switcher */}
+            {/* Tactile Segmented Mode Switcher (hidden during focused signup wizard) */}
+            {!isRegisterWizard && (
             <div
               role="tablist"
               onKeyDown={moveChoice}
@@ -1714,6 +2111,10 @@ export default function ChatLogin() {
                 </button>
               )}
             </div>
+            )}
+
+            {/* Inline context-aware Buddy guide inside the signup wizard */}
+            {isRegisterWizard && <SignupBuddyGuide guide={signupBuddyGuide} isLight={isLight} />}
 
             {/* Error Alert */}
             {errorMsg && (
@@ -1976,397 +2377,740 @@ export default function ChatLogin() {
               </form>
             )}
 
-            {/* TAB 2: CREATE ACCOUNT FORM */}
+            {/* TAB 2: MULTI-STEP CREATE ACCOUNT WIZARD */}
             {authMode === 'register' && !registrationClosed && (
-              <form onSubmit={handleRegisterSubmit} className="space-y-4">
-                {googleSignupTicket && (
-                  <div className={`flex items-start gap-2.5 rounded-2xl border p-3 text-[12px] font-medium leading-snug ${
-                    isLight
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                      : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
-                  }`}>
-                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>
-                      Google account verified. Choose your username, password, mobile number and gender to create your Chat id.
-                    </span>
-                  </div>
-                )}
-
-                {/* Group 1: Public Profile */}
-                <div className={`space-y-3 rounded-2xl border p-3.5 ${
-                  isLight ? 'border-slate-200/80 bg-slate-50/60' : 'border-white/[0.06] bg-white/[0.02]'
-                }`}>
-                  <div className={`text-[10.5px] font-bold uppercase tracking-[0.12em] ${
-                    isLight ? 'text-slate-500' : 'text-zinc-400'
-                  }`}>
-                    1. Your Profile
-                  </div>
-
-                  {/* Full Name */}
-                  <div className="space-y-1.5">
-                    <label htmlFor="reg-fullname" className="field-label flex items-center gap-1.5">
-                      <User className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                      <span>Full Name</span>
-                    </label>
-                    <input
-                      id="reg-fullname"
-                      type="text"
-                      inputMode="text"
-                      autoComplete="name"
-                      aria-label="Full name"
-                      autoCapitalize="words"
-                      autoCorrect="off"
-                      placeholder="e.g. Jaydev Mahato"
-                      value={regFullName}
-                      onChange={(e) => {
-                        if (errorMsg) setErrorMsg('')
-                        setRegFullName(e.target.value)
-                      }}
-                      className="ui-input"
-                      required
-                    />
-                  </div>
-
-                  {/* Unique Handle (@username) */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label htmlFor="reg-username" className="field-label flex items-center gap-1.5">
-                        <AtSign className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                        <span>Unique Handle</span>
-                      </label>
-                      <span className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                        No email domains
-                      </span>
-                    </div>
-
-                    <div className={compositeBoxClass('overflow-hidden')}>
-                      <span className={`flex h-full min-h-[46px] shrink-0 items-center border-r px-3.5 font-black text-sm ${
-                        isLight
-                          ? 'border-slate-200 bg-slate-50 text-amber-600'
-                          : 'border-white/[0.08] bg-white/[0.04] text-[#facc15]'
-                      }`}>
-                        @
-                      </span>
-                      <input
-                        id="reg-username"
-                        type="text"
-                        inputMode="text"
-                        autoComplete="off"
-                        aria-label="Unique username handle"
-                        aria-invalid={usernameStatus.available === false}
-                        aria-describedby={usernameStatus.message ? 'handle-status' : undefined}
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck="false"
-                        placeholder="choose_handle"
-                        value={regUsername}
-                        onChange={(e) => handleUsernameChange(e.target.value)}
-                        className={`min-w-0 flex-1 bg-transparent px-3 py-2.5 font-mono text-sm font-medium placeholder:font-normal focus:outline-none ${
-                          isLight
-                            ? 'text-slate-900 placeholder:text-slate-400'
-                            : 'text-white placeholder:text-zinc-500'
-                        }`}
-                        required
-                      />
-                      <div className="flex shrink-0 items-center pr-3">
-                        {usernameStatus.checking && (
-                          <Loader2 className="h-4 w-4 animate-spin text-amber-500" />
-                        )}
-                        {!usernameStatus.checking && usernameStatus.available === true && (
-                          <CheckCircle className="h-4 w-4 text-emerald-500" />
-                        )}
-                        {!usernameStatus.checking && usernameStatus.available === false && (
-                          <XCircle className="h-4 w-4 text-rose-500" />
-                        )}
+              <form onSubmit={handleRegisterSubmit} noValidate className="space-y-4">
+                <div
+                  key={activeRegStepId}
+                  className={`space-y-4 ${
+                    regStepDir === 'backward' ? 'jdlx-step-enter-backward' : 'jdlx-step-enter-forward'
+                  }`}
+                >
+                  {/* STEP 1: FIRST & LAST NAME */}
+                  {activeRegStepId === 'name' && (
+                    <>
+                      <div className="space-y-1">
+                        <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}>
+                          {googleSignupTicket ? 'Confirm your name' : "What's your name?"}
+                        </h1>
+                        <p className={`text-[13.5px] leading-snug ${
+                          isLight ? 'text-slate-500' : 'text-zinc-400'
+                        }`}>
+                          Friends will see this on your chats.
+                        </p>
                       </div>
-                    </div>
 
-                    {usernameStatus.message && (
-                      <p
-                        id="handle-status"
-                        aria-live="polite"
-                        className={`break-words text-[11px] font-medium transition-all ${
-                          usernameStatus.available === true
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : usernameStatus.available === false
-                              ? 'text-rose-500'
-                              : isLight ? 'text-slate-500' : 'text-zinc-400'
-                        }`}
-                      >
-                        {usernameStatus.message}
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Gender — Tactile Mobile Pill Selector */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span id="reg-gender-label" className="field-label flex items-center gap-1.5">
-                        <Users className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                        <span>Gender</span>
-                      </span>
-                      {regGender && (
-                        <span className="text-[10.5px] font-semibold text-emerald-500">
-                          Selected
-                        </span>
-                      )}
-                    </div>
-                    <div
-                      role="radiogroup"
-                      onKeyDown={moveChoice}
-                      aria-labelledby="reg-gender-label"
-                      className={`grid grid-cols-2 gap-2 rounded-xl ${
-                        errorMsg === 'Please select your gender.' ? 'ring-2 ring-rose-500/60 p-1' : ''
-                      }`}
-                    >
-                      {GENDER_OPTIONS.map((opt) => {
-                        const selected = regGender === opt.value
-                        return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            role="radio"
-                            tabIndex={selected || (!regGender && opt === GENDER_OPTIONS[0]) ? 0 : -1}
-                            aria-checked={selected}
-                            onClick={() => {
+                      <div className="jdlx-step-stagger-1 space-y-3.5">
+                        <div className="space-y-1.5">
+                          <label htmlFor="reg-firstname" className="field-label flex items-center gap-1.5">
+                            <User className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                            <span>First Name</span>
+                          </label>
+                          <input
+                            id="reg-firstname"
+                            type="text"
+                            inputMode="text"
+                            autoComplete="given-name"
+                            aria-label="First name"
+                            autoCapitalize="words"
+                            autoCorrect="off"
+                            placeholder="e.g. Jaydev"
+                            value={regFirstName}
+                            onChange={(e) => {
                               if (errorMsg) setErrorMsg('')
-                              setRegGender(opt.value)
+                              setRegFirstName(e.target.value)
                             }}
-                            className={`flex min-h-[42px] items-center justify-between gap-1.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-all ${
-                              selected
-                                ? isLight
-                                  ? 'border-amber-500 bg-amber-50 text-amber-950 shadow-xs'
-                                  : 'border-[#facc15] bg-[#facc15]/15 text-amber-200'
-                                : isLight
-                                  ? 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
-                                  : 'border-white/[0.09] bg-[#14171b] text-zinc-300 hover:border-white/20'
+                            className="ui-input min-h-[48px] text-[15px]"
+                            required
+                          />
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label htmlFor="reg-lastname" className="field-label flex items-center gap-1.5">
+                              <span>Last Name</span>
+                            </label>
+                            <span className={`text-[10.5px] font-medium ${
+                              isLight ? 'text-slate-400' : 'text-zinc-500'
+                            }`}>
+                              Optional
+                            </span>
+                          </div>
+                          <input
+                            id="reg-lastname"
+                            type="text"
+                            inputMode="text"
+                            autoComplete="family-name"
+                            aria-label="Last name"
+                            autoCapitalize="words"
+                            autoCorrect="off"
+                            placeholder="e.g. Mahato"
+                            value={regLastName}
+                            onChange={(e) => {
+                              if (errorMsg) setErrorMsg('')
+                              setRegLastName(e.target.value)
+                            }}
+                            className="ui-input min-h-[48px] text-[15px]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="jdlx-step-stagger-2 space-y-3 pt-1">
+                        <button
+                          type="submit"
+                          className="ui-btn ui-btn-primary min-h-[50px] w-full rounded-full text-[15px] font-bold shadow-[0_14px_30px_-10px_rgba(245,158,11,0.5)] touch-manipulation"
+                        >
+                          <span>Continue</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
+
+                        {!googleSignupTicket ? (
+                          <>
+                            <div className="flex items-center gap-3 py-0.5">
+                              <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.08]'}`} />
+                              <span className={`text-[10.5px] font-semibold uppercase tracking-[0.14em] ${
+                                isLight ? 'text-slate-400' : 'text-zinc-500'
+                              }`}>
+                                or
+                              </span>
+                              <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.08]'}`} />
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={handleGoogleLogin}
+                              disabled={authActionBusy}
+                              aria-busy={isGoogleOpening}
+                              className="ui-btn ui-btn-secondary min-h-[48px] w-full gap-3 rounded-full text-sm font-semibold touch-manipulation disabled:opacity-70"
+                            >
+                              {isGoogleOpening ? (
+                                <>
+                                  <Loader2 className={`h-4 w-4 animate-spin shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                                  <span>Opening Google…</span>
+                                </>
+                              ) : (
+                                <>
+                                  <GoogleIcon />
+                                  <span>Continue with Google</span>
+                                </>
+                              )}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => switchAuthMode('signin')}
+                            className={`w-full py-1 text-center text-xs font-medium hover:underline ${
+                              isLight ? 'text-slate-600' : 'text-zinc-400'
                             }`}
                           >
-                            <span className="truncate">{opt.label}</span>
-                            {selected && (
-                              <Check className={`h-3.5 w-3.5 shrink-0 ${
-                                isLight ? 'text-amber-600' : 'text-[#facc15]'
-                              }`} />
-                            )}
+                            Cancel and use a different sign-in method
                           </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                </div>
+                        )}
 
-                {/* Group 2: Contact & Security */}
-                <div className={`space-y-3 rounded-2xl border p-3.5 ${
-                  isLight ? 'border-slate-200/80 bg-slate-50/60' : 'border-white/[0.06] bg-white/[0.02]'
-                }`}>
-                  <div className={`text-[10.5px] font-bold uppercase tracking-[0.12em] ${
-                    isLight ? 'text-slate-500' : 'text-zinc-400'
-                  }`}>
-                    2. Contact &amp; Security
-                  </div>
-
-                  {/* Email Address */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label htmlFor="reg-email" className="field-label flex items-center gap-1.5">
-                        <Mail className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                        <span>Email Address</span>
-                      </label>
-                      {googleSignupTicket && (
-                        <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-500">
-                          <CheckCircle className="h-3 w-3" />
-                          <span>Verified by Google</span>
-                        </span>
-                      )}
-                    </div>
-                    <input
-                      id="reg-email"
-                      type="email"
-                      inputMode="email"
-                      autoComplete="email"
-                      aria-label="Email address"
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      spellCheck="false"
-                      placeholder="you@example.com"
-                      value={regEmail}
-                      onChange={(e) => {
-                        if (errorMsg) setErrorMsg('')
-                        setRegEmail(e.target.value)
-                      }}
-                      readOnly={Boolean(googleSignupTicket)}
-                      className={`ui-input ${googleSignupTicket ? 'cursor-not-allowed opacity-75' : ''}`}
-                      required
-                    />
-                  </div>
-
-                  {/* Mobile Number (Indian +91 Composite Input) */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label htmlFor="reg-phone" className="field-label flex items-center gap-1.5">
-                        <Smartphone className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                        <span>Mobile Number</span>
-                      </label>
-                      {regPhone.length === 10 && (
-                        <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-500 animate-fade-in">
-                          <CheckCircle className="h-3 w-3" />
-                          <span>Valid 10-digit</span>
-                        </span>
-                      )}
-                    </div>
-
-                    <div className={compositeBoxClass(
-                      `overflow-hidden ${regPhone.length === 10 ? (isLight ? '!border-emerald-500/70' : '!border-emerald-500/60') : ''}`
-                    )}>
-                      <div className={`flex h-full min-h-[46px] shrink-0 select-none items-center gap-1.5 border-r px-3 ${
-                        isLight
-                          ? 'border-slate-200 bg-slate-50 text-slate-800'
-                          : 'border-white/[0.08] bg-white/[0.04] text-zinc-200'
-                      }`}>
-                        <span className="text-sm leading-none" role="img" aria-label="India flag">🇮🇳</span>
-                        <span className={`text-xs font-black ${isLight ? 'text-amber-700' : 'text-[#facc15]'}`}>+91</span>
+                        {!googleSignupTicket && (
+                          <p className="pt-0.5 text-center">
+                            <button
+                              type="button"
+                              onClick={() => switchAuthMode('signin')}
+                              className={`text-xs font-semibold underline-offset-4 transition-colors hover:underline ${
+                                isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              Already have an account? Sign in
+                            </button>
+                          </p>
+                        )}
                       </div>
-                      <input
-                        id="reg-phone"
-                        type="tel"
-                        inputMode="numeric"
-                        pattern="[0-9 ]*"
-                        title="Enter a 10-digit Indian mobile number"
-                        aria-label="Indian mobile number"
-                        autoComplete="tel-national"
-                        placeholder="98765 43210"
-                        value={formatIndianPhone(regPhone)}
-                        onChange={handlePhoneChange}
-                        required
-                        className={`min-w-0 flex-1 bg-transparent px-3 py-2.5 text-sm font-medium tracking-wide placeholder:font-normal focus:outline-none ${
-                          isLight
-                            ? 'text-slate-900 placeholder:text-slate-400'
-                            : 'text-white placeholder:text-zinc-500'
-                        }`}
-                      />
-                      {regPhone.length === 10 && (
-                        <CheckCircle className="mr-3 h-4 w-4 shrink-0 text-emerald-500 animate-fade-in pointer-events-none" />
-                      )}
-                    </div>
-
-                    <p className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                      10-digit Indian mobile number (e.g. 98765 43210)
-                    </p>
-                  </div>
-
-                  {/* Create Password + Live Requirements & Strength */}
-                  <div>
-                    <PasswordInputField
-                      id="reg-password"
-                      label="Create Password"
-                      value={regPassword}
-                      onChange={(e) => {
-                        if (errorMsg) setErrorMsg('')
-                        setRegPassword(e.target.value)
-                      }}
-                      showPassword={showRegPassword}
-                      onToggleVisibility={() => setShowRegPassword((prev) => !prev)}
-                      autoComplete="new-password"
-                      placeholder="Min 8 chars (A-Z, a-z, 0-9)"
-                      isLight={isLight}
-                    />
-                    <PasswordStrengthIndicator password={regPassword} isLight={isLight} />
-                  </div>
-                </div>
-
-                {googleSignupTicket && (
-                  <button
-                    type="button"
-                    onClick={() => switchAuthMode('signin')}
-                    className={`w-full py-1 text-center text-[11.5px] font-medium hover:underline ${
-                      isLight ? 'text-slate-600' : 'text-zinc-400'
-                    }`}
-                  >
-                    Cancel and use a different sign-in method
-                  </button>
-                )}
-
-                {/* Terms & Conditions Agreement */}
-                <label
-                  htmlFor="terms-checkbox"
-                  className={`flex cursor-pointer select-none items-start gap-3 rounded-2xl border p-3.5 transition-colors ${
-                    termsAgreed
-                      ? isLight
-                        ? 'border-amber-300 bg-amber-50/50'
-                        : 'border-amber-400/30 bg-amber-400/[0.06]'
-                      : isLight
-                        ? 'border-slate-200 bg-slate-50/70 hover:border-slate-300'
-                        : 'border-white/[0.08] bg-white/[0.03] hover:border-white/15'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    id="terms-checkbox"
-                    checked={termsAgreed}
-                    onChange={(e) => {
-                      if (errorMsg) setErrorMsg('')
-                      setTermsAgreed(e.target.checked)
-                    }}
-                    className={`mt-0.5 h-5 w-5 shrink-0 rounded-md accent-amber-500 transition-colors ${
-                      isLight ? 'border-slate-300' : 'border-white/20'
-                    }`}
-                  />
-                  <span className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
-                    I am at least 13 and have parental or guardian permission if under 18. I agree to the{' '}
-                    <Link
-                      to="/terms"
-                      onClick={(e) => readPolicy(e, '/terms')}
-                      className="font-semibold underline underline-offset-2 hover:text-amber-500"
-                    >
-                      Terms &amp; Conditions
-                    </Link>{' '}
-                    and{' '}
-                    <Link
-                      to="/privacy"
-                      onClick={(e) => readPolicy(e, '/privacy')}
-                      className="font-semibold underline underline-offset-2 hover:text-amber-500"
-                    >
-                      Privacy Policy
-                    </Link>.
-                  </span>
-                </label>
-
-                <GuardianHelp inSignup />
-
-                {/* Register Submit Button */}
-                <button
-                  type="submit"
-                  disabled={loading || !termsAgreed}
-                  className={`ui-btn ui-btn-primary min-h-[48px] w-full rounded-2xl text-[14.5px] font-bold touch-manipulation ${
-                    !termsAgreed ? 'opacity-50 cursor-not-allowed' : ''
-                  }`}
-                >
-                  {loading ? (
-                    <Loader2 className="h-5 w-5 animate-spin text-[#171204]" />
-                  ) : (
-                    <>
-                      <span>Create account &amp; enter chat</span>
-                      <ArrowRight className="h-4 w-4" />
                     </>
                   )}
-                </button>
 
-                {!termsAgreed && (
-                  <p className={`text-center text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                    Tick the Terms &amp; Privacy box above to continue
-                  </p>
-                )}
+                  {/* STEP 2: UNIQUE AUTO-SUGGESTED USERNAME */}
+                  {activeRegStepId === 'username' && (
+                    <>
+                      <div className="space-y-1">
+                        <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}>
+                          Pick your username
+                        </h1>
+                        <p className={`text-[13.5px] leading-snug ${
+                          isLight ? 'text-slate-500' : 'text-zinc-400'
+                        }`}>
+                          Auto-suggested for you — feel free to change it.
+                        </p>
+                      </div>
 
-                <div className="pt-0.5 text-center">
-                  <button
-                    type="button"
-                    onClick={() => switchAuthMode('signin')}
-                    className={`text-xs font-semibold underline-offset-4 transition-colors hover:underline ${
-                      isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    Already have an account? Sign in →
-                  </button>
+                      <div className="jdlx-step-stagger-1 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="reg-username" className="field-label flex items-center gap-1.5">
+                            <AtSign className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                            <span>Username</span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => runUsernameAutoSuggest({ forceFresh: true })}
+                            disabled={autoSuggesting || authActionBusy}
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                              isLight
+                                ? 'text-amber-700 hover:bg-amber-50'
+                                : 'text-amber-300 hover:bg-amber-400/10'
+                            }`}
+                          >
+                            <RefreshCw className={`h-3 w-3 ${autoSuggesting ? 'animate-spin' : ''}`} />
+                            <span>Suggest another</span>
+                          </button>
+                        </div>
+
+                        <div className={compositeBoxClass(
+                          `overflow-hidden ${
+                            !usernameStatus.checking && usernameStatus.available === true
+                              ? isLight ? '!border-emerald-500/75' : '!border-emerald-500/60'
+                              : !usernameStatus.checking && usernameStatus.available === false
+                                ? isLight ? '!border-rose-400' : '!border-rose-500/60'
+                                : ''
+                          }`
+                        )}>
+                          <span className={`flex h-full min-h-[50px] shrink-0 items-center border-r px-3.5 font-black text-base ${
+                            isLight
+                              ? 'border-slate-200 bg-slate-50 text-amber-600'
+                              : 'border-white/[0.08] bg-white/[0.04] text-[#facc15]'
+                          }`}>
+                            @
+                          </span>
+                          <input
+                            id="reg-username"
+                            type="text"
+                            inputMode="text"
+                            autoComplete="off"
+                            aria-label="Unique username handle"
+                            aria-invalid={usernameStatus.available === false}
+                            aria-describedby={usernameStatus.message ? 'handle-status' : undefined}
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck="false"
+                            placeholder="your_handle"
+                            value={regUsername}
+                            onChange={(e) => handleUsernameChange(e.target.value)}
+                            className={`min-w-0 flex-1 bg-transparent px-3 py-3 font-mono text-[15px] font-semibold placeholder:font-normal focus:outline-none ${
+                              isLight
+                                ? 'text-slate-900 placeholder:text-slate-400'
+                                : 'text-white placeholder:text-zinc-500'
+                            }`}
+                            required
+                          />
+                          <div className="flex shrink-0 items-center pr-3.5">
+                            {(usernameStatus.checking || autoSuggesting) && (
+                              <Loader2 className="h-4 w-4 animate-spin text-amber-500" />
+                            )}
+                            {!autoSuggesting && !usernameStatus.checking && usernameStatus.available === true && (
+                              <CheckCircle className="jdlx-pop-check h-4 w-4 text-emerald-500" />
+                            )}
+                            {!autoSuggesting && !usernameStatus.checking && usernameStatus.available === false && (
+                              <XCircle className="jdlx-pop-check h-4 w-4 text-rose-500" />
+                            )}
+                          </div>
+                        </div>
+
+                        {usernameStatus.message && (
+                          <p
+                            id="handle-status"
+                            aria-live="polite"
+                            className={`break-words text-[11.5px] font-medium transition-all ${
+                              usernameStatus.available === true
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : usernameStatus.available === false
+                                  ? 'text-rose-500'
+                                  : isLight ? 'text-slate-500' : 'text-zinc-400'
+                            }`}
+                          >
+                            {usernameStatus.message}
+                          </p>
+                        )}
+
+                        {usernameSuggestions.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            <p className={`text-[11px] font-semibold ${
+                              isLight ? 'text-slate-500' : 'text-zinc-400'
+                            }`}>
+                              Quick suggestions
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              {usernameSuggestions.map((item) => {
+                                const selected = regUsername === item
+                                return (
+                                  <button
+                                    key={item}
+                                    type="button"
+                                    disabled={selected || authActionBusy}
+                                    onClick={() => handleSelectUsernameSuggestion(item)}
+                                    className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-3 py-1.5 font-mono text-xs font-semibold transition-all active:scale-95 ${
+                                      selected
+                                        ? isLight
+                                          ? 'border-amber-400 bg-amber-50 text-amber-900'
+                                          : 'border-amber-400/50 bg-amber-400/15 text-amber-200'
+                                        : isLight
+                                          ? 'border-slate-200 bg-white text-slate-700 hover:border-amber-300 hover:bg-amber-50/50'
+                                          : 'border-white/[0.1] bg-white/[0.04] text-zinc-200 hover:border-amber-400/35 hover:bg-white/[0.08]'
+                                    }`}
+                                  >
+                                    <span>@{item}</span>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="jdlx-step-stagger-2 pt-1">
+                        <button
+                          type="submit"
+                          disabled={autoSuggesting}
+                          className="ui-btn ui-btn-primary min-h-[50px] w-full rounded-full text-[15px] font-bold shadow-[0_14px_30px_-10px_rgba(245,158,11,0.5)] touch-manipulation"
+                        >
+                          {autoSuggesting ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin text-[#171204]" />
+                              <span>Finding handle…</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>Continue</span>
+                              <ArrowRight className="h-4 w-4" />
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {/* STEP 3: DATE OF BIRTH (AGE CHECK + BIRTHDAY WISHES) */}
+                  {activeRegStepId === 'dob' && (
+                    <>
+                      <div className="space-y-1">
+                        <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}>
+                          When&apos;s your birthday?
+                        </h1>
+                        <p className={`text-[13.5px] leading-snug ${
+                          isLight ? 'text-slate-500' : 'text-zinc-400'
+                        }`}>
+                          Kept private — used for age safety &amp; birthday wishes.
+                        </p>
+                      </div>
+
+                      <div className="jdlx-step-stagger-1 space-y-3">
+                        <DateOfBirthFields
+                          idPrefix="reg-dob"
+                          value={regDob}
+                          isLight={isLight}
+                          onChange={(iso) => {
+                            if (errorMsg) setErrorMsg('')
+                            setRegDob(iso)
+                            if (!iso) {
+                              setParentPermission(false)
+                              return
+                            }
+                            const nextCheck = validateSignupDob(iso)
+                            if (!nextCheck.requiresParentPermission) {
+                              setParentPermission(false)
+                            }
+                          }}
+                        />
+
+                        {dobStatus?.valid && !dobStatus.requiresParentPermission && (
+                          <div className={`jdlx-pop-check flex items-center gap-2 rounded-2xl border px-3.5 py-2.5 text-xs font-semibold ${
+                            isLight
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                              : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                          }`}>
+                            <Cake className="h-4 w-4 shrink-0" />
+                            <span>{dobStatus.age} years old — birthday wishes are all set!</span>
+                          </div>
+                        )}
+
+                        {dobStatus?.valid && dobStatus.requiresParentPermission && (
+                          <div className="space-y-2.5">
+                            <div className={`jdlx-pop-check flex items-center gap-2 rounded-2xl border px-3.5 py-2 text-xs font-semibold ${
+                              isLight
+                                ? 'border-amber-200 bg-amber-50 text-amber-900'
+                                : 'border-amber-400/30 bg-amber-400/10 text-amber-200'
+                            }`}>
+                              <Cake className="h-4 w-4 shrink-0" />
+                              <span>{dobStatus.age} years old — parent or guardian permission required</span>
+                            </div>
+
+                            <label
+                              htmlFor="parent-permission-checkbox"
+                              className={`flex cursor-pointer select-none items-start gap-3 rounded-2xl border p-3.5 transition-colors ${
+                                parentPermission
+                                  ? isLight
+                                    ? 'border-emerald-300 bg-emerald-50/60'
+                                    : 'border-emerald-500/35 bg-emerald-500/10'
+                                  : isLight
+                                    ? 'border-slate-200 bg-white hover:border-amber-300'
+                                    : 'border-white/[0.1] bg-white/[0.04] hover:border-white/20'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                id="parent-permission-checkbox"
+                                checked={parentPermission}
+                                onChange={(e) => {
+                                  if (errorMsg) setErrorMsg('')
+                                  setParentPermission(e.target.checked)
+                                }}
+                                className={`mt-0.5 h-5 w-5 shrink-0 rounded-md accent-amber-500 ${
+                                  isLight ? 'border-slate-300' : 'border-white/20'
+                                }`}
+                              />
+                              <span className={`text-xs leading-relaxed ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
+                                I confirm I have my parent or guardian&apos;s permission and supervision to use JDLX Chat.
+                              </span>
+                            </label>
+                          </div>
+                        )}
+
+                        {dobStatus?.blockedUnder13 && (
+                          <div className="space-y-3">
+                            <div
+                              role="alert"
+                              className={`flex items-start gap-2.5 rounded-2xl border p-3.5 text-xs font-medium leading-relaxed ${
+                                isLight
+                                  ? 'border-rose-200 bg-rose-50 text-rose-800'
+                                  : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                              }`}
+                            >
+                              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                              <span>
+                                Sorry, children under 13 cannot create or use a JDLX Chat account, even with parent or guardian permission.
+                              </span>
+                            </div>
+                            <GuardianHelp inSignup />
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="jdlx-step-stagger-2 pt-1">
+                        <button
+                          type="submit"
+                          disabled={Boolean(dobStatus?.blockedUnder13 || (dobStatus?.requiresParentPermission && !parentPermission))}
+                          className={`ui-btn ui-btn-primary min-h-[50px] w-full rounded-full text-[15px] font-bold shadow-[0_14px_30px_-10px_rgba(245,158,11,0.5)] touch-manipulation ${
+                            dobStatus?.blockedUnder13 || (dobStatus?.requiresParentPermission && !parentPermission)
+                              ? 'cursor-not-allowed opacity-50'
+                              : ''
+                          }`}
+                        >
+                          <span>Continue</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {/* STEP 4: GENDER (1-TAP MOMENTUM STEP) */}
+                  {activeRegStepId === 'gender' && (
+                    <>
+                      <div className="space-y-1">
+                        <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}>
+                          Select your gender
+                        </h1>
+                        <p className={`text-[13.5px] leading-snug ${
+                          isLight ? 'text-slate-500' : 'text-zinc-400'
+                        }`}>
+                          Just one quick tap for your profile.
+                        </p>
+                      </div>
+
+                      <div className="jdlx-step-stagger-1">
+                        <span id="reg-gender-label" className="sr-only">Gender</span>
+                        <div
+                          role="radiogroup"
+                          onKeyDown={moveChoice}
+                          aria-labelledby="reg-gender-label"
+                          className={`grid grid-cols-2 gap-2.5 rounded-2xl ${
+                            errorMsg === 'Please select your gender.' ? 'ring-2 ring-rose-500/60 p-1' : ''
+                          }`}
+                        >
+                          {GENDER_OPTIONS.map((opt) => {
+                            const selected = regGender === opt.value
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                role="radio"
+                                tabIndex={selected || (!regGender && opt === GENDER_OPTIONS[0]) ? 0 : -1}
+                                aria-checked={selected}
+                                onClick={() => {
+                                  if (errorMsg) setErrorMsg('')
+                                  setRegGender(opt.value)
+                                }}
+                                className={`flex min-h-[60px] cursor-pointer items-center justify-between gap-2 rounded-2xl border px-4 py-3.5 text-left text-[13.5px] font-bold transition-all duration-150 active:scale-[0.97] ${
+                                  selected
+                                    ? isLight
+                                      ? 'border-amber-500 bg-amber-50 text-amber-950 shadow-sm ring-1 ring-amber-400/40'
+                                      : 'border-[#facc15] bg-[#facc15]/15 text-amber-200 ring-1 ring-[#facc15]/25'
+                                    : isLight
+                                      ? 'border-slate-200 bg-white text-slate-700 hover:border-amber-300 hover:bg-amber-50/40'
+                                      : 'border-white/[0.1] bg-white/[0.04] text-zinc-200 hover:border-white/25 hover:bg-white/[0.07]'
+                                }`}
+                              >
+                                <span className="truncate">{opt.label}</span>
+                                <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-all ${
+                                  selected
+                                    ? isLight
+                                      ? 'jdlx-pop-check border-amber-500 bg-amber-500 text-white'
+                                      : 'jdlx-pop-check border-[#facc15] bg-[#facc15] text-[#171204]'
+                                    : isLight
+                                      ? 'border-slate-300 bg-transparent'
+                                      : 'border-white/20 bg-transparent'
+                                }`}>
+                                  {selected && <Check className="h-3 w-3 stroke-[3]" />}
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="jdlx-step-stagger-2 pt-1">
+                        <button
+                          type="submit"
+                          className="ui-btn ui-btn-primary min-h-[50px] w-full rounded-full text-[15px] font-bold shadow-[0_14px_30px_-10px_rgba(245,158,11,0.5)] touch-manipulation"
+                        >
+                          <span>Continue</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {/* STEP 4: EMAIL & MOBILE CONTACT */}
+                  {activeRegStepId === 'contact' && (
+                    <>
+                      <div className="space-y-1">
+                        <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}>
+                          {googleSignupTicket ? 'Add your mobile number' : 'Your contact details'}
+                        </h1>
+                        <p className={`text-[13.5px] leading-snug ${
+                          isLight ? 'text-slate-500' : 'text-zinc-400'
+                        }`}>
+                          {googleSignupTicket
+                            ? 'So friends can find you on JDLX Chat.'
+                            : 'Used to sign in and help contacts find you.'}
+                        </p>
+                      </div>
+
+                      <div className="jdlx-step-stagger-1 space-y-3.5">
+                        {/* Email Address */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label htmlFor="reg-email" className="field-label flex items-center gap-1.5">
+                              <Mail className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                              <span>Email Address</span>
+                            </label>
+                            {googleSignupTicket && (
+                              <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-500">
+                                <CheckCircle className="h-3 w-3" />
+                                <span>Verified by Google</span>
+                              </span>
+                            )}
+                          </div>
+                          <input
+                            id="reg-email"
+                            type="email"
+                            inputMode="email"
+                            autoComplete="email"
+                            aria-label="Email address"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck="false"
+                            placeholder="you@example.com"
+                            value={regEmail}
+                            onChange={(e) => {
+                              if (errorMsg) setErrorMsg('')
+                              setRegEmail(e.target.value)
+                            }}
+                            readOnly={Boolean(googleSignupTicket)}
+                            className={`ui-input min-h-[48px] text-[15px] ${googleSignupTicket ? 'cursor-not-allowed opacity-75' : ''}`}
+                            required
+                          />
+                        </div>
+
+                        {/* Mobile Number (Indian +91 Composite Input) */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label htmlFor="reg-phone" className="field-label flex items-center gap-1.5">
+                              <Smartphone className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                              <span>Mobile Number</span>
+                            </label>
+                            {regPhone.length === 10 && (
+                              <span className="jdlx-pop-check inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-500">
+                                <CheckCircle className="h-3 w-3" />
+                                <span>Valid</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <div className={compositeBoxClass(
+                            `overflow-hidden ${regPhone.length === 10 ? (isLight ? '!border-emerald-500/70' : '!border-emerald-500/60') : ''}`
+                          )}>
+                            <div className={`flex h-full min-h-[48px] shrink-0 select-none items-center gap-1.5 border-r px-3 ${
+                              isLight
+                                ? 'border-slate-200 bg-slate-50 text-slate-800'
+                                : 'border-white/[0.08] bg-white/[0.04] text-zinc-200'
+                            }`}>
+                              <span className="text-sm leading-none" role="img" aria-label="India flag">🇮🇳</span>
+                              <span className={`text-xs font-black ${isLight ? 'text-amber-700' : 'text-[#facc15]'}`}>+91</span>
+                            </div>
+                            <input
+                              id="reg-phone"
+                              type="tel"
+                              inputMode="numeric"
+                              pattern="[0-9 ]*"
+                              title="Enter a 10-digit Indian mobile number"
+                              aria-label="Indian mobile number"
+                              autoComplete="tel-national"
+                              placeholder="98765 43210"
+                              value={formatIndianPhone(regPhone)}
+                              onChange={handlePhoneChange}
+                              required
+                              className={`min-w-0 flex-1 bg-transparent px-3 py-3 text-[15px] font-medium tracking-wide placeholder:font-normal focus:outline-none ${
+                                isLight
+                                  ? 'text-slate-900 placeholder:text-slate-400'
+                                  : 'text-white placeholder:text-zinc-500'
+                              }`}
+                            />
+                            {regPhone.length === 10 && (
+                              <CheckCircle className="jdlx-pop-check pointer-events-none mr-3 h-4 w-4 shrink-0 text-emerald-500" />
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="jdlx-step-stagger-2 pt-1">
+                        <button
+                          type="submit"
+                          className="ui-btn ui-btn-primary min-h-[50px] w-full rounded-full text-[15px] font-bold shadow-[0_14px_30px_-10px_rgba(245,158,11,0.5)] touch-manipulation"
+                        >
+                          <span>Continue</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {/* STEP 5: PASSWORD & TERMS (FINISH) */}
+                  {activeRegStepId === 'security' && (
+                    <>
+                      <div className="space-y-1">
+                        <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}>
+                          Secure your account
+                        </h1>
+                        <p className={`text-[13.5px] leading-snug ${
+                          isLight ? 'text-slate-500' : 'text-zinc-400'
+                        }`}>
+                          One strong password and you&apos;re in.
+                        </p>
+                      </div>
+
+                      <div className="jdlx-step-stagger-1 space-y-3.5">
+                        <div>
+                          <PasswordInputField
+                            id="reg-password"
+                            label="Create Password"
+                            value={regPassword}
+                            onChange={(e) => {
+                              if (errorMsg) setErrorMsg('')
+                              setRegPassword(e.target.value)
+                            }}
+                            showPassword={showRegPassword}
+                            onToggleVisibility={() => setShowRegPassword((prev) => !prev)}
+                            autoComplete="new-password"
+                            placeholder="Min 8 chars (A-Z, a-z, 0-9)"
+                            isLight={isLight}
+                          />
+                          <PasswordStrengthIndicator password={regPassword} isLight={isLight} />
+                        </div>
+
+                        {/* Terms & Conditions Agreement */}
+                        <label
+                          htmlFor="terms-checkbox"
+                          className={`flex cursor-pointer select-none items-start gap-3 rounded-2xl border p-3.5 transition-colors ${
+                            termsAgreed
+                              ? isLight
+                                ? 'border-amber-300 bg-amber-50/50'
+                                : 'border-amber-400/30 bg-amber-400/[0.06]'
+                              : isLight
+                                ? 'border-slate-200 bg-white hover:border-slate-300'
+                                : 'border-white/[0.08] bg-white/[0.03] hover:border-white/15'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            id="terms-checkbox"
+                            checked={termsAgreed}
+                            onChange={(e) => {
+                              if (errorMsg) setErrorMsg('')
+                              setTermsAgreed(e.target.checked)
+                            }}
+                            className={`mt-0.5 h-5 w-5 shrink-0 rounded-md accent-amber-500 transition-colors ${
+                              isLight ? 'border-slate-300' : 'border-white/20'
+                            }`}
+                          />
+                          <span className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
+                            I agree to the{' '}
+                            <Link
+                              to="/terms"
+                              onClick={(e) => readPolicy(e, '/terms')}
+                              className="font-semibold underline underline-offset-2 hover:text-amber-500"
+                            >
+                              Terms &amp; Conditions
+                            </Link>{' '}
+                            and{' '}
+                            <Link
+                              to="/privacy"
+                              onClick={(e) => readPolicy(e, '/privacy')}
+                              className="font-semibold underline underline-offset-2 hover:text-amber-500"
+                            >
+                              Privacy Policy
+                            </Link>.
+                          </span>
+                        </label>
+
+                        <GuardianHelp inSignup />
+                      </div>
+
+                      <div className="jdlx-step-stagger-2 pt-0.5">
+                        <button
+                          type="submit"
+                          disabled={loading || !termsAgreed}
+                          className={`ui-btn ui-btn-primary min-h-[50px] w-full rounded-full text-[15px] font-bold shadow-[0_14px_30px_-10px_rgba(245,158,11,0.5)] touch-manipulation ${
+                            !termsAgreed ? 'cursor-not-allowed opacity-50' : ''
+                          }`}
+                        >
+                          {loading ? (
+                            <Loader2 className="h-5 w-5 animate-spin text-[#171204]" />
+                          ) : (
+                            <>
+                              <span>Create account</span>
+                              <ArrowRight className="h-4 w-4" />
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               </form>
             )}
@@ -2406,7 +3150,8 @@ export default function ChatLogin() {
               </>
             )}
 
-            {/* Security & Account Isolation Guarantee */}
+            {/* Security & Account Isolation Guarantee (hidden during focused signup wizard) */}
+            {!isRegisterWizard && (
             <div className={`mt-5 space-y-2 border-t pt-4 ${isLight ? 'border-slate-200/90' : 'border-white/[0.07]'}`}>
               <div className={`flex items-start gap-2.5 text-[11.5px] leading-relaxed ${
                 isLight ? 'text-slate-600' : 'text-zinc-400'
@@ -2424,11 +3169,12 @@ export default function ChatLogin() {
                 <span>Encrypted messaging · Private and secure</span>
               </div>
             </div>
+            )}
           </fieldset>
           )}
 
           {/* Web-only Official Android APK Promo Card (strictly hidden inside Android/native APK & Play builds) */}
-          {!IS_PLAY_BUILD && !IS_ANDROID_BUILD && !isNativeApp && !isGoogleCallbackPending && authMode !== 'changepassword' && (
+          {!IS_PLAY_BUILD && !IS_ANDROID_BUILD && !isNativeApp && !isGoogleCallbackPending && authMode !== 'changepassword' && !isRegisterWizard && (
             <a
               href="/downloads/official-chat.apk"
               download="official-chat.apk"

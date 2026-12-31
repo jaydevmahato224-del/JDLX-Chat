@@ -248,3 +248,48 @@ def test_group_call_batched_ice_signals(client, db, monkeypatch):
     assert state.status_code == 200
     ice_rows = [s for s in state.get_json()["data"]["signals"] if s["kind"] == "ice"]
     assert [s["payload"] for s in ice_rows] == batch
+
+
+def test_existing_invites_survive_first_answer_and_new_invites_get_their_own_window(client, db, monkeypatch):
+    import chat_routes
+
+    monkeypatch.setattr(chat_routes, 'broadcast_supabase_chat_event', lambda messages: None)
+    members = [_chat_user(db, name) for name in ('Host', 'First', 'Later', 'Added', 'Extra')]
+    host, first, later, added, extra = members
+    room = _group_room(db, members)
+    started = _start(client, _headers(host), room, 'video', [first, later])
+    assert started.status_code == 200
+    gid = started.get_json()['data']['group_call_id']
+    base = f'/api/chat/rooms/{room}/group-call/{gid}'
+
+    def invites(user):
+        response = client.get('/api/chat/calls/incoming', headers=_headers(user))
+        assert response.status_code == 200
+        return [invite['group_call_id'] for invite in response.get_json()['data']['group_calls']]
+
+    def add(user):
+        return client.post(base + '/invite', headers=_headers(host), json={'participant_ids': [user]})
+
+    assert client.post(base + '/answer', headers=_headers(first)).status_code == 200
+    assert invites(first) == []
+    assert invites(later) == [gid]
+    assert invites(added) == []
+    # Advance the age of the call and original invite without expiring the
+    # joined members' live heartbeats. A newly added member must still ring.
+    db.execute("UPDATE official_chat_group_calls SET created_at = datetime('now', '-10 minutes') WHERE id = ?", (gid,))
+    db.execute("UPDATE official_chat_group_call_participants SET last_seen = NULL WHERE group_call_id = ? AND user_id = ?", (gid, later))
+    db.commit()
+    assert invites(later) == []
+    assert add(added).status_code == 200
+    assert invites(added) == [gid]
+    assert add(later).status_code == 200
+    assert invites(later) == [gid]
+    assert add(extra).status_code == 400  # video limit still counts unexpired invitations
+    assert client.post(base + '/answer', headers=_headers(later)).status_code == 200
+    assert invites(added) == [gid]
+    assert client.post(base + '/decline', headers=_headers(added)).status_code == 200
+    assert invites(added) == []
+    assert add(extra).status_code == 200
+    db.execute("UPDATE official_chat_group_call_participants SET last_seen = 1 WHERE group_call_id = ? AND state = 'joined'", (gid,))
+    db.commit()
+    assert invites(extra) == []
