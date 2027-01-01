@@ -1,16 +1,13 @@
 import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react'
 import {
-  AudioWaveform,
+  Dices,
   Shield,
   Users,
   MessageCircle,
   MessageSquareHeart,
-  BarChart3,
   Lock,
   AlertTriangle,
   Activity,
-  Settings,
-  LogOut,
   Send,
   Trash2,
   Edit,
@@ -20,7 +17,6 @@ import {
   Search,
   ChevronRight,
   X,
-  CheckCircle2,
   Ban,
   Unlock,
   RefreshCw,
@@ -31,11 +27,7 @@ import {
   Mail,
   RotateCcw,
   Database,
-  Phone,
-  Flag,
   Globe,
-  Server,
-  ShieldCheck,
   Sparkles,
 } from 'lucide-react'
 import {
@@ -114,7 +106,6 @@ import {
   deleteAdminMedia,
   clearAdminRateLimits,
   getAdminDbTables,
-  getAdminDbTable,
   postAdminDbQuery,
   uploadAdminLogoFile,
   getAdminEnvOverrides,
@@ -124,47 +115,27 @@ import {
   getAdminReconnectSweepStatus,
   updateAdminReconnectConfig,
   triggerAdminReconnectRun,
+  getAdminMailMessages,
+  getAdminLudoMatches,
 } from './adminApi'
 import { isCapacitorNative, DEFAULT_SUPPORT_EMAIL, IS_PLAY_BUILD, isTrustedApkDownloadUrl, normalizeApkSha256, resolveAdminMediaUrl } from './config'
 import { registerNativeBackHandler } from './nativeBackHandler'
+import { FEEDBACK_QUERY_PREFIX, isFeedbackTicket } from './feedbackParser'
+import AdminNavShell from './AdminNavShell'
+import {
+  SECTION_BY_ID,
+  SETTINGS_ROLES,
+  SUPPORT_ROLES,
+  canUseSection,
+  formatAdminHash,
+  parseAdminHash,
+} from './navConfig'
 
 const VibeAdminSection = lazy(() => import('./vibe/VibeAdminSection'))
 const FeedbackAdminSection = lazy(() => import('./FeedbackAdminSection'))
-
-const SECTIONS = [
-  { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
-  { id: 'rooms', label: 'Chats', icon: MessageCircle },
-  { id: 'users', label: 'Users', icon: Users },
-  { id: 'calls', label: 'Calls', icon: Phone },
-  { id: 'reports', label: 'Reports', icon: Flag },
-  { id: 'contacts', label: 'Contacts', icon: Smartphone },
-  { id: 'security', label: 'Security', icon: Shield },
-  { id: 'broadcast', label: 'Broadcast', icon: Activity },
-  { id: 'support', label: 'Support', icon: LifeBuoy },
-  { id: 'feedback', label: 'Feedback', icon: MessageSquareHeart },
-  { id: 'flows', label: 'Flow Health', icon: Activity },
-  { id: 'services', label: 'Services', icon: Globe },
-  { id: 'staff', label: 'Staff', icon: ShieldCheck },
-  { id: 'system', label: 'System', icon: Server },
-  { id: 'settings', label: 'Settings', icon: Settings },
-]
-
-// Mirrors the backend guards: POST /admin/settings needs a config admin
-// (CHAT_CONFIG_ADMIN_ROLES) and broadcast notices need a team admin role.
-// Showing those sections to other roles only produced 403s after they typed.
-const SETTINGS_ROLES = new Set(['super_admin', 'admin', 'manager'])
-const BROADCAST_ROLES = new Set(['super_admin', 'admin', 'team_admin'])
-const FLOWS_ROLES = new Set(['super_admin', 'admin', 'manager', 'team_admin', 'support_admin'])
-const SUPPORT_ROLES = new Set(['super_admin', 'admin', 'manager', 'support_admin'])
-
-const canUseSection = (sectionId, role) => {
-  if (sectionId === 'settings' || sectionId === 'system' || sectionId === 'services') return SETTINGS_ROLES.has(role)
-  if (sectionId === 'broadcast') return BROADCAST_ROLES.has(role)
-  if (sectionId === 'flows') return FLOWS_ROLES.has(role)
-  if (sectionId === 'support' || sectionId === 'feedback' || sectionId === 'vibe') return SUPPORT_ROLES.has(role)
-  if (sectionId === 'staff') return role === 'super_admin'
-  return true
-}
+const MailAdminSection = lazy(() => import('./MailAdminSection'))
+const GamesAdminSection = lazy(() => import('./GamesAdminSection'))
+const DbBrowserSection = lazy(() => import('./DbBrowserSection'))
 
 export default function AdminPanel({
   initialSection = 'dashboard',
@@ -384,13 +355,95 @@ export default function AdminPanel({
   const [adminNotifications, setAdminNotifications] = useState([])
   const [broadcastExtrasLoading, setBroadcastExtrasLoading] = useState(false)
 
-  const [activeSection, setActiveSection] = useState(initialSection)
-  const lastChatSectionRef = useRef(initialSection === 'vibe' ? 'dashboard' : initialSection)
   const [adminRole, setAdminRole] = useState(() => getAdminRole())
+  const [activeSection, setActiveSection] = useState(() => {
+    if (initialSection !== 'dashboard') return initialSection
+    if (typeof window === 'undefined') return initialSection
+    const parsed = parseAdminHash(window.location.hash)
+    if (parsed && canUseSection(parsed.section, getAdminRole())) return parsed.section
+    return initialSection
+  })
+  const [recentSections, setRecentSections] = useState([])
+  const mainRef = useRef(null)
+  const lastChatSectionRef = useRef(initialSection === 'vibe' ? 'dashboard' : initialSection)
+  const [mailUnreadCount, setMailUnreadCount] = useState(0)
+  const [activeGamesCount, setActiveGamesCount] = useState(0)
+  const [openFeedbackCount, setOpenFeedbackCount] = useState(0)
   const canWriteSettings = SETTINGS_ROLES.has(adminRole)
   const isSuperAdmin = adminRole === 'super_admin'
   const canUseVibe = canUseSection('vibe', adminRole)
   const isVibeMode = activeSection === 'vibe' && canUseVibe
+
+  // Restore sub-tab from initial hash (#system:db, #security:blocked, etc.).
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const parsed = parseAdminHash(window.location.hash)
+    if (!parsed) return
+    if (parsed.section === 'system' && ['overview', 'settings', 'media', 'db'].includes(parsed.sub)) {
+      setSysTab(parsed.sub)
+    } else if (parsed.section === 'security' && ['events', 'blocked', 'rate-limits'].includes(parsed.sub)) {
+      setSecurityTab(parsed.sub)
+    }
+  }, [])
+
+  // Keep URL hash aligned with active view so refresh & browser Back/Forward work.
+  useEffect(() => {
+    if (!isAuthenticated || typeof window === 'undefined') return
+    const sub = activeSection === 'system' ? sysTab : (activeSection === 'security' ? securityTab : '')
+    const nextHash = formatAdminHash(activeSection, sub)
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, '', nextHash)
+    }
+  }, [isAuthenticated, activeSection, sysTab, securityTab])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const onHashChange = () => {
+      const parsed = parseAdminHash(window.location.hash)
+      if (!parsed || !canUseSection(parsed.section, adminRole)) return
+      setActiveSection(parsed.section)
+      if (parsed.section === 'system' && ['overview', 'settings', 'media', 'db'].includes(parsed.sub)) {
+        setSysTab(parsed.sub)
+      } else if (parsed.section === 'security' && ['events', 'blocked', 'rate-limits'].includes(parsed.sub)) {
+        setSecurityTab(parsed.sub)
+      }
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [adminRole])
+
+  // Record recent navigation history & scroll content pane back to top on section switch.
+  useEffect(() => {
+    if (activeSection && activeSection !== 'vibe') {
+      lastChatSectionRef.current = activeSection
+      setRecentSections((prev) => [activeSection, ...prev.filter((s) => s !== activeSection)].slice(0, 5))
+    }
+    mainRef.current?.scrollTo({ top: 0 })
+  }, [activeSection])
+
+  // Auto-dismiss success toasts cleanly after 4.5s (errors stay until dismissed).
+  useEffect(() => {
+    if (!success) return undefined
+    const timer = setTimeout(() => setSuccess(''), 4500)
+    return () => clearTimeout(timer)
+  }, [success])
+
+  const navigateTo = useCallback((sectionId, opts = {}) => {
+    if (!sectionId || (sectionId !== 'vibe' && !SECTION_BY_ID.has(sectionId))) return
+    if (!canUseSection(sectionId, adminRole)) return
+    if (sectionId === 'system' && opts.sysTab) setSysTab(opts.sysTab)
+    if (sectionId === 'security' && opts.securityTab) setSecurityTab(opts.securityTab)
+    setActiveSection(sectionId)
+    if (typeof window !== 'undefined') {
+      const sub = sectionId === 'system'
+        ? (opts.sysTab || sysTab)
+        : (sectionId === 'security' ? (opts.securityTab || securityTab) : '')
+      const targetHash = formatAdminHash(sectionId, sub)
+      if (window.location.hash !== targetHash) {
+        window.history.pushState(null, '', targetHash)
+      }
+    }
+  }, [adminRole, sysTab, securityTab])
 
   const openChatWorkspace = useCallback(() => {
     const next = lastChatSectionRef.current && lastChatSectionRef.current !== 'vibe'
@@ -423,16 +476,65 @@ export default function AdminPanel({
     })
   }, [activeSection, selectedRoom, isVibeMode, openChatWorkspace])
 
-  useEffect(() => {
-    setIsAuthenticated(isAdminAuthenticated())
-    setAdminRole(getAdminRole())
-    if (isAdminAuthenticated()) {
-      loadStats()
-      loadSecurityStats()
+  const handleSectionNotify = useCallback((kind, msg) => {
+    if (kind === 'error') { setError(msg); setSuccess('') }
+    else { setSuccess(msg); setError('') }
+  }, [])
+
+  const handleMailCountsChange = useCallback((nextCounts) => {
+    setMailUnreadCount(Number(nextCounts?.unread || 0))
+  }, [])
+
+  const handleGamesCountsChange = useCallback((nextCounts) => {
+    setActiveGamesCount(Number((nextCounts?.playing || 0) + (nextCounts?.lobby || 0)))
+  }, [])
+
+  const loadLiveBadges = useCallback(async (roleOverride) => {
+    const role = String(roleOverride ?? getAdminRole() ?? '').toLowerCase()
+    if (!SUPPORT_ROLES.has(role)) return
+    const [mailRes, gamesRes, fbRes] = await Promise.allSettled([
+      getAdminMailMessages({ limit: 1 }),
+      getAdminLudoMatches(),
+      getAdminSupportTickets({ status: 'open', q: FEEDBACK_QUERY_PREFIX, limit: 100 }),
+    ])
+    if (mailRes.status === 'fulfilled' && mailRes.value?.success) {
+      setMailUnreadCount(Number(mailRes.value.data?.counts?.unread || 0))
+    }
+    if (gamesRes.status === 'fulfilled' && gamesRes.value?.success) {
+      const c = gamesRes.value.data?.counts
+      setActiveGamesCount(Number((c?.playing || 0) + (c?.lobby || 0)))
+    }
+    if (fbRes.status === 'fulfilled' && fbRes.value?.success) {
+      const list = Array.isArray(fbRes.value.data?.tickets) ? fbRes.value.data.tickets : []
+      setOpenFeedbackCount(list.filter(isFeedbackTicket).length)
     }
   }, [])
 
-  const visibleSections = SECTIONS.filter((section) => canUseSection(section.id, adminRole))
+  useEffect(() => {
+    const authed = isAdminAuthenticated()
+    const role = getAdminRole()
+    setIsAuthenticated(authed)
+    setAdminRole(role)
+    if (authed) {
+      loadStats()
+      loadSecurityStats()
+      loadLiveBadges(role)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const getSectionBadge = useCallback((sectionId) => {
+    if (sectionId === 'mail' && mailUnreadCount > 0) return mailUnreadCount
+    if (sectionId === 'games' && activeGamesCount > 0) return activeGamesCount
+    if (sectionId === 'feedback' && openFeedbackCount > 0) return openFeedbackCount
+    return 0
+  }, [mailUnreadCount, activeGamesCount, openFeedbackCount])
+
+  const activeSubLabel = activeSection === 'system'
+    ? ({ overview: 'Overview', settings: 'Settings & Legal', media: 'Media Files', db: 'Database & Export' }[sysTab] || '')
+    : activeSection === 'security'
+      ? ({ events: 'Events', blocked: 'Blocked Users', 'rate-limits': 'Rate Limits' }[securityTab] || '')
+      : ''
 
   const clearMessages = useCallback(() => {
     setError('')
@@ -448,11 +550,13 @@ export default function AdminPanel({
     try {
       const result = await adminLogin({ username: loginUsername, password: loginPassword })
       if (result.success) {
+        const nextRole = String(result.data?.user?.role || getAdminRole()).toLowerCase()
         setIsAuthenticated(true)
-        setAdminRole(String(result.data?.user?.role || getAdminRole()).toLowerCase())
+        setAdminRole(nextRole)
         setActiveSection('dashboard')
         loadStats()
         loadSecurityStats()
+        loadLiveBadges(nextRole)
         setSuccess('Admin login successful')
       } else {
         setError(result.error || 'Login failed')
@@ -475,6 +579,10 @@ export default function AdminPanel({
     setSecurityEvents([])
     setBlockedUsers([])
     setRateLimits([])
+    setMailUnreadCount(0)
+    setActiveGamesCount(0)
+    setOpenFeedbackCount(0)
+    setRecentSections([])
   }
 
   // ── Dashboard ──
@@ -1546,19 +1654,6 @@ export default function AdminPanel({
     if (activeSection === 'system' && sysTab === 'db') loadDbTables()
   }, [activeSection, sysTab, loadDbTables])
 
-  const openDbTable = async (tableName, offset = 0) => {
-    setDbSelectedTable(tableName)
-    setDbOffset(offset)
-    clearMessages()
-    try {
-      const result = await getAdminDbTable(tableName, { limit: 50, offset })
-      if (result.success) setDbRowsData(result.data)
-      else setError(result.error || 'Failed to load table rows')
-    } catch (err) {
-      setError(err.message || 'Failed to load table rows')
-    }
-  }
-
   const handleDbQuery = async () => {
     if (!sqlText.trim()) return
     clearMessages()
@@ -1835,6 +1930,7 @@ export default function AdminPanel({
       { key: 'our_memories', label: 'Our Memories', category: 'Media' },
       { key: 'ghost_mode', label: 'Ghost Mode', category: 'Privacy' },
       { key: 'status_stories', label: 'Status Stories', category: 'Social' },
+      { key: 'chat_ludo', label: 'In-Chat Ludo', category: 'Games' },
     ]
 
     const flows = flowList.map((f) => {
@@ -2186,18 +2282,18 @@ export default function AdminPanel({
 
   const statusColor = (status) => {
     switch (status) {
-      case 'active': return 'bg-emerald-100 text-emerald-800 border-emerald-200'
-      case 'closed': return 'bg-rose-100 text-rose-800 border-rose-200'
-      case 'flagged': return 'bg-amber-100 text-amber-800 border-amber-200'
-      default: return 'bg-slate-100 text-slate-800 border-slate-200'
+      case 'active': return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+      case 'closed': return 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+      case 'flagged': return 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+      default: return 'bg-slate-500/15 text-slate-300 border-slate-500/30'
     }
   }
 
   const severityColor = (type) => {
     const t = (type || '').toLowerCase()
-    if (t.includes('failed') || t.includes('brute') || t.includes('suspicious')) return 'text-rose-600'
-    if (t.includes('token') || t.includes('session')) return 'text-amber-600'
-    return 'text-emerald-600'
+    if (t.includes('failed') || t.includes('brute') || t.includes('suspicious')) return 'text-rose-400'
+    if (t.includes('token') || t.includes('session')) return 'text-amber-400'
+    return 'text-emerald-400'
   }
 
   const formatDate = (iso) => {
@@ -2243,7 +2339,7 @@ export default function AdminPanel({
                 required
                 value={loginUsername}
                 onChange={(e) => setLoginUsername(e.target.value)}
-                className="w-full bg-[#0a0c0f] border border-slate-600 rounded-xl px-4 py-3 text-slate-100 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 transition-all"
+                className="w-full bg-[#0a0c0f] border border-white/15 rounded-xl px-4 py-3 text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 transition-all"
                 placeholder="admin@jdlxchat.in"
               />
             </div>
@@ -2255,14 +2351,14 @@ export default function AdminPanel({
                 required
                 value={loginPassword}
                 onChange={(e) => setLoginPassword(e.target.value)}
-                className="w-full bg-[#0a0c0f] border border-slate-600 rounded-xl px-4 py-3 text-slate-100 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 transition-all"
+                className="w-full bg-[#0a0c0f] border border-white/15 rounded-xl px-4 py-3 text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 transition-all"
                 placeholder="••••••••"
               />
             </div>
             <button
               type="submit"
               disabled={loginLoading}
-              className="w-full bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-black font-black text-sm py-3 rounded-xl transition-all active:scale-[0.98]"
+              className="w-full bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-black font-black text-sm py-3 rounded-xl transition-all active:scale-[0.98] cursor-pointer"
             >
               {loginLoading ? 'Signing in…' : 'Sign in'}
             </button>
@@ -2286,155 +2382,25 @@ export default function AdminPanel({
   // ── Render: Admin Panel ──
 
   return (
-    <div
-      className="h-[100dvh] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100"
-      style={{
-        paddingTop: 'env(safe-area-inset-top)',
-        paddingLeft: 'env(safe-area-inset-left)',
-        paddingRight: 'env(safe-area-inset-right)',
-      }}
+    <AdminNavShell
+      activeSection={activeSection}
+      activeSubLabel={activeSubLabel}
+      adminRole={adminRole}
+      canUseVibe={canUseVibe}
+      isVibeMode={isVibeMode}
+      recentSections={recentSections}
+      getSectionBadge={getSectionBadge}
+      onNavigate={navigateTo}
+      onOpenChatWorkspace={openChatWorkspace}
+      onOpenVibeWorkspace={openVibeWorkspace}
+      onLogout={handleLogout}
+      error={error}
+      success={success}
+      onDismissError={() => setError('')}
+      onDismissSuccess={() => setSuccess('')}
+      mainRef={mainRef}
     >
-      {/* Top bar */}
-      <header className="shrink-0 border-b border-white/10 bg-[#0f1114]/80 backdrop-blur z-40">
-        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 px-3 sm:px-4 md:px-6 py-2.5 md:py-3.5">
-          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
-            {isVibeMode ? (
-              <AudioWaveform className="w-5 h-5 sm:w-6 sm:h-6 shrink-0 text-amber-400" />
-            ) : (
-              <Shield className="w-5 h-5 sm:w-6 sm:h-6 shrink-0 text-amber-500" />
-            )}
-            <span className="min-w-0 text-sm sm:text-base md:text-lg font-black text-white tracking-tight truncate">
-              {isVibeMode ? 'JDLX VIBE ADMIN' : 'JDLX CHAT ADMIN PANEL'}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-2 sm:gap-3 ml-auto">
-            {canUseVibe && (
-              <div
-                role="group"
-                aria-label="Admin workspace"
-                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-white/10 bg-[#0a0c0f]/90 p-1"
-              >
-                <button
-                  type="button"
-                  aria-pressed={!isVibeMode}
-                  aria-label="Switch to JDLX Chat Admin"
-                  onClick={openChatWorkspace}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
-                    !isVibeMode
-                      ? 'bg-amber-400 text-black shadow-[0_0_14px_rgba(250,204,21,0.28)]'
-                      : 'text-slate-400 hover:text-white hover:bg-white/5'
-                  }`}
-                >
-                  <MessageCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span className="sm:hidden">Chat</span>
-                  <span className="hidden sm:inline">JDLX Chat</span>
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={isVibeMode}
-                  aria-label="Switch to JDLX Vibe Admin"
-                  onClick={openVibeWorkspace}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
-                    isVibeMode
-                      ? 'bg-amber-400 text-black shadow-[0_0_14px_rgba(250,204,21,0.28)]'
-                      : 'text-slate-400 hover:text-white hover:bg-white/5'
-                  }`}
-                >
-                  <AudioWaveform className="w-3.5 h-3.5 shrink-0" />
-                  <span className="sm:hidden">Vibe</span>
-                  <span className="hidden sm:inline">JDLX Vibe</span>
-                </button>
-              </div>
-            )}
-            <button
-              onClick={handleLogout}
-              className="flex shrink-0 items-center gap-1.5 sm:gap-2 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-xs font-bold text-slate-400 hover:text-white transition-colors cursor-pointer"
-              aria-label="Sign out"
-            >
-              <LogOut className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline">Sign out</span>
-            </button>
-          </div>
-        </div>
-      </header>
-
-      {/* Mobile section tabs (Chat workspace only; sidebar is hidden below md) */}
-      {!isVibeMode && (
-        <nav className="md:hidden shrink-0 border-b border-white/10 bg-[#0f1114]/80 backdrop-blur">
-          <div className="flex gap-2 overflow-x-auto px-3 py-2.5 overscroll-x-contain">
-            {visibleSections.map((section) => {
-              const active = activeSection === section.id
-              return (
-                <button
-                  key={section.id}
-                  onClick={() => setActiveSection(section.id)}
-                  className={`flex shrink-0 items-center gap-2 px-3.5 py-3 rounded-full text-[13px] font-bold transition-colors ${
-                    active
-                      ? 'bg-amber-500/15 border border-amber-500/40 text-amber-400'
-                      : 'border border-white/10 text-slate-400'
-                  }`}
-                >
-                  <section.icon className={`w-4 h-4 shrink-0 ${active ? 'text-amber-400' : 'text-slate-500'}`} />
-                  <span>{section.label}</span>
-                </button>
-              )
-            })}
-          </div>
-        </nav>
-      )}
-
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Sidebar (Chat workspace only) */}
-        {!isVibeMode && (
-          <nav className="w-64 shrink-0 overflow-y-auto border-r border-white/10 bg-[#0f1114]/50 hidden md:flex flex-col">
-            <div className="p-6">
-              <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-6">Control Panel</p>
-              {visibleSections.map((section) => {
-                const active = activeSection === section.id
-                return (
-                  <button
-                    key={section.id}
-                    onClick={() => setActiveSection(section.id)}
-                    className={`flex items-center gap-3 px-4 py-3 text-sm font-bold rounded-xl transition-all ${
-                      active
-                        ? 'bg-amber-500/10 border border-amber-500/30 text-amber-400 shadow-[0_0_15px_rgba(245,158,11,0.15)]'
-                        : 'text-slate-400 hover:text-white hover:bg-white/5 hover:border-white/10 border-transparent'
-                    }`}
-                  >
-                    <section.icon className={`w-5 h-5 shrink-0 ${active ? 'text-amber-400' : 'text-slate-500'}`} />
-                    <span>{section.label}</span>
-                  </button>
-                )
-              })}
-            </div>
-            <div className="mt-auto p-6 border-t border-white/10">
-              <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-3">Account</p>
-              <button
-                onClick={handleLogout}
-                className="flex items-center gap-3 w-full px-4 py-3 text-xs font-bold text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded-xl transition-colors"
-              >
-                <LogOut className="w-4 h-4" /> Sign out
-              </button>
-            </div>
-          </nav>
-        )}
-
-        {/* Main content */}
-        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-3 sm:p-4 md:p-8 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-[calc(1.5rem+env(safe-area-inset-bottom))] md:pb-[calc(2rem+env(safe-area-inset-bottom))]">
-          {/* Alerts (Chat workspace only; JDLX Vibe renders its own isolated notice banner) */}
-          {!isVibeMode && error && (
-            <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-sm flex items-center gap-3">
-              <AlertTriangle className="w-5 h-5 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
-          {!isVibeMode && success && (
-            <div className="mb-6 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-sm flex items-center gap-3">
-              <CheckCircle2 className="w-5 h-5 shrink-0" />
-              <span>{success}</span>
-            </div>
-          )}
-          {!isVibeMode && isSuperAdmin && settingsRateLimitsDisabled && (
+      {!isVibeMode && isSuperAdmin && settingsRateLimitsDisabled && (
             <div className="mb-6 p-4 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-sm flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-3">
                 <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
@@ -2459,25 +2425,40 @@ export default function AdminPanel({
           {/* ── Dashboard ── */}
           {activeSection === 'dashboard' && (
             <>
-              <div className="mb-8">
-                <h2 className="text-2xl font-black text-white mb-2">Dashboard</h2>
-                <p className="text-slate-400 text-sm">Overview of Official Chat system health</p>
+              <div className="flex flex-wrap items-start justify-between gap-3 mb-8">
+                <div>
+                  <h2 className="text-2xl font-black text-white mb-2">Dashboard</h2>
+                  <p className="text-slate-400 text-sm">Overview of Official Chat system health</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    loadStats()
+                    loadSecurityStats()
+                    loadLiveBadges(adminRole)
+                  }}
+                  disabled={statsLoading}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-white/10 bg-white/5 text-xs font-bold text-slate-300 hover:text-white cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${statsLoading ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
                 {[
                   { label: 'Total Rooms', value: stats?.total_rooms ?? '--', icon: Users, color: 'text-amber-400' },
                   { label: 'Total Messages', value: stats?.total_messages ?? '--', icon: MessageCircle, color: 'text-emerald-400' },
                   { label: 'Unread Messages', value: stats?.unread_messages ?? '--', icon: Clock, color: 'text-rose-400' },
-                  { label: 'Chat Users', value: stats?.total_chat_users ?? '--', icon: Activity, color: 'text-emerald-400' },
+                  { label: 'Chat Users', value: stats?.total_chat_users ?? '--', icon: Activity, color: 'text-sky-400' },
                 ].map((card) => (
-                  <div key={card.label} className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">{card.label}</p>
-                        <p className="text-3xl font-black text-white mt-1">{card.value}</p>
+                  <div key={card.label} className="bg-[#0f1114] border border-white/10 rounded-2xl p-5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider truncate">{card.label}</p>
+                        <p className="text-2xl sm:text-3xl font-black text-white mt-1 tabular-nums">{card.value}</p>
                       </div>
-                      <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-white/5 border border-white/10">
+                      <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-white/5 border border-white/10 shrink-0">
                         <card.icon className={`w-5 h-5 ${card.color}`} />
                       </div>
                     </div>
@@ -2485,20 +2466,88 @@ export default function AdminPanel({
                 ))}
               </div>
 
+              {SUPPORT_ROLES.has(adminRole) && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-8">
+                  {[
+                    { id: 'mail', label: 'Unread Mail', value: mailUnreadCount, hint: 'Grievances & inbound mail', icon: Mail, color: 'text-amber-400' },
+                    { id: 'feedback', label: 'Open Feedback', value: openFeedbackCount, hint: 'From in-app Buddy sheet', icon: MessageSquareHeart, color: 'text-rose-400' },
+                    { id: 'games', label: 'Active Ludo', value: activeGamesCount, hint: 'Playing or waiting in lobby', icon: Dices, color: 'text-emerald-400' },
+                  ].map((card) => (
+                    <button
+                      key={card.id}
+                      type="button"
+                      onClick={() => setActiveSection(card.id)}
+                      className="text-left bg-[#0f1114] border border-white/10 hover:border-amber-500/40 rounded-2xl p-5 transition cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">{card.label}</p>
+                          <p className="text-2xl font-black text-white mt-1 tabular-nums">{card.value}</p>
+                          <p className="text-xs text-slate-500 mt-1">{card.hint}</p>
+                        </div>
+                        <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-white/5 border border-white/10 shrink-0">
+                          <card.icon className={`w-5 h-5 ${card.color}`} />
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
-                <h3 className="text-lg font-bold text-white mb-6">Quick Actions</h3>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <h3 className="text-lg font-bold text-white mb-5">Quick Actions</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   <button
                     onClick={() => setActiveSection('rooms')}
-                    className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left"
+                    className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
                   >
                     <MessageCircle className="w-5 h-5 text-slate-400 mb-2" />
                     <span className="text-sm font-bold text-white block">Manage Chats</span>
                     <span className="text-xs text-slate-500 block">View rooms, reply, status</span>
                   </button>
+                  {canUseSection('mail', adminRole) && (
+                    <button
+                      onClick={() => setActiveSection('mail')}
+                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
+                    >
+                      <Mail className="w-5 h-5 text-amber-400 mb-2" />
+                      <span className="text-sm font-bold text-white block">Mail Inbox</span>
+                      <span className="text-xs text-slate-500 block">Read, reply &amp; log app emails</span>
+                    </button>
+                  )}
+                  {canUseSection('feedback', adminRole) && (
+                    <button
+                      onClick={() => setActiveSection('feedback')}
+                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
+                    >
+                      <MessageSquareHeart className="w-5 h-5 text-rose-400 mb-2" />
+                      <span className="text-sm font-bold text-white block">User Feedback</span>
+                      <span className="text-xs text-slate-500 block">Ratings, suggestions &amp; bugs</span>
+                    </button>
+                  )}
+                  {canUseSection('games', adminRole) && (
+                    <button
+                      onClick={() => setActiveSection('games')}
+                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
+                    >
+                      <Dices className="w-5 h-5 text-emerald-400 mb-2" />
+                      <span className="text-sm font-bold text-white block">In-Chat Games</span>
+                      <span className="text-xs text-slate-500 block">Monitor Ludo &amp; toggle availability</span>
+                    </button>
+                  )}
+                  {canUseSection('support', adminRole) && (
+                    <button
+                      onClick={() => setActiveSection('support')}
+                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
+                    >
+                      <LifeBuoy className="w-5 h-5 text-sky-400 mb-2" />
+                      <span className="text-sm font-bold text-white block">Support Tickets</span>
+                      <span className="text-xs text-slate-500 block">Help inbox &amp; resolution queue</span>
+                    </button>
+                  )}
                   <button
                     onClick={() => { setActiveSection('security'); setSecurityTab('events') }}
-                    className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left"
+                    className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
                   >
                     <Shield className="w-5 h-5 text-slate-400 mb-2" />
                     <span className="text-sm font-bold text-white block">Security</span>
@@ -2507,11 +2556,31 @@ export default function AdminPanel({
                   {canUseSection('broadcast', adminRole) && (
                     <button
                       onClick={() => setActiveSection('broadcast')}
-                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left"
+                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
                     >
                       <Activity className="w-5 h-5 text-slate-400 mb-2" />
                       <span className="text-sm font-bold text-white block">Broadcast</span>
                       <span className="text-xs text-slate-500 block">Send notices to all users</span>
+                    </button>
+                  )}
+                  {canUseSection('flows', adminRole) && (
+                    <button
+                      onClick={() => setActiveSection('flows')}
+                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
+                    >
+                      <Sparkles className="w-5 h-5 text-amber-300 mb-2" />
+                      <span className="text-sm font-bold text-white block">Flow Health</span>
+                      <span className="text-xs text-slate-500 block">Feature flags &amp; usage metrics</span>
+                    </button>
+                  )}
+                  {canUseSection('services', adminRole) && (
+                    <button
+                      onClick={() => setActiveSection('services')}
+                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
+                    >
+                      <Globe className="w-5 h-5 text-emerald-300 mb-2" />
+                      <span className="text-sm font-bold text-white block">Services</span>
+                      <span className="text-xs text-slate-500 block">Live probes &amp; dependencies</span>
                     </button>
                   )}
                 </div>
@@ -2917,7 +2986,7 @@ export default function AdminPanel({
                                   Resolve
                                 </button>
                               ) : (
-                                <span className="text-xs text-slate-600">Open</span>
+                                <span className="text-xs text-slate-400">Open</span>
                               )}
                             </td>
                           </tr>
@@ -3463,11 +3532,17 @@ export default function AdminPanel({
               </div>
 
               {showCreateUser && (
-                <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-                  <div className="w-full max-w-lg bg-[#0f1114] border border-white/10 rounded-2xl shadow-2xl max-h-[92dvh] overflow-y-auto">
+                <div
+                  className="fixed inset-0 z-[120] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+                  onClick={() => setShowCreateUser(false)}
+                >
+                  <div
+                    className="w-full max-w-lg bg-[#0f1114] border border-white/10 rounded-2xl shadow-2xl max-h-[92dvh] overflow-y-auto"
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
                       <h3 className="text-base font-black text-white">Create Chat User</h3>
-                      <button onClick={() => setShowCreateUser(false)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+                      <button type="button" onClick={() => setShowCreateUser(false)} aria-label="Close modal" className="text-slate-400 hover:text-white cursor-pointer"><X className="w-5 h-5" /></button>
                     </div>
                     <form onSubmit={handleCreateUser} className="p-6 space-y-4">
                       {[
@@ -3516,8 +3591,14 @@ export default function AdminPanel({
               )}
 
               {manageUser && (
-                <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-                  <div className="w-full max-w-2xl bg-[#0f1114] border border-white/10 rounded-2xl shadow-2xl max-h-[92dvh] overflow-y-auto">
+                <div
+                  className="fixed inset-0 z-[120] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+                  onClick={() => setManageUser(null)}
+                >
+                  <div
+                    className="w-full max-w-2xl bg-[#0f1114] border border-white/10 rounded-2xl shadow-2xl max-h-[92dvh] overflow-y-auto"
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 sticky top-0 bg-[#0f1114] z-10">
                       <div>
                         <h3 className="text-base font-black text-white">{manageUser.user?.name} <span className="text-slate-500 font-semibold">@{manageUser.user?.username} · #{manageUser.user?.id}</span></h3>
@@ -3525,7 +3606,7 @@ export default function AdminPanel({
                           Joined {formatDate(manageUser.user?.created_at)} · Last seen {formatDate(manageUser.user?.last_seen_at)}
                         </p>
                       </div>
-                      <button onClick={() => setManageUser(null)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+                      <button type="button" onClick={() => setManageUser(null)} aria-label="Close modal" className="text-slate-400 hover:text-white cursor-pointer"><X className="w-5 h-5" /></button>
                     </div>
                     {manageLoading ? (
                       <div className="h-40 flex items-center justify-center text-slate-500">Loading…</div>
@@ -3810,7 +3891,7 @@ export default function AdminPanel({
                               {(call.state === 'ringing' || call.state === 'active') && canWriteSettings ? (
                                 <button onClick={() => handleForceEndCall(call.id)} className="px-3 py-1.5 text-xs font-bold rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25">Force End</button>
                               ) : (
-                                <span className="text-xs text-slate-600">Ended</span>
+                                <span className="text-xs text-slate-400">Ended</span>
                               )}
                             </td>
                           </tr>
@@ -3854,7 +3935,7 @@ export default function AdminPanel({
                   ) : (
                     <table className="w-full text-left">
                       <thead>
-                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50 sticky top-0 bg-[#0f1114]">
+                        <tr className="border-b border-white/10 sticky top-0 z-10 bg-[#0f1114]">
                           <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">ID</th>
                           <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Reporter</th>
                           <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Reported User</th>
@@ -3887,7 +3968,7 @@ export default function AdminPanel({
                                   <button onClick={() => handlePatchReport(r.id, { status: 'resolved', ban_reported: true, block_pair: true })} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25">Ban & Block</button>
                                 </>
                               ) : (
-                                <span className="text-xs text-slate-600">—</span>
+                                <span className="text-xs text-slate-400">—</span>
                               )}
                             </td>
                           </tr>
@@ -4307,7 +4388,7 @@ export default function AdminPanel({
                     <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
                       <table className="w-full text-left">
                         <thead>
-                          <tr className="border-b border-white/10 bg-[#0a0c0f]/50 sticky top-0 bg-[#0f1114]">
+                          <tr className="border-b border-white/10 sticky top-0 z-10 bg-[#0f1114]">
                             <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Key</th>
                             <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Value</th>
                             <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Actions</th>
@@ -4370,7 +4451,7 @@ export default function AdminPanel({
                                   {resolveAdminMediaUrl(m.preview_url) ? (
                                     <img src={resolveAdminMediaUrl(m.preview_url)} alt="" className="h-10 w-10 rounded-lg object-cover border border-white/10 bg-white/5" />
                                   ) : (
-                                    <span className="text-xs text-slate-600">DB only</span>
+                                    <span className="text-xs text-slate-400">DB only</span>
                                   )}
                                 </td>
                                 <td className="px-6 py-3 text-sm text-slate-300 font-mono">
@@ -4399,147 +4480,32 @@ export default function AdminPanel({
               )}
 
               {sysTab === 'db' && (
-                <>
-                  {!isSuperAdmin && (
-                    <div className="mb-8 rounded-2xl border border-white/10 bg-[#0f1114] p-5 text-sm text-slate-300">
-                      <p className="font-bold text-white">Database Browser is super-admin only</p>
-                      <p className="mt-1 text-xs text-slate-400">Table browsing can expose credentials and live tokens, so it is restricted to super admins. The SQL Console below remains available with the existing read permissions (writes stay super-admin only).</p>
-                    </div>
-                  )}
-                  {isSuperAdmin && (
-                  <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 mb-8">
-                    <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
-                      <div className="p-4 border-b border-white/10 space-y-3">
-                        <div className="relative">
-                          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
-                          <input type="text" value={dbTableSearch} onChange={(e) => setDbTableSearch(e.target.value)} placeholder="Filter tables by name…" className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
-                        </div>
-                        <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-300 cursor-pointer select-none">
-                          <input type="checkbox" checked={dbIncludeCounts} onChange={(e) => setDbIncludeCounts(e.target.checked)} className="accent-amber-500 w-4 h-4" />
-                          Include row counts
-                        </label>
-                      </div>
-                      <div className="max-h-[480px] overflow-y-auto p-2 space-y-1">
-                        {dbTables.filter((t) => t.name.toLowerCase().includes(dbTableSearch.trim().toLowerCase())).map((t) => (
-                          <button
-                            key={t.name}
-                            onClick={() => openDbTable(t.name, 0)}
-                            className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left text-xs font-mono transition-colors ${dbSelectedTable === t.name ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' : 'text-slate-300 hover:bg-white/5 border border-transparent'}`}
-                          >
-                            <span className="truncate">{t.name}</span>
-                            {t.row_count >= 0 && <span className="text-slate-500 shrink-0">{t.row_count}</span>}
-                          </button>
-                        ))}
-                        {dbTables.length === 0 && <p className="px-3 py-8 text-center text-xs text-slate-500">No tables loaded</p>}
-                      </div>
-                    </div>
-
-                    <div className="xl:col-span-2 bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
-                      <div className="p-4 border-b border-white/10 flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="text-sm font-bold text-white font-mono">{dbSelectedTable || 'Select a table'}</h3>
-                        {dbRowsData && (
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs text-slate-500">{dbRowsData.total} rows</span>
-                            <button disabled={dbOffset === 0} onClick={() => openDbTable(dbSelectedTable, Math.max(0, dbOffset - 50))} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-40">Prev</button>
-                            <button disabled={dbOffset + 50 >= (dbRowsData.total || 0)} onClick={() => openDbTable(dbSelectedTable, dbOffset + 50)} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-40">Next</button>
-                          </div>
-                        )}
-                      </div>
-                      <div className="overflow-auto max-h-[520px]">
-                        {dbRowsData ? (
-                          <table className="w-full text-left">
-                            <thead>
-                              <tr className="border-b border-white/10 bg-[#0a0c0f]/50 sticky top-0 bg-[#0f1114]">
-                                {dbRowsData.columns.map((col) => (
-                                  <th key={col} className="px-4 py-2.5 text-[11px] font-bold text-slate-400 uppercase whitespace-nowrap">{col}</th>
-                                ))}
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-white/10">
-                              {dbRowsData.rows.map((row, idx) => (
-                                <tr key={idx} className="hover:bg-white/[0.02]">
-                                  {dbRowsData.columns.map((col) => (
-                                    <td key={col} className="px-4 py-2 text-xs text-slate-300 font-mono whitespace-nowrap max-w-[260px] truncate" title={String(row[col] ?? '')}>
-                                      {row[col] == null ? <span className="text-slate-600">NULL</span> : String(row[col])}
-                                    </td>
-                                  ))}
-                                </tr>
-                              ))}
-                              {dbRowsData.rows.length === 0 && (
-                                <tr><td colSpan={Math.max(1, dbRowsData.columns.length)} className="px-4 py-10 text-center text-slate-500 text-sm">No rows</td></tr>
-                              )}
-                            </tbody>
-                          </table>
-                        ) : (
-                          <p className="px-6 py-16 text-center text-sm text-slate-500">Pick a table on the left to browse its rows.</p>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  )}
-
-                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
-                    <div className="flex flex-wrap items-center gap-3 mb-4">
-                      <h3 className="text-sm font-bold text-white flex items-center gap-2"><Database className="w-4 h-4 text-amber-400" /> SQL Console</h3>
-                      {sqlHistory.length > 0 && (
-                        <select onChange={(e) => { if (e.target.value) setSqlText(e.target.value) }} className="bg-[#0a0c0f] border border-white/10 rounded-lg px-3 py-2 text-xs text-slate-300 focus:border-amber-500 focus:outline-none" defaultValue="">
-                          <option value="">Recent queries…</option>
-                          {sqlHistory.map((q, i) => <option key={i} value={q}>{q.slice(0, 60)}</option>)}
-                        </select>
-                      )}
-                      <label className="inline-flex items-center gap-2 text-xs font-bold text-rose-300 cursor-pointer select-none ml-auto">
-                        <input type="checkbox" checked={sqlAllowWrite} onChange={(e) => setSqlAllowWrite(e.target.checked)} className="accent-rose-500 w-4 h-4" />
-                        Allow Write SQL {isSuperAdmin ? '' : '(super-admin only)'}
-                      </label>
-                    </div>
-                    <textarea
-                      value={sqlText}
-                      onChange={(e) => setSqlText(e.target.value)}
-                      rows={4}
-                      spellCheck={false}
-                      placeholder="SELECT * FROM chat_users ORDER BY id DESC LIMIT 20"
-                      className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-amber-100 focus:border-amber-500 focus:outline-none font-mono"
-                    />
-                    <div className="flex gap-2 mt-3">
-                      <button onClick={() => handleDbQuery()} className="px-5 py-2.5 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black">Execute SQL</button>
-                      <button onClick={() => { setSqlText(''); setSqlResult(null) }} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Clear</button>
-                      <span className="text-[11px] text-slate-500 self-center">One statement · max 250 rows · writes need checkbox + super-admin · sab kuch audit log me jata hai</span>
-                    </div>
-                    {sqlResult && (
-                      <div className="mt-5">
-                        {sqlResult.kind === 'write' ? (
-                          <p className="text-sm text-emerald-300 font-bold">Write executed — {sqlResult.rowcount} row(s) affected · {sqlResult.elapsed_ms}ms</p>
-                        ) : (
-                          <div className="overflow-auto max-h-[420px] border border-white/10 rounded-xl">
-                            <table className="w-full text-left">
-                              <thead>
-                                <tr className="border-b border-white/10 bg-[#0a0c0f]/80 sticky top-0">
-                                  {(sqlResult.columns || []).map((col) => (
-                                    <th key={col} className="px-4 py-2.5 text-[11px] font-bold text-slate-400 uppercase whitespace-nowrap">{col}</th>
-                                  ))}
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-white/10">
-                                {(sqlResult.rows || []).map((row, idx) => (
-                                  <tr key={idx} className="hover:bg-white/[0.02]">
-                                    {(sqlResult.columns || []).map((col) => (
-                                      <td key={col} className="px-4 py-2 text-xs text-slate-300 font-mono whitespace-nowrap max-w-[260px] truncate" title={String(row[col] ?? '')}>
-                                        {row[col] == null ? <span className="text-slate-600">NULL</span> : String(row[col])}
-                                      </td>
-                                    ))}
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                            <p className="px-4 py-2 text-[11px] text-slate-500 border-t border-white/10">
-                              {(sqlResult.rows || []).length} row(s){sqlResult.truncated ? ' (capped at 250)' : ''} · {sqlResult.elapsed_ms}ms
-                            </p>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </>
+                <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading Database Controls…</div>}>
+                  <DbBrowserSection
+                    isSuperAdmin={isSuperAdmin}
+                    dbTables={dbTables}
+                    dbIncludeCounts={dbIncludeCounts}
+                    setDbIncludeCounts={setDbIncludeCounts}
+                    dbTableSearch={dbTableSearch}
+                    setDbTableSearch={setDbTableSearch}
+                    dbSelectedTable={dbSelectedTable}
+                    setDbSelectedTable={setDbSelectedTable}
+                    dbRowsData={dbRowsData}
+                    setDbRowsData={setDbRowsData}
+                    dbOffset={dbOffset}
+                    setDbOffset={setDbOffset}
+                    onRefreshTables={loadDbTables}
+                    sqlText={sqlText}
+                    setSqlText={setSqlText}
+                    sqlAllowWrite={sqlAllowWrite}
+                    setSqlAllowWrite={setSqlAllowWrite}
+                    sqlResult={sqlResult}
+                    setSqlResult={setSqlResult}
+                    sqlHistory={sqlHistory}
+                    onExecuteSql={handleDbQuery}
+                    onNotify={handleSectionNotify}
+                  />
+                </Suspense>
               )}
             </>
           )}
@@ -5255,22 +5221,31 @@ export default function AdminPanel({
 
               {/* Overall health banner */}
               {flowHealth && (
-                <div className="mb-8 p-4 rounded-2xl border flex items-center gap-4">
-                  <div className={`w-2 h-2 rounded-full ${flowHealth.overall === 'healthy' ? 'bg-emerald-500' : flowHealth.overall === 'degraded' ? 'bg-amber-500' : 'bg-rose-500'}`} />
-                  <div>
-                    <p className="font-bold text-white text-sm">System Flows: {flowHealth.overall}</p>
-                    <p className="text-xs text-slate-300">
-                      {flowHealth.totals.workingCount} working ·
-                      {flowHealth.totals.idleCount} idle ·
-                      {flowHealth.totals.lowCount} low activity ·
+                <div
+                  className={`mb-8 p-4 rounded-2xl border flex flex-wrap items-center gap-4 ${
+                    flowHealth.overall === 'healthy'
+                      ? 'border-emerald-500/30 bg-emerald-500/10'
+                      : flowHealth.overall === 'degraded'
+                        ? 'border-amber-500/30 bg-amber-500/10'
+                        : 'border-rose-500/30 bg-rose-500/10'
+                  }`}
+                >
+                  <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${flowHealth.overall === 'healthy' ? 'bg-emerald-400' : flowHealth.overall === 'degraded' ? 'bg-amber-400' : 'bg-rose-400'}`} />
+                  <div className="min-w-0">
+                    <p className="font-bold text-white text-sm capitalize">System Flows: {flowHealth.overall}</p>
+                    <p className="text-xs text-slate-300 mt-0.5">
+                      {flowHealth.totals.workingCount} working ·{' '}
+                      {flowHealth.totals.idleCount} idle ·{' '}
+                      {flowHealth.totals.lowCount} low activity ·{' '}
                       {flowHealth.totals.disabledCount} disabled
                     </p>
                   </div>
                   <button
+                    type="button"
                     onClick={() => { loadFeatureFlags(); loadInnovationAnalytics(); loadAdminReconnect() }}
-                    className="ml-auto text-xs font-bold text-amber-400 hover:text-amber-300"
+                    className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-white/10 bg-white/5 text-xs font-bold text-amber-300 hover:bg-white/10 cursor-pointer"
                   >
-                    Refresh
+                    <RefreshCw className="w-3.5 h-3.5" /> Refresh
                   </button>
                 </div>
               )}
@@ -5295,25 +5270,26 @@ export default function AdminPanel({
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
                 {flowHealth ? flowHealth.flows.map((f) => {
                   const statusConfig = {
-                    working: { label: 'Working', color: 'text-emerald-600', bg: 'bg-emerald-500/10 border-emerald-500/30' },
-                    disabled: { label: 'Disabled', color: 'text-slate-600', bg: 'bg-slate-500/10 border-slate-500/30' },
-                    idle: { label: 'Idle (no usage)', color: 'text-amber-600', bg: 'bg-amber-500/10 border-amber-500/30' },
-                    low_activity: { label: 'Low Activity', color: 'text-amber-600', bg: 'bg-amber-500/10 border-amber-500/30' },
+                    working: { label: 'Working', color: 'text-emerald-300', bg: 'bg-emerald-500/15 border-emerald-500/30' },
+                    disabled: { label: 'Disabled', color: 'text-slate-300', bg: 'bg-slate-500/15 border-slate-500/30' },
+                    idle: { label: 'Idle (no usage)', color: 'text-amber-300', bg: 'bg-amber-500/15 border-amber-500/30' },
+                    low_activity: { label: 'Low Activity', color: 'text-amber-300', bg: 'bg-amber-500/15 border-amber-500/30' },
                   }
                   const cfg = statusConfig[f.status]
                   const iconByCategory = {
                     Connection: '🔌', Social: '👥', Safety: '🛡️', Messaging: '💬',
-                    Media: '📁', Privacy: '👻', Access: '🚪',
+                    Media: '📁', Privacy: '👻', Access: '🚪', Games: '🎲',
                   }
                   return (
-                    <div key={f.key} className={`bg-[#0f1114] border border-white/10 rounded-2xl p-6 ${f.enabled ? '' : 'opacity-60'}`}>
+                    <div key={f.key} className={`bg-[#0f1114] border border-white/10 rounded-2xl p-6 ${f.enabled ? '' : 'opacity-65'}`}>
                       <div className="flex items-center justify-between mb-4">
                         <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-white/5 border border-white/10">
                           <span className="text-lg">{iconByCategory[f.category] || '⚡'}</span>
                         </div>
                         <button
+                          type="button"
                           onClick={() => toggleFeatureFlag(f.key, f.enabled)}
-                          className={`px-2 py-1 rounded text-xs font-bold transition-colors ${f.enabled ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/40' : 'bg-rose-500/20 text-rose-400 border border-rose-500/30 hover:bg-rose-500/40'}`}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${f.enabled ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/30' : 'bg-rose-500/20 text-rose-300 border border-rose-500/30 hover:bg-rose-500/30'}`}
                           disabled={featureFlagsLoading}
                         >
                           {f.enabled ? 'ON' : 'OFF'}
@@ -5321,9 +5297,9 @@ export default function AdminPanel({
                       </div>
                       <div className="mb-2">
                         <p className="text-sm font-bold text-white">{f.label}</p>
-                        <p className="text-xs text-slate-500">{f.category}</p>
+                        <p className="text-xs text-slate-400">{f.category}</p>
                       </div>
-                      <div className={`px-2.5 py-1 rounded-full text-xs font-bold mb-4 ${cfg.bg}`}>
+                      <div className={`inline-flex w-fit px-2.5 py-1 rounded-full border text-xs font-bold mb-4 ${cfg.bg} ${cfg.color}`}>
                         {cfg.label}
                       </div>
                       <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
@@ -5688,14 +5664,30 @@ export default function AdminPanel({
             </>
           )}
 
+          {/* ── Mail Inbox ── */}
+          {activeSection === 'mail' && (
+            <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading Mail Inbox…</div>}>
+              <MailAdminSection
+                onNotify={handleSectionNotify}
+                onCountsChange={handleMailCountsChange}
+              />
+            </Suspense>
+          )}
+
           {/* ── User Feedback Inbox ── */}
           {activeSection === 'feedback' && (
             <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading Feedback…</div>}>
-              <FeedbackAdminSection
-                onNotify={(kind, msg) => {
-                  if (kind === 'error') { setError(msg); setSuccess('') }
-                  else { setSuccess(msg); setError('') }
-                }}
+              <FeedbackAdminSection onNotify={handleSectionNotify} />
+            </Suspense>
+          )}
+
+          {/* ── In-Chat Games (Ludo) ── */}
+          {activeSection === 'games' && (
+            <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading Games…</div>}>
+              <GamesAdminSection
+                canToggleFlag={canWriteSettings}
+                onNotify={handleSectionNotify}
+                onCountsChange={handleGamesCountsChange}
               />
             </Suspense>
           )}
@@ -5814,8 +5806,6 @@ export default function AdminPanel({
               )}
             </>
           )}
-        </main>
-      </div>
-    </div>
+        </AdminNavShell>
   )
 }

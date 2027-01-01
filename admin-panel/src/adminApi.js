@@ -1,4 +1,4 @@
-import { API_BASE_URL, BACKEND_ORIGIN } from './config'
+import { API_BASE_URL } from './config'
 
 // The admin JWT lives in sessionStorage, not the in-memory only slot it used
 // to: a page refresh used to drop the session and show the login form again.
@@ -634,8 +634,45 @@ export async function getAdminDbTables({ counts = false, columns = false } = {})
   return adminJson(`/admin/db/tables${suffix}`)
 }
 
-export async function getAdminDbTable(tableName, { limit = 50, offset = 0 } = {}) {
-  return adminJson(`/admin/db/table/${encodeURIComponent(tableName)}?limit=${limit}&offset=${offset}`)
+export async function getAdminDbTable(
+  tableName,
+  { limit = 50, offset = 0, q = '', searchCol = '', sortCol = '', sortDir = 'desc' } = {}
+) {
+  const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  if (q) qs.set('q', q)
+  if (searchCol) qs.set('search_col', searchCol)
+  if (sortCol && sortCol !== 'rowid') qs.set('sort_col', sortCol)
+  if (sortDir) qs.set('sort_dir', sortDir)
+  return adminJson(`/admin/db/table/${encodeURIComponent(tableName)}?${qs.toString()}`)
+}
+
+export async function downloadAdminDbExport(payload) {
+  const res = await adminFetch('/admin/db/export', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 45000,
+  })
+  if (!res.ok) {
+    const json = await res.json().catch(() => null)
+    return { success: false, error: json?.message || 'Export failed' }
+  }
+  const blob = await res.blob()
+  const disposition = res.headers.get('Content-Disposition') || ''
+  const fnMatch = /filename="?([^";]+)"?/i.exec(disposition)
+  const fallbackExt = payload?.format || 'csv'
+  const filename = fnMatch?.[1] || `jdlx-${payload?.table || 'export'}.${fallbackExt}`
+  const rowCount = Number(res.headers.get('X-Export-Row-Count') || 0)
+  const truncated = res.headers.get('X-Export-Truncated') === '1'
+
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1500)
+  return { success: true, filename, rowCount, truncated }
 }
 
 export async function postAdminDbQuery({ sql, allowWrite = false }) {
@@ -683,4 +720,59 @@ export async function getAdminReconnectSweepStatus() {
 export async function triggerAdminReconnectRun(options = {}) {
   const payload = options && options.async ? { async: true } : {}
   return adminJson('/admin/reconnect/run', { method: 'POST', body: JSON.stringify(payload) })
+}
+
+// ── Admin Mail Inbox ──
+
+export async function getAdminMailMessages({ status = 'all', category = '', q = '', limit = 50, offset = 0 } = {}) {
+  const params = new URLSearchParams()
+  if (status) params.set('status', status)
+  if (category) params.set('category', category)
+  if (q) params.set('q', q)
+  params.set('limit', String(limit))
+  params.set('offset', String(offset))
+  return adminJson(`/admin/mail/messages?${params.toString()}`)
+}
+
+export async function getAdminMailMessage(mailId, { peek = false } = {}) {
+  const qs = peek ? '?peek=1' : ''
+  return adminJson(`/admin/mail/messages/${encodeURIComponent(mailId)}${qs}`)
+}
+
+export async function updateAdminMailMessage(mailId, payload) {
+  return adminJson(`/admin/mail/messages/${encodeURIComponent(mailId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteAdminMailMessage(mailId) {
+  return adminJson(`/admin/mail/messages/${encodeURIComponent(mailId)}`, { method: 'DELETE' })
+}
+
+export async function createAdminMailMessage(payload) {
+  return adminJson('/admin/mail/messages', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function replyAdminMailMessage(mailId, bodyText) {
+  return adminJson(`/admin/mail/messages/${encodeURIComponent(mailId)}/reply`, {
+    method: 'POST',
+    body: JSON.stringify({ body_text: bodyText }),
+  })
+}
+
+// ── Admin Games (Ludo) ──
+
+export async function getAdminLudoMatches({ status = 'all' } = {}) {
+  const params = new URLSearchParams()
+  if (status && status !== 'all') params.set('status', status)
+  const qs = params.toString() ? `?${params.toString()}` : ''
+  return adminJson(`/admin/ludo/matches${qs}`)
+}
+
+export async function forceCloseAdminLudoMatch(roomId) {
+  return adminJson(`/admin/ludo/matches/${encodeURIComponent(roomId)}`, { method: 'DELETE' })
 }

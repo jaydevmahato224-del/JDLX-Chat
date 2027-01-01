@@ -5108,6 +5108,12 @@ export const useChatStore = create((set, get) => ({
           .on('broadcast', { event: 'direct_poll_updated' }, () => {
             get().fetchDirectPoll(roomId).catch(() => {})
           })
+          .on('broadcast', { event: 'ludo_updated' }, (ev) => {
+            window.dispatchEvent(new CustomEvent('jdlx:ludo-updated', { detail: { roomId, ...(ev?.payload || {}) } }))
+          })
+          .on('broadcast', { event: 'ludo_reaction' }, (ev) => {
+            window.dispatchEvent(new CustomEvent('jdlx:ludo-reaction', { detail: { roomId, reaction: ev?.payload || null } }))
+          })
           .on('broadcast', { event: 'view_once_consumed' }, (ev) => {
             if (isRoomLockedForSession(get, roomId)) return
             const mid = ev?.payload?.message_id

@@ -8081,6 +8081,7 @@ def _delete_chat_room_scope(cursor, room_id):
         (room_id,),
     )
     cursor.execute("DELETE FROM official_chat_direct_polls WHERE room_id = ?", (room_id,))
+    cursor.execute("DELETE FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
     cursor.execute(
         """DELETE FROM official_chat_group_call_signals
            WHERE group_call_id IN (SELECT id FROM official_chat_group_calls WHERE room_id = ?)""",
@@ -8199,6 +8200,7 @@ def delete_chat_account_data(cursor, user_id, *, removed_uploads=None):
         (user_id,),
     )
     cursor.execute("DELETE FROM official_chat_direct_polls WHERE creator_id = ?", (user_id,))
+    cursor.execute("DELETE FROM official_chat_ludo_matches WHERE creator_id = ?", (user_id,))
     cursor.execute(
         "DELETE FROM official_chat_group_call_signals WHERE from_user_id = ? OR to_user_id = ?",
         (user_id, user_id),
@@ -10666,6 +10668,18 @@ def create_public_chat_support_ticket():
             cursor, ticket_id, 'user', payload['description'],
             sender_name=payload['contact_name'],
         )
+        try:
+            _mirror_mail_from_public_ticket(
+                cursor,
+                ticket_number=ticket_number,
+                contact_name=payload['contact_name'],
+                contact_email=payload['contact_email'],
+                category=payload['category'],
+                subject=payload['subject'],
+                description=payload['description'],
+            )
+        except Exception as mail_err:
+            logger.debug("Public ticket mail mirror skipped: %s", mail_err)
         conn.commit()
         cursor.execute("SELECT * FROM chat_support_tickets WHERE id = ?", (ticket_id,))
         ticket = _serialize_chat_support_ticket(cursor.fetchone())
@@ -15752,6 +15766,1120 @@ def chat_group_call_state(room_id, group_call_id):
         return success_response(payload, "Group call state")
     finally:
         conn.close()
+
+
+# ── On-chat Ludo multiplayer (server-authoritative, 1:1 & group rooms) ───────
+import ludo_engine as _ludo
+
+
+def _ludo_room(cursor, room_id, my_id):
+    room, allowed = get_chat_room_for_user(cursor, room_id, my_id)
+    if not room:
+        return None, error_response("Chat room not found", 404)
+    if not allowed:
+        return None, error_response("You do not have access to this room", 403)
+    if room.get('room_type') == 'direct' and room.get('user_two_id') is not None:
+        peer_id = int(room['user_two_id']) if int(room['user_id']) == int(my_id) else int(room['user_id'])
+        if chat_block_exists(cursor, my_id, peer_id):
+            return None, error_response("You cannot start Ludo with this user", 403)
+    return room, None
+
+
+def _ludo_display_name(cursor, user_id, fallback='Player'):
+    cursor.execute("SELECT name, username FROM chat_users WHERE id = ?", (int(user_id),))
+    row = cursor.fetchone()
+    if not row:
+        return fallback
+    return (row['name'] or row['username'] or fallback).strip()[:20] or fallback
+
+
+def _ludo_broadcast(room_id, event='ludo_updated', payload=None):
+    try:
+        data = dict(payload or {})
+        data['room_id'] = room_id
+        broadcast_supabase_chat_event([(f'chat_room_{room_id}', event, data)])
+    except Exception as bcast_err:
+        logger.debug("Ludo broadcast failed for room %s: %s", room_id, bcast_err)
+
+
+def _ludo_serialize(row, state, now_ts):
+    return {
+        'room_id': row['room_id'],
+        'match_id': row['match_id'],
+        'creator_id': row['creator_id'],
+        'status': state.get('phase', row['status']),
+        'version': row['version'],
+        'updated_at': row['updated_at'],
+        'server_time': now_ts,
+        'state': state,
+    }
+
+
+def _ludo_maybe_auto_skip(cursor, row, state, now_ts):
+    timer = int((state.get('rules') or {}).get('turnTimerSec') or 0)
+    if timer <= 0 or state.get('phase') not in ('playing', 'await_move'):
+        return row, state, False
+    active_player = state['players'][int(state['currentTurnIndex'])]
+    if active_player.get('isBot'):
+        return row, state, False
+    started_at = int(state.get('turnStartedAt') or now_ts)
+    if now_ts < started_at + timer:
+        return row, state, False
+    next_state = _ludo.skip_turn(state, reason='timeout', now_ts=now_ts)
+    next_ver = int(row['version']) + 1
+    cursor.execute(
+        """UPDATE official_chat_ludo_matches
+           SET status = ?, state_json = ?, version = ?, updated_at = ?
+           WHERE room_id = ?""",
+        (next_state['phase'], json.dumps(next_state), next_ver, now_ts, row['room_id']),
+    )
+    updated_row = {**dict(row), 'status': next_state['phase'], 'version': next_ver, 'updated_at': now_ts}
+    return updated_row, next_state, True
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo', methods=['GET'])
+@chat_token_required
+def chat_ludo_get(room_id):
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return success_response({'match': None}, "No active Ludo match")
+        state = json.loads(row['state_json'])
+        now_ts = int(time.time())
+        row, state, changed = _ludo_maybe_auto_skip(cursor, row, state, now_ts)
+        if changed:
+            conn.commit()
+            _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': row['version']})
+        return success_response({'match': _ludo_serialize(row, state, now_ts)}, "Ludo match fetched")
+    finally:
+        conn.close()
+
+
+def _is_chat_ludo_enabled(cursor):
+    try:
+        cursor.execute("SELECT enabled FROM chat_feature_flags WHERE flag_key = 'chat_ludo' LIMIT 1")
+        row = cursor.fetchone()
+        if row is None:
+            return True
+        return bool(row['enabled'])
+    except Exception:
+        return True
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/create', methods=['POST'])
+@chat_token_required
+def chat_ludo_create(room_id):
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("ludo_create", f"user_{my_id}", max_requests=12, window_seconds=60):
+        return error_response("Too many Ludo requests. Please wait a moment.", 429)
+    data = json_dict_body(request)
+    with_bot = bool(data.get('with_bot', False))
+    rules = data.get('rules') if isinstance(data.get('rules'), dict) else {}
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if not _is_chat_ludo_enabled(cursor):
+            return error_response("In-chat Ludo is currently paused by the administrator.", 403)
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        existing = cursor.fetchone()
+        if existing and existing['status'] in ('lobby', 'playing', 'await_move') and int(existing['creator_id']) != int(my_id):
+            return error_response("A Ludo match is already active in this chat.", 409)
+        my_name = _ludo_display_name(cursor, my_id, 'You')
+        peer_id = None
+        peer_name = None
+        is_direct = room.get('room_type') == 'direct' and room.get('user_two_id') is not None
+        max_players = 2 if is_direct else 6
+        if is_direct and not with_bot:
+            peer_id = int(room['user_two_id']) if int(room['user_id']) == int(my_id) else int(room['user_id'])
+            peer_name = _ludo_display_name(cursor, peer_id, 'Friend')
+        now_ts = int(time.time())
+        match_id = secrets.token_hex(8)
+        state = _ludo.create_lobby_state(
+            room_id,
+            match_id,
+            my_id,
+            my_name,
+            peer_id=peer_id,
+            peer_name=peer_name,
+            with_bot=with_bot,
+            max_players=max_players,
+            rules=rules,
+            now_ts=now_ts,
+        )
+        cursor.execute(
+            """INSERT INTO official_chat_ludo_matches
+               (room_id, match_id, creator_id, status, state_json, version, updated_at, created_at)
+               VALUES (?, ?, ?, 'lobby', ?, 1, ?, ?)
+               ON CONFLICT(room_id) DO UPDATE SET
+               match_id = excluded.match_id, creator_id = excluded.creator_id,
+               status = 'lobby', state_json = excluded.state_json,
+               version = 1, updated_at = excluded.updated_at, created_at = excluded.created_at""",
+            (room_id, match_id, my_id, json.dumps(state), now_ts, now_ts),
+        )
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        conn.commit()
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': match_id, 'version': 1})
+        if peer_id:
+            try:
+                _dispatch_chat_pushes(
+                    [peer_id],
+                    f"{my_name} invited you to Ludo!",
+                    "Open the chat to roll the dice together.",
+                    f"/chat?room={room_id}",
+                    tag=f"ludo-{room_id}",
+                )
+            except Exception:
+                pass
+        return success_response({'match': _ludo_serialize(row, state, now_ts)}, "Ludo lobby created")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/join', methods=['POST'])
+@chat_token_required
+def chat_ludo_join(room_id):
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("No active Ludo lobby in this chat", 404)
+        state = json.loads(row['state_json'])
+        my_name = _ludo_display_name(cursor, my_id, 'Player')
+        now_ts = int(time.time())
+        next_state, j_err = _ludo.join_lobby(state, my_id, my_name, now_ts=now_ts)
+        if j_err:
+            return error_response(j_err, 409)
+        next_ver = int(row['version']) + 1
+        cursor.execute(
+            "UPDATE official_chat_ludo_matches SET state_json = ?, version = ?, updated_at = ? WHERE room_id = ?",
+            (json.dumps(next_state), next_ver, now_ts, room_id),
+        )
+        conn.commit()
+        updated_row = {**dict(row), 'version': next_ver, 'updated_at': now_ts}
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver})
+        return success_response({'match': _ludo_serialize(updated_row, next_state, now_ts)}, "Joined Ludo lobby")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/bot', methods=['POST'])
+@chat_token_required
+def chat_ludo_bot(room_id):
+    my_id = request.chat_user['user_id']
+    data = json_dict_body(request)
+    action = 'remove' if str(data.get('action') or 'add').lower() == 'remove' else 'add'
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("No active Ludo lobby", 404)
+        if int(row['creator_id']) != int(my_id):
+            return error_response("Only the host can change bot seats", 403)
+        state = json.loads(row['state_json'])
+        now_ts = int(time.time())
+        next_state, b_err = _ludo.toggle_lobby_bot(state, action, now_ts=now_ts)
+        if b_err:
+            return error_response(b_err, 409)
+        next_ver = int(row['version']) + 1
+        cursor.execute(
+            "UPDATE official_chat_ludo_matches SET state_json = ?, version = ?, updated_at = ? WHERE room_id = ?",
+            (json.dumps(next_state), next_ver, now_ts, room_id),
+        )
+        conn.commit()
+        updated_row = {**dict(row), 'version': next_ver, 'updated_at': now_ts}
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver})
+        return success_response({'match': _ludo_serialize(updated_row, next_state, now_ts)}, "Bot seats updated")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/start', methods=['POST'])
+@chat_token_required
+def chat_ludo_start(room_id):
+    my_id = request.chat_user['user_id']
+    data = json_dict_body(request)
+    rules = data.get('rules') if isinstance(data.get('rules'), dict) else None
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("No Ludo lobby found", 404)
+        state = json.loads(row['state_json'])
+        if int(row['creator_id']) != int(my_id):
+            return error_response("Only the host can start the match", 403)
+        now_ts = int(time.time())
+        next_state, s_err = _ludo.start_match(state, rules=rules, now_ts=now_ts)
+        if s_err:
+            return error_response(s_err, 409)
+        next_ver = int(row['version']) + 1
+        cursor.execute(
+            "UPDATE official_chat_ludo_matches SET status = 'playing', state_json = ?, version = ?, updated_at = ? WHERE room_id = ?",
+            (json.dumps(next_state), next_ver, now_ts, room_id),
+        )
+        conn.commit()
+        updated_row = {**dict(row), 'status': 'playing', 'version': next_ver, 'updated_at': now_ts}
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver})
+        return success_response({'match': _ludo_serialize(updated_row, next_state, now_ts)}, "Ludo match started")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/roll', methods=['POST'])
+@chat_token_required
+def chat_ludo_roll(room_id):
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("ludo_action", f"user_{my_id}", max_requests=90, window_seconds=60):
+        return error_response("Slow down a little!", 429)
+    data = json_dict_body(request)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("No active Ludo match", 404)
+        if data.get('match_id') and str(data['match_id']) != row['match_id']:
+            return error_response("Match changed — please refresh", 409)
+        state = json.loads(row['state_json'])
+        if state.get('phase') != 'playing':
+            return error_response("It is not time to roll right now", 409)
+        active = state['players'][int(state['currentTurnIndex'])]
+        if active.get('isBot') or active.get('userId') != int(my_id):
+            return error_response("It is not your turn", 403)
+        now_ts = int(time.time())
+        next_state, outcome, dice = _ludo.roll_dice(state, now_ts=now_ts)
+        next_ver = int(row['version']) + 1
+        cursor.execute(
+            "UPDATE official_chat_ludo_matches SET status = ?, state_json = ?, version = ?, updated_at = ? WHERE room_id = ? AND version = ?",
+            (next_state['phase'], json.dumps(next_state), next_ver, now_ts, room_id, int(row['version'])),
+        )
+        if not cursor.rowcount:
+            conn.rollback()
+            return error_response("Match updated — please try again", 409)
+        conn.commit()
+        updated_row = {**dict(row), 'status': next_state['phase'], 'version': next_ver, 'updated_at': now_ts}
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver, 'outcome': outcome, 'dice': dice})
+        return success_response(
+            {'match': _ludo_serialize(updated_row, next_state, now_ts), 'outcome': outcome, 'dice': dice},
+            "Dice rolled",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/move', methods=['POST'])
+@chat_token_required
+def chat_ludo_move(room_id):
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("ludo_action", f"user_{my_id}", max_requests=90, window_seconds=60):
+        return error_response("Slow down a little!", 429)
+    data = json_dict_body(request)
+    try:
+        token_index = int(data.get('token_index'))
+    except (TypeError, ValueError):
+        return error_response("Choose a valid token", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("No active Ludo match", 404)
+        if data.get('match_id') and str(data['match_id']) != row['match_id']:
+            return error_response("Match changed — please refresh", 409)
+        state = json.loads(row['state_json'])
+        if state.get('phase') != 'await_move':
+            return error_response("Roll the dice first", 409)
+        active = state['players'][int(state['currentTurnIndex'])]
+        if active.get('isBot') or active.get('userId') != int(my_id):
+            return error_response("It is not your turn", 403)
+        now_ts = int(time.time())
+        next_state, move = _ludo.apply_move(state, token_index, now_ts=now_ts)
+        if not move:
+            return error_response("That token cannot move with this roll", 409)
+        next_ver = int(row['version']) + 1
+        cursor.execute(
+            "UPDATE official_chat_ludo_matches SET status = ?, state_json = ?, version = ?, updated_at = ? WHERE room_id = ? AND version = ?",
+            (next_state['phase'], json.dumps(next_state), next_ver, now_ts, room_id, int(row['version'])),
+        )
+        if not cursor.rowcount:
+            conn.rollback()
+            return error_response("Match updated — please try again", 409)
+        conn.commit()
+        updated_row = {**dict(row), 'status': next_state['phase'], 'version': next_ver, 'updated_at': now_ts}
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver})
+        return success_response({'match': _ludo_serialize(updated_row, next_state, now_ts), 'move': move}, "Token moved")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/bot-step', methods=['POST'])
+@chat_token_required
+def chat_ludo_bot_step(room_id):
+    """Advances a bot turn deterministically with optimistic version guard."""
+    my_id = request.chat_user['user_id']
+    data = json_dict_body(request)
+    expected_version = data.get('expected_version')
+    parsed_expected_ver = None
+    if expected_version is not None:
+        try:
+            parsed_expected_ver = int(expected_version)
+        except (TypeError, ValueError):
+            return error_response("Invalid expected_version", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("No active Ludo match", 404)
+        if parsed_expected_ver is not None and parsed_expected_ver != int(row['version']):
+            state = json.loads(row['state_json'])
+            return success_response({'match': _ludo_serialize(row, state, int(time.time())), 'stale': True}, "Already advanced")
+        state = json.loads(row['state_json'])
+        if state.get('phase') not in ('playing', 'await_move'):
+            return error_response("No active turn", 409)
+        active = state['players'][int(state['currentTurnIndex'])]
+        if not active.get('isBot'):
+            return error_response("Current player is human", 409)
+        now_ts = int(time.time())
+        outcome = None
+        dice = state.get('dice')
+        move = None
+        if state['phase'] == 'playing':
+            next_state, outcome, dice = _ludo.roll_dice(state, now_ts=now_ts)
+        else:
+            choice = _ludo.choose_bot_move(state)
+            if choice is None:
+                next_state = _ludo.skip_turn(state, reason='no_moves', now_ts=now_ts)
+            else:
+                next_state, move = _ludo.apply_move(state, choice, now_ts=now_ts)
+        next_ver = int(row['version']) + 1
+        cursor.execute(
+            "UPDATE official_chat_ludo_matches SET status = ?, state_json = ?, version = ?, updated_at = ? WHERE room_id = ? AND version = ?",
+            (next_state['phase'], json.dumps(next_state), next_ver, now_ts, room_id, int(row['version'])),
+        )
+        if not cursor.rowcount:
+            conn.rollback()
+            cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+            fresh = cursor.fetchone()
+            if not fresh:
+                return success_response({'match': None, 'ended': True, 'stale': True}, "Match ended")
+            return success_response({'match': _ludo_serialize(fresh, json.loads(fresh['state_json']), now_ts), 'stale': True}, "Already advanced")
+        conn.commit()
+        updated_row = {**dict(row), 'status': next_state['phase'], 'version': next_ver, 'updated_at': now_ts}
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver, 'outcome': outcome, 'dice': dice})
+        return success_response(
+            {'match': _ludo_serialize(updated_row, next_state, now_ts), 'outcome': outcome, 'dice': dice, 'move': move},
+            "Bot turn completed",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/skip', methods=['POST'])
+@chat_token_required
+def chat_ludo_skip(room_id):
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("No active Ludo match", 404)
+        state = json.loads(row['state_json'])
+        now_ts = int(time.time())
+        row, state, changed = _ludo_maybe_auto_skip(cursor, row, state, now_ts)
+        if not changed:
+            return error_response("Turn timer has not expired yet", 409)
+        conn.commit()
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': row['version']})
+        return success_response({'match': _ludo_serialize(row, state, now_ts)}, "Turn skipped")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/reaction', methods=['POST'])
+@chat_token_required
+def chat_ludo_reaction(room_id):
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("ludo_reaction", f"user_{my_id}", max_requests=30, window_seconds=30):
+        return error_response("Too many reactions", 429)
+    data = json_dict_body(request)
+    emoji = str(data.get('emoji') or '').strip()
+    if emoji not in _ludo.QUICK_REACTIONS:
+        return error_response("Unsupported reaction", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        payload = {
+            'id': f"{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+            'playerId': str(my_id),
+            'emoji': emoji,
+            'at': int(time.time() * 1000),
+        }
+        _ludo_broadcast(room_id, 'ludo_reaction', payload)
+        return success_response({'reaction': payload}, "Reaction sent")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/ludo/end', methods=['POST'])
+@chat_token_required
+def chat_ludo_end(room_id):
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _ludo_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return success_response({'ended': True}, "No active match")
+        if int(row['creator_id']) != int(my_id) and row['status'] != 'finished':
+            return error_response("Only the host can close an active match", 403)
+        cursor.execute("DELETE FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        conn.commit()
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': None, 'ended': True})
+        return success_response({'ended': True}, "Ludo match closed")
+    finally:
+        conn.close()
+
+
+# ── Admin Games (Ludo) Monitor & Controls ───────────────────────────────────
+
+@chat_bp.route('/admin/ludo/matches', methods=['GET'])
+@admin_token_required
+def admin_list_ludo_matches():
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    status_filter = (request.args.get('status') or 'all').strip().lower()
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT m.*, r.room_type, r.title AS room_title
+               FROM official_chat_ludo_matches m
+               LEFT JOIN official_chat_rooms r ON r.id = m.room_id
+               ORDER BY m.updated_at DESC
+               LIMIT 100"""
+        )
+        rows = cursor.fetchall()
+        matches = []
+        counts = {'total': 0, 'playing': 0, 'lobby': 0, 'finished': 0, 'hex6': 0}
+        for row in rows:
+            try:
+                st = json.loads(row['state_json'] or '{}')
+            except Exception:
+                st = {}
+            phase = st.get('phase') or row['status'] or 'lobby'
+            counts['total'] += 1
+            if phase in ('playing', 'await_move'):
+                counts['playing'] += 1
+            elif phase == 'lobby':
+                counts['lobby'] += 1
+            elif phase == 'finished':
+                counts['finished'] += 1
+            if st.get('boardMode') == 'hex6':
+                counts['hex6'] += 1
+            if status_filter == 'playing' and phase not in ('playing', 'await_move'):
+                continue
+            if status_filter in ('lobby', 'finished') and phase != status_filter:
+                continue
+            players = st.get('players') or []
+            matches.append({
+                'id': row['id'],
+                'room_id': row['room_id'],
+                'room_type': row['room_type'] or 'direct',
+                'room_title': row['room_title'] or None,
+                'match_id': row['match_id'],
+                'creator_id': row['creator_id'],
+                'status': phase,
+                'board_mode': st.get('boardMode') or 'classic4',
+                'max_players': int(st.get('maxPlayers') or 2),
+                'player_count': len(players),
+                'players': [
+                    {
+                        'name': p.get('name') or 'Player',
+                        'color': p.get('color') or 'red',
+                        'isBot': bool(p.get('isBot')),
+                        'finishedRank': p.get('finishedRank'),
+                    }
+                    for p in players
+                ],
+                'version': row['version'],
+                'updated_at': row['updated_at'],
+                'created_at': row['created_at'],
+            })
+        return success_response({'matches': matches, 'counts': counts}, "Ludo matches fetched")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/ludo/matches/<int:room_id>', methods=['DELETE'])
+@admin_token_required
+def admin_force_close_ludo_match(room_id):
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT match_id FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("No active Ludo match in that room", 404)
+        cursor.execute("DELETE FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        _log_chat_admin_audit(
+            conn, 'LUDO_MATCH_FORCE_CLOSED', 'chat_ludo_match', room_id,
+            f"Force-closed Ludo match {row['match_id']} in room {room_id}",
+        )
+        conn.commit()
+        _ludo_broadcast(room_id, 'ludo_updated', {'match_id': None, 'ended': True})
+        return success_response({'ended': True, 'room_id': room_id}, "Ludo match closed")
+    finally:
+        conn.close()
+
+
+# ── Admin Mail Inbox (Inbound Webhook + Grievance Mirror + Reply/Compose) ───
+
+_MAIL_STATUSES = ('unread', 'read', 'replied', 'archived')
+_MAIL_CATEGORIES = ('support', 'grievance', 'bug', 'account', 'business', 'general')
+_MAIL_EMAIL_RE = re.compile(r'[^<\s]+@[^>\s]+\.[^>\s]+')
+
+
+def _extract_email_addr(raw):
+    text = str(raw or '').strip()
+    if not text:
+        return ''
+    match = _MAIL_EMAIL_RE.search(text)
+    return match.group(0).strip().lower()[:180] if match else ''
+
+
+def _classify_mail_category(subject, body, explicit=''):
+    clean = str(explicit or '').strip().lower()
+    if clean in _MAIL_CATEGORIES:
+        return clean
+    blob = f"{subject or ''} {body or ''}".lower()
+    if any(k in blob for k in ('grievance', 'legal', 'abuse', 'harass', 'privacy', 'gdpr', 'takedown', 'complaint')):
+        return 'grievance'
+    if any(k in blob for k in ('bug', 'crash', 'error', 'broken', 'glitch', 'freeze', 'lag')):
+        return 'bug'
+    if any(k in blob for k in ('login', 'password', 'otp', 'account', 'banned', 'delete account', 'verify')):
+        return 'account'
+    if any(k in blob for k in ('sponsor', 'ad ', 'ads ', 'partner', 'business', 'collab', 'press')):
+        return 'business'
+    if any(k in blob for k in ('help', 'support', 'issue', 'problem', 'assist')):
+        return 'support'
+    return 'general'
+
+
+def _get_mail_setup_status(cursor=None):
+    support_email = 'jdlxofficial@gmail.com'
+    if cursor is not None:
+        try:
+            cursor.execute("SELECT value FROM system_settings WHERE key = 'support_email' LIMIT 1")
+            r = cursor.fetchone()
+            if r and r['value'] and str(r['value']).strip():
+                support_email = str(r['value']).strip()
+        except Exception:
+            pass
+    webhook_configured = bool((os.environ.get('MAIL_INBOUND_WEBHOOK_SECRET') or '').strip())
+    resend_configured = bool((os.environ.get('RESEND_API_KEY') or '').strip())
+    smtp_configured = bool(
+        (os.environ.get('SMTP_HOST') or '').strip()
+        and (os.environ.get('SMTP_USER') or '').strip()
+        and (os.environ.get('SMTP_PASS') or '').strip()
+    )
+    provider = 'resend' if resend_configured else ('smtp' if smtp_configured else None)
+    return {
+        'support_email': support_email,
+        'webhook_configured': webhook_configured,
+        'outbound_configured': bool(provider),
+        'outbound_provider': provider,
+        'webhook_path': '/api/chat/mail/inbound',
+    }
+
+
+def _send_outbound_email(to_email, subject, body_text, *, reply_to=None):
+    """Sends outbound mail via Resend API or SMTP when configured.
+    Returns ('sent' | 'logged_only' | 'failed', detail_message).
+    """
+    resend_key = (os.environ.get('RESEND_API_KEY') or '').strip()
+    from_email = (os.environ.get('MAIL_FROM_EMAIL') or os.environ.get('SMTP_USER') or '').strip()
+    if resend_key and from_email:
+        try:
+            import urllib.request
+            payload = {
+                'from': from_email,
+                'to': [to_email],
+                'subject': subject[:200],
+                'text': body_text[:20000],
+            }
+            if reply_to:
+                payload['reply_to'] = reply_to
+            req = urllib.request.Request(
+                'https://api.resend.com/emails',
+                data=json.dumps(payload).encode('utf-8'),
+                headers={
+                    'Authorization': f'Bearer {resend_key}',
+                    'Content-Type': 'application/json',
+                },
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if 200 <= resp.status < 300:
+                    return 'sent', 'Email delivered via Resend'
+            return 'failed', 'Resend rejected the email'
+        except Exception as err:
+            logger.warning("Resend outbound email failed: %s", err)
+            return 'failed', 'Could not send via Resend'
+
+    smtp_host = (os.environ.get('SMTP_HOST') or '').strip()
+    smtp_user = (os.environ.get('SMTP_USER') or '').strip()
+    smtp_pass = (os.environ.get('SMTP_PASS') or '').strip()
+    if smtp_host and smtp_user and smtp_pass:
+        try:
+            import smtplib
+            from email.message import EmailMessage
+            smtp_port = int(os.environ.get('SMTP_PORT') or 587)
+            msg = EmailMessage()
+            msg['From'] = from_email or smtp_user
+            msg['To'] = to_email
+            msg['Subject'] = subject[:200]
+            if reply_to:
+                msg['Reply-To'] = reply_to
+            msg.set_content(body_text[:20000])
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=12) as srv:
+                srv.starttls()
+                srv.login(smtp_user, smtp_pass)
+                srv.send_message(msg)
+            return 'sent', 'Email delivered via SMTP'
+        except Exception as err:
+            logger.warning("SMTP outbound email failed: %s", err)
+            return 'failed', 'Could not send via SMTP'
+
+    return 'logged_only', 'Saved to Mail Inbox (configure RESEND_API_KEY or SMTP_* to deliver externally)'
+
+
+def _mirror_mail_from_public_ticket(cursor, *, ticket_number, contact_name, contact_email, category, subject, description):
+    now_ts = int(time.time())
+    setup = _get_mail_setup_status(cursor)
+    cat = _classify_mail_category(subject, description, category if category in _MAIL_CATEGORIES else 'grievance')
+    cursor.execute(
+        """INSERT INTO official_chat_mail_messages
+           (thread_id, direction, from_email, from_name, to_email, subject, body_text,
+            category, source, status, starred, external_id, delivery_status, created_at, updated_at)
+           VALUES (?, 'inbound', ?, ?, ?, ?, ?, ?, 'grievance_form', 'unread', 0, ?, 'received', ?, ?)""",
+        (
+            f"ticket-{ticket_number}",
+            str(contact_email)[:180],
+            str(contact_name or '')[:120],
+            setup['support_email'],
+            f"[{ticket_number}] {str(subject)[:160]}",
+            str(description)[:20000],
+            cat,
+            f"ticket:{ticket_number}",
+            now_ts,
+            now_ts,
+        ),
+    )
+
+
+def _serialize_mail_row(row):
+    item = dict(row)
+    item['starred'] = bool(item.get('starred'))
+    item.pop('headers_json', None)
+    return item
+
+
+@chat_bp.route('/mail/inbound', methods=['POST'])
+def receive_inbound_chat_mail():
+    """Signed webhook for inbound email forwarders (Cloudflare Email Worker, Resend, Mailgun)."""
+    import hmac
+    expected = (os.environ.get('MAIL_INBOUND_WEBHOOK_SECRET') or '').strip()
+    if not expected:
+        return error_response("Inbound mail webhook is not configured (set MAIL_INBOUND_WEBHOOK_SECRET).", 503)
+    auth_hdr = (request.headers.get('Authorization') or '').strip()
+    bearer_secret = auth_hdr[7:].strip() if auth_hdr.lower().startswith('bearer ') else ''
+    provided = (
+        request.headers.get('X-Mail-Webhook-Secret')
+        or bearer_secret
+        or ''
+    ).strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        return error_response("Unauthorized webhook request", 401)
+
+    data = json_dict_body(request)
+    from_raw = data.get('from_email') or data.get('from') or data.get('sender') or ''
+    from_email = _extract_email_addr(from_raw)
+    if not from_email:
+        return error_response("Valid sender email is required", 400)
+    from_name = str(data.get('from_name') or '').strip()[:120]
+    if not from_name and '<' in str(from_raw):
+        from_name = str(from_raw).split('<', 1)[0].strip().strip('"')[:120]
+    to_email = _extract_email_addr(data.get('to_email') or data.get('to') or '') or 'jdlxofficial@gmail.com'
+    subject = str(data.get('subject') or '(No subject)').strip()[:200] or '(No subject)'
+    body_text = str(data.get('body_text') or data.get('text') or data.get('plain') or '').strip()[:20000]
+    if not body_text:
+        body_text = '(Empty email body)'
+    external_id = str(data.get('external_id') or data.get('message_id') or '').strip()[:180] or None
+    thread_id = str(data.get('thread_id') or '').strip()[:160] or f"mail-{secrets.token_hex(6)}"
+    category = _classify_mail_category(subject, body_text, data.get('category'))
+    now_ts = int(time.time())
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if external_id:
+            cursor.execute("SELECT id FROM official_chat_mail_messages WHERE external_id = ? LIMIT 1", (external_id,))
+            dup = cursor.fetchone()
+            if dup:
+                return success_response({'id': dup['id'], 'duplicate': True}, "Email already recorded")
+        cursor.execute(
+            """INSERT INTO official_chat_mail_messages
+               (thread_id, direction, from_email, from_name, to_email, subject, body_text,
+                category, source, status, starred, external_id, delivery_status, created_at, updated_at)
+               VALUES (?, 'inbound', ?, ?, ?, ?, ?, ?, 'webhook', 'unread', 0, ?, 'received', ?, ?)""",
+            (thread_id, from_email, from_name, to_email, subject, body_text, category, external_id, now_ts, now_ts),
+        )
+        mail_id = cursor.lastrowid
+        conn.commit()
+        return success_response({'id': mail_id, 'thread_id': thread_id}, "Inbound email saved")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/mail/messages', methods=['GET'])
+@admin_token_required
+def admin_list_mail_messages():
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    status = (request.args.get('status') or 'all').strip().lower()
+    category = (request.args.get('category') or '').strip().lower()
+    q = (request.args.get('q') or '').strip()
+    try:
+        limit = min(max(int(request.args.get('limit', 50)), 1), 100)
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        offset = max(int(request.args.get('offset', 0)), 0)
+    except (TypeError, ValueError):
+        offset = 0
+
+    if status == 'sent':
+        where, params = ["direction = 'outbound'"], []
+    else:
+        where, params = ["direction = 'inbound'"], []
+        if status == 'starred':
+            where.append("starred = 1")
+        elif status in _MAIL_STATUSES:
+            where.append("status = ?")
+            params.append(status)
+        else:
+            where.append("status != 'archived'")
+    if category in _MAIL_CATEGORIES:
+        where.append("category = ?")
+        params.append(category)
+    if q:
+        like = f"%{q}%"
+        where.append("(from_email LIKE ? OR to_email LIKE ? OR from_name LIKE ? OR subject LIKE ? OR body_text LIKE ?)")
+        params.extend([like] * 5)
+
+    where_sql = " WHERE " + " AND ".join(where)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"""SELECT * FROM official_chat_mail_messages
+                {where_sql}
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ? OFFSET ?""",
+            (*params, limit, offset),
+        )
+        messages = [_serialize_mail_row(r) for r in cursor.fetchall()]
+        cursor.execute(
+            """SELECT
+                 SUM(CASE WHEN direction = 'inbound' THEN 1 ELSE 0 END) AS total,
+                 SUM(CASE WHEN direction = 'inbound' AND status = 'unread' THEN 1 ELSE 0 END) AS unread,
+                 SUM(CASE WHEN direction = 'inbound' AND starred = 1 THEN 1 ELSE 0 END) AS starred,
+                 SUM(CASE WHEN direction = 'inbound' AND status = 'replied' THEN 1 ELSE 0 END) AS replied,
+                 SUM(CASE WHEN direction = 'inbound' AND status = 'archived' THEN 1 ELSE 0 END) AS archived,
+                 SUM(CASE WHEN direction = 'outbound' THEN 1 ELSE 0 END) AS sent
+               FROM official_chat_mail_messages"""
+        )
+        c_row = cursor.fetchone()
+        counts = {
+            'total': int((c_row['total'] if c_row else 0) or 0),
+            'unread': int((c_row['unread'] if c_row else 0) or 0),
+            'starred': int((c_row['starred'] if c_row else 0) or 0),
+            'replied': int((c_row['replied'] if c_row else 0) or 0),
+            'archived': int((c_row['archived'] if c_row else 0) or 0),
+            'sent': int((c_row['sent'] if c_row else 0) or 0),
+        }
+        return success_response({
+            'messages': messages,
+            'counts': counts,
+            'setup': _get_mail_setup_status(cursor),
+        }, "Mail inbox fetched")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/mail/messages/<int:mail_id>', methods=['GET'])
+@admin_token_required
+def admin_get_mail_message(mail_id):
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    peek = request.args.get('peek') == '1'
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM official_chat_mail_messages WHERE id = ?", (mail_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Mail message not found", 404)
+        mail = _serialize_mail_row(row)
+        if not peek and mail['status'] == 'unread' and mail['direction'] == 'inbound':
+            now_ts = int(time.time())
+            cursor.execute(
+                "UPDATE official_chat_mail_messages SET status = 'read', updated_at = ? WHERE id = ?",
+                (now_ts, mail_id),
+            )
+            conn.commit()
+            mail['status'] = 'read'
+            mail['updated_at'] = now_ts
+        cursor.execute(
+            "SELECT * FROM official_chat_mail_messages WHERE thread_id = ? ORDER BY id ASC LIMIT 200",
+            (mail['thread_id'],),
+        )
+        mail['thread'] = [_serialize_mail_row(t) for t in cursor.fetchall()]
+        return success_response(mail, "Mail fetched")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/mail/messages/<int:mail_id>', methods=['PATCH'])
+@admin_token_required
+def admin_update_mail_message(mail_id):
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    data = json_dict_body(request)
+    sets, params = [], []
+    if 'status' in data:
+        next_status = str(data['status'] or '').strip().lower()
+        if next_status not in _MAIL_STATUSES:
+            return error_response("Invalid mail status", 400)
+        sets.append("status = ?")
+        params.append(next_status)
+    if 'starred' in data:
+        sets.append("starred = ?")
+        params.append(1 if data['starred'] else 0)
+    if 'category' in data:
+        next_cat = str(data['category'] or '').strip().lower()
+        if next_cat not in _MAIL_CATEGORIES:
+            return error_response("Invalid mail category", 400)
+        sets.append("category = ?")
+        params.append(next_cat)
+    if not sets:
+        return error_response("Nothing to update", 400)
+    now_ts = int(time.time())
+    sets.append("updated_at = ?")
+    params.append(now_ts)
+    params.append(mail_id)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM official_chat_mail_messages WHERE id = ?", (mail_id,))
+        if not cursor.fetchone():
+            return error_response("Mail message not found", 404)
+        cursor.execute(f"UPDATE official_chat_mail_messages SET {', '.join(sets)} WHERE id = ?", params)
+        _log_chat_admin_audit(conn, 'MAIL_UPDATED', 'chat_mail', mail_id, f"Updated mail #{mail_id}")
+        conn.commit()
+        cursor.execute("SELECT * FROM official_chat_mail_messages WHERE id = ?", (mail_id,))
+        return success_response(_serialize_mail_row(cursor.fetchone()), "Mail updated")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/mail/messages/<int:mail_id>', methods=['DELETE'])
+@admin_token_required
+def admin_delete_mail_message(mail_id):
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT thread_id FROM official_chat_mail_messages WHERE id = ?", (mail_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Mail message not found", 404)
+        cursor.execute("DELETE FROM official_chat_mail_messages WHERE id = ?", (mail_id,))
+        _log_chat_admin_audit(conn, 'MAIL_DELETED', 'chat_mail', mail_id, f"Deleted mail #{mail_id}")
+        conn.commit()
+        return success_response({'deleted': True}, "Mail deleted")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/mail/messages', methods=['POST'])
+@admin_token_required
+def admin_create_or_send_mail():
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    data = json_dict_body(request)
+    direction = 'outbound' if str(data.get('direction') or 'inbound').lower() == 'outbound' else 'inbound'
+    subject = str(data.get('subject') or '').strip()[:200]
+    body_text = str(data.get('body_text') or '').strip()[:20000]
+    if not subject or not body_text:
+        return error_response("Subject and message body are required", 400)
+    category = _classify_mail_category(subject, body_text, data.get('category'))
+    now_ts = int(time.time())
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        setup = _get_mail_setup_status(cursor)
+        if direction == 'outbound':
+            to_email = _extract_email_addr(data.get('to_email') or '')
+            if not to_email:
+                return error_response("Valid recipient email is required", 400)
+            from_email = setup['support_email']
+            from_name = 'JDLX Support Team'
+            delivery_status, delivery_note = _send_outbound_email(to_email, subject, body_text, reply_to=from_email)
+            status = 'replied' if delivery_status == 'sent' else 'read'
+            source = 'compose'
+        else:
+            from_email = _extract_email_addr(data.get('from_email') or '')
+            if not from_email:
+                return error_response("Valid sender email is required", 400)
+            from_name = str(data.get('from_name') or '').strip()[:120]
+            to_email = setup['support_email']
+            delivery_status, delivery_note = 'received', 'Logged manually'
+            status = 'unread'
+            source = 'manual'
+
+        thread_id = f"mail-{secrets.token_hex(6)}"
+        cursor.execute(
+            """INSERT INTO official_chat_mail_messages
+               (thread_id, direction, from_email, from_name, to_email, subject, body_text,
+                category, source, status, starred, delivery_status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+            (thread_id, direction, from_email, from_name, to_email, subject, body_text, category, source, status, delivery_status, now_ts, now_ts),
+        )
+        mail_id = cursor.lastrowid
+        _log_chat_admin_audit(conn, 'MAIL_CREATED', 'chat_mail', mail_id, f"{direction} mail: {subject[:60]}")
+        conn.commit()
+        cursor.execute("SELECT * FROM official_chat_mail_messages WHERE id = ?", (mail_id,))
+        return success_response(
+            {'message': _serialize_mail_row(cursor.fetchone()), 'delivery_note': delivery_note},
+            delivery_note,
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/mail/messages/<int:mail_id>/reply', methods=['POST'])
+@admin_token_required
+def admin_reply_mail_message(mail_id):
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    data = json_dict_body(request)
+    body_text = str(data.get('body_text') or '').strip()[:20000]
+    if not body_text:
+        return error_response("Reply text cannot be empty", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM official_chat_mail_messages WHERE id = ?", (mail_id,))
+        orig = cursor.fetchone()
+        if not orig:
+            return error_response("Original mail not found", 404)
+        setup = _get_mail_setup_status(cursor)
+        to_email = orig['to_email'] if orig['direction'] == 'outbound' else orig['from_email']
+        subj = orig['subject'] if str(orig['subject']).lower().startswith('re:') else f"Re: {orig['subject']}"
+        delivery_status, delivery_note = _send_outbound_email(to_email, subj, body_text, reply_to=setup['support_email'])
+        now_ts = int(time.time())
+        cursor.execute(
+            """INSERT INTO official_chat_mail_messages
+               (thread_id, direction, from_email, from_name, to_email, subject, body_text,
+                category, source, status, starred, delivery_status, created_at, updated_at)
+               VALUES (?, 'outbound', ?, 'JDLX Support Team', ?, ?, ?, ?, 'reply', 'replied', 0, ?, ?, ?)""",
+            (orig['thread_id'], setup['support_email'], to_email, subj[:200], body_text, orig['category'], delivery_status, now_ts, now_ts),
+        )
+        cursor.execute(
+            "UPDATE official_chat_mail_messages SET status = 'replied', updated_at = ? WHERE id = ?",
+            (now_ts, mail_id),
+        )
+        _log_chat_admin_audit(conn, 'MAIL_REPLIED', 'chat_mail', mail_id, f"Replied to mail #{mail_id} ({delivery_status})")
+        conn.commit()
+        cursor.execute(
+            "SELECT * FROM official_chat_mail_messages WHERE thread_id = ? ORDER BY id ASC LIMIT 200",
+            (orig['thread_id'],),
+        )
+        return success_response(
+            {
+                'thread': [_serialize_mail_row(t) for t in cursor.fetchall()],
+                'delivery_status': delivery_status,
+                'delivery_note': delivery_note,
+            },
+            delivery_note,
+        )
+    finally:
+        conn.close()
+
 
 
 

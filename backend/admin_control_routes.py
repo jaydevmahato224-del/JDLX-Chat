@@ -2517,6 +2517,53 @@ def admin_control_db_tables():
         conn.close()
 
 
+def _db_escape_like(value):
+    return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_db_table_query_parts(table_name, columns, *, q='', search_col='', sort_col='', sort_dir='desc'):
+    """Build strictly parameterized WHERE + ORDER BY clauses for DB browse/export.
+    Sensitive columns and uploaded_media.data are excluded from search so search
+    cannot act as a blind oracle against secret values.
+    """
+    col_set = set(columns)
+    searchable_cols = [
+        col for col in columns
+        if not (table_name == 'uploaded_media' and col == 'data')
+        and not _db_column_is_sensitive(table_name, col)
+    ]
+    if str(table_name or '').strip().lower() in _DB_KV_VALUE_TABLES:
+        searchable_cols = [
+            col for col in searchable_cols
+            if str(col).strip().lower() not in ('value', 'env_value', 'previous_value', 'setting_value', 'config_value')
+        ]
+
+    where_sql = ''
+    params = []
+    q_clean = str(q or '').strip()[:160]
+    search_col_clean = str(search_col or '').strip()
+    if q_clean:
+        pattern = f"%{_db_escape_like(q_clean)}%"
+        if search_col_clean and search_col_clean in searchable_cols:
+            where_sql = f" WHERE CAST({_quote_ident(search_col_clean)} AS TEXT) LIKE ? ESCAPE '\\'"
+            params.append(pattern)
+        elif searchable_cols:
+            clauses = [f"CAST({_quote_ident(col)} AS TEXT) LIKE ? ESCAPE '\\'" for col in searchable_cols]
+            where_sql = " WHERE (" + " OR ".join(clauses) + ")"
+            params.extend([pattern] * len(searchable_cols))
+
+    sort_col_clean = str(sort_col or '').strip()
+    direction = 'ASC' if str(sort_dir or '').strip().lower() == 'asc' else 'DESC'
+    if sort_col_clean and sort_col_clean in col_set and not (table_name == 'uploaded_media' and sort_col_clean == 'data'):
+        order_sql = f" ORDER BY {_quote_ident(sort_col_clean)} {direction}, rowid {direction}"
+        effective_sort_col = sort_col_clean
+    else:
+        order_sql = f" ORDER BY rowid {direction}"
+        effective_sort_col = 'rowid'
+
+    return where_sql, params, order_sql, searchable_cols, effective_sort_col, direction.lower()
+
+
 @admin_control_bp.route('/admin/db/table/<table_name>', methods=['GET'])
 @admin_token_required
 def admin_control_db_table_rows(table_name):
@@ -2525,13 +2572,26 @@ def admin_control_db_table_rows(table_name):
         return denied
     limit = _safe_int_arg('limit', 50, 1, 200)
     offset = _safe_int_arg('offset', 0, 0, 1000000)
+    q = str(request.args.get('q') or '').strip()
+    search_col = str(request.args.get('search_col') or '').strip()
+    sort_col = str(request.args.get('sort_col') or '').strip()
+    sort_dir = str(request.args.get('sort_dir') or 'desc').strip().lower()
     conn = get_db()
     try:
         c = conn.cursor()
         if not _admin_table_exists(c, table_name):
             return error_response("Table not found", 404)
         columns = [r['name'] for r in c.execute(f"PRAGMA table_info({_quote_ident(table_name)})").fetchall()]
-        total = _admin_count(c, f"SELECT COUNT(*) FROM {_quote_ident(table_name)}")
+        sensitive_columns = [col for col in columns if _db_column_is_sensitive(table_name, col)]
+        where_sql, params, order_sql, searchable_cols, effective_sort_col, effective_sort_dir = _build_db_table_query_parts(
+            table_name, columns, q=q, search_col=search_col, sort_col=sort_col, sort_dir=sort_dir,
+        )
+        total_all = _admin_count(c, f"SELECT COUNT(*) FROM {_quote_ident(table_name)}")
+        total = _admin_count(
+            c,
+            f"SELECT COUNT(*) FROM {_quote_ident(table_name)}{where_sql}",
+            tuple(params),
+        ) if where_sql else total_all
         select_cols = []
         for col in columns:
             if table_name == 'uploaded_media' and col == 'data':
@@ -2540,8 +2600,8 @@ def admin_control_db_table_rows(table_name):
                 select_cols.append(_quote_ident(col))
         rows = []
         for r in c.execute(
-            f"SELECT {', '.join(select_cols)} FROM {_quote_ident(table_name)} ORDER BY rowid DESC LIMIT ? OFFSET ?",
-            (limit, offset),
+            f"SELECT {', '.join(select_cols)} FROM {_quote_ident(table_name)}{where_sql}{order_sql} LIMIT ? OFFSET ?",
+            (*params, limit, offset),
         ).fetchall():
             row = {}
             for col in columns:
@@ -2555,9 +2615,169 @@ def admin_control_db_table_rows(table_name):
             # shape are unchanged, so the panel rendering flow is intact.
             rows.append(_db_mask_sensitive_row(row, table_name))
         return success_response(
-            {'table': table_name, 'columns': columns, 'rows': rows, 'total': total, 'limit': limit, 'offset': offset},
+            {
+                'table': table_name,
+                'columns': columns,
+                'sensitive_columns': sensitive_columns,
+                'searchable_columns': searchable_cols,
+                'rows': rows,
+                'total': total,
+                'total_all': total_all,
+                'limit': limit,
+                'offset': offset,
+                'sort_col': effective_sort_col,
+                'sort_dir': effective_sort_dir,
+                'q': q,
+                'search_col': search_col if search_col in searchable_cols else '',
+            },
             'DB table rows retrieved',
         )
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/db/export', methods=['POST'])
+@admin_token_required
+def admin_control_db_export():
+    """Super-admin custom column export in PDF, XLSX, CSV, JSON, TSV, TXT, or SQL.
+    Reuses the exact row masking rules of the DB browser so credentials and
+    secret keys are ALWAYS redacted in every exported format.
+    """
+    from db_export import SUPPORTED_EXPORT_FORMATS, export_mime_type, safe_export_filename, serialize_db_export
+
+    denied = _require_super_admin()
+    if denied:
+        return denied
+    data = json_dict_body(request)
+    table_name = str(data.get('table') or '').strip()
+    fmt = str(data.get('format') or 'csv').strip().lower()
+    if not table_name:
+        return error_response("Table name is required", 400)
+    if fmt not in SUPPORTED_EXPORT_FORMATS:
+        return error_response(f"Unsupported format. Choose one of: {', '.join(SUPPORTED_EXPORT_FORMATS)}", 400)
+
+    try:
+        limit = min(max(int(data.get('limit', 1000)), 1), 5000)
+    except (TypeError, ValueError):
+        limit = 1000
+    try:
+        offset = min(max(int(data.get('offset', 0)), 0), 1000000)
+    except (TypeError, ValueError):
+        offset = 0
+
+    include_header = data.get('include_header', True) is not False
+    dedupe = data.get('dedupe') is True
+    strip_empty = data.get('strip_empty') is True
+    title = str(data.get('title') or '').strip()[:100]
+    filename_suffix = str(data.get('filename_suffix') or '').strip()[:40]
+    q = str(data.get('q') or '').strip()[:160]
+    search_col = str(data.get('search_col') or '').strip()
+    sort_col = str(data.get('sort_col') or '').strip()
+    sort_dir = str(data.get('sort_dir') or 'desc').strip().lower()
+
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if not _admin_table_exists(c, table_name):
+            return error_response("Table not found", 404)
+        all_columns = [r['name'] for r in c.execute(f"PRAGMA table_info({_quote_ident(table_name)})").fetchall()]
+        col_set = set(all_columns)
+
+        requested_cols = data.get('columns')
+        if isinstance(requested_cols, list) and len(requested_cols) > 0:
+            selected_cols = []
+            seen_cols = set()
+            for raw_col in requested_cols:
+                cname = str(raw_col or '').strip()
+                if cname not in col_set:
+                    return error_response(f"Invalid column: {cname}", 400)
+                if cname not in seen_cols:
+                    selected_cols.append(cname)
+                    seen_cols.add(cname)
+        else:
+            selected_cols = list(all_columns)
+
+        if not selected_cols:
+            return error_response("Select at least one column to export", 400)
+
+        # Ensure key columns needed for row-aware KV secret masking are read even
+        # when the admin exports only `value` from a key/value config table.
+        is_kv_table = str(table_name or '').strip().lower() in _DB_KV_VALUE_TABLES
+        query_cols = list(selected_cols)
+        if is_kv_table:
+            for kc in ('key', 'setting_key', 'env_key', 'flag_key'):
+                if kc in col_set and kc not in query_cols:
+                    query_cols.append(kc)
+
+        where_sql, params, order_sql, _, _, _ = _build_db_table_query_parts(
+            table_name, all_columns, q=q, search_col=search_col, sort_col=sort_col, sort_dir=sort_dir,
+        )
+        select_cols = []
+        for col in query_cols:
+            if table_name == 'uploaded_media' and col == 'data':
+                select_cols.append(f"('[BLOB ' || LENGTH({_quote_ident(col)}) || ' bytes]') AS {_quote_ident(col)}")
+            else:
+                select_cols.append(_quote_ident(col))
+
+        fetched = c.execute(
+            f"SELECT {', '.join(select_cols)} FROM {_quote_ident(table_name)}{where_sql}{order_sql} LIMIT ? OFFSET ?",
+            (*params, limit + 1, offset),
+        ).fetchall()
+        truncated = len(fetched) > limit
+        fetched = fetched[:limit]
+
+        export_rows = []
+        seen_tuples = set()
+        for r in fetched:
+            full_row = {}
+            for col in query_cols:
+                val = r[col]
+                if isinstance(val, (bytes, bytearray)):
+                    val = f"[BINARY {len(val)} bytes]"
+                full_row[col] = val
+            masked = _db_mask_sensitive_row(full_row, table_name)
+            projected = {col: masked.get(col) for col in selected_cols}
+            if strip_empty and all(projected[col] is None or str(projected[col]).strip() == '' for col in selected_cols):
+                continue
+            if dedupe:
+                sig = tuple('' if projected[col] is None else str(projected[col]) for col in selected_cols)
+                if sig in seen_tuples:
+                    continue
+                seen_tuples.add(sig)
+            export_rows.append(projected)
+
+        filter_note = f"Filter: {q[:32]}" if q else ""
+        try:
+            payload_bytes = serialize_db_export(
+                fmt,
+                table_name,
+                selected_cols,
+                export_rows,
+                include_header=include_header,
+                title=title,
+                filter_note=filter_note,
+                truncated=truncated,
+            )
+        except Exception as exc:
+            logger.warning("DB export serialization failed (%s/%s): %s", table_name, fmt, exc)
+            return error_response("Could not generate export file", 500)
+
+        _log_chat_admin_audit(
+            conn,
+            'ADMIN_DB_EXPORT',
+            table_name,
+            None,
+            f"format={fmt}, cols={len(selected_cols)}, rows={len(export_rows)}, dedupe={dedupe}, filtered={bool(q)}",
+        )
+        conn.commit()
+
+        filename = safe_export_filename(table_name, fmt, suffix=filename_suffix)
+        resp = Response(payload_bytes, mimetype=export_mime_type(fmt))
+        resp.headers['Content-Disposition'] = f'attachment; filename="{filename}"'
+        resp.headers['Cache-Control'] = 'no-store'
+        resp.headers['X-Export-Row-Count'] = str(len(export_rows))
+        resp.headers['X-Export-Truncated'] = '1' if truncated else '0'
+        return resp
     finally:
         conn.close()
 

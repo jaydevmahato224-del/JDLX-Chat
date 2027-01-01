@@ -3429,7 +3429,7 @@ function JdlxBuddy({
     if (chatRoomActive) return undefined
 
     // Memorable two-beat welcome on EVERY /login visit (new & returning, mobile & desktop!):
-    // Beat 1: "Hiii! Me hun aapka buddy!" -> Beat 2: "Welcome to JDLX Chat! 👋"
+    // Beat 1: "Hiii! I'm your JDLX Buddy!" -> Beat 2: "Welcome to JDLX Chat! 👋"
     if (isLoginMode) {
       // Closing the keyboard or returning from background is the same visit.
       if (loginWelcomedRef.current) {

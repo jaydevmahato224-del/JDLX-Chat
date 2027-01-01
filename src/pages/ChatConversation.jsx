@@ -1,6 +1,7 @@
 import { ChartNoAxesColumn } from 'lucide-react'
 import { GroupBar, GroupTools, MemberOptions, GroupPersonSearch } from '../components/GroupTools'
 import { DirectPollBar, DirectPollSection } from '../components/DirectPoll'
+import LudoLiveBar from '../components/LudoLiveBar'
 import PollSheet from '../components/PollSheet'
 import PageLoader, { CircularSpinner } from '../components/CircularLoader'
 import { ViewOnceIcon, ViewOnceViewer, VideoSendPreviewSheet } from '../components/ViewOnce'
@@ -419,6 +420,7 @@ const loadCallHistory = () => import('../components/CallHistorySheet')
 const loadMemories = () => import('../components/MemoriesModal')
 const loadStatusComposer = () => import('../components/StatusComposerModal')
 const loadFeedbackModal = () => import('../components/FeedbackModal')
+const loadLudoRoomModal = () => import('../games/ludo/LudoRoomModal')
 
 // Intl formatters are expensive to construct. Reuse one per format instead of
 // building a new formatter for every timestamp on every render.
@@ -901,6 +903,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const [showMemoriesModal, setShowMemoriesModal] = useState(false)
   const [showGhostModal, setShowGhostModal] = useState(false)
   const [showFeedbackModal, setShowFeedbackModal] = useState(false)
+  const [showLudoModal, setShowLudoModal] = useState(false)
   const [showStatusComposer, setShowStatusComposer] = useState(false)
   const [showViewedStatuses, setShowViewedStatuses] = useState(false)
   const {
@@ -3783,6 +3786,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   useEffect(() => {
     setShowPollSheet(false)
+    setShowLudoModal(false)
     setViewOnceMsg(null)
     setVideoSendModal(null)
   }, [activeRoomId])
@@ -6084,6 +6088,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     || showMemoriesModal
     || showGhostModal
     || showFeedbackModal
+    || showLudoModal
     || showNotificationSettings
     || showManageStorageModal
     || statusViewerState
@@ -6124,6 +6129,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     || showMemoriesModal
     || showGhostModal
     || showFeedbackModal
+    || showLudoModal
     || showNotificationSettings
     || showManageStorageModal
     || statusViewerState
@@ -6563,6 +6569,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       showMemoriesModal,
       showGhostModal,
       showFeedbackModal,
+      showLudoModal,
       showStatusComposer,
       statusViewerState,
       showMoodModal,
@@ -6653,6 +6660,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
     if (s.showGhostModal) { setShowGhostModal(false); return true }
     if (s.showFeedbackModal) { setShowFeedbackModal(false); return true }
+    if (s.showLudoModal) { setShowLudoModal(false); return true }
     if (s.showMoodModal) { s.dismissMood(); return true }
     if (s.confirmDialog) { cancelConfirmDialog(); return true }
     if (s.imageSendModal?.items?.length) {
@@ -6720,7 +6728,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       s.viewOnceMsg || s.videoSendModal || s.incomingShare
       || s.appOnlyNoticeTitle || s.privacyShieldTarget || s.statusViewerState
       || s.showStatusComposer || s.showCapsuleModal || s.showMemoriesModal
-      || s.showGhostModal || s.showFeedbackModal || s.showMoodModal || s.confirmDialog
+      || s.showGhostModal || s.showFeedbackModal || s.showLudoModal || s.showMoodModal || s.confirmDialog
       || s.imageSendModal?.items?.length || s.forwardMessage
       || s.selectedPreviewImage || s.friendQuickActionsTarget
       || s.showFriendsMenu || s.showMobileListMenu || s.showMobileChatMenu
@@ -13708,6 +13716,17 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               {!groupDetails && !isSearchingChat && activeConversation?.room_type === 'direct' && (
                 <DirectPollBar roomId={activeRoomId} onPoll={() => openDirectPollSheet('view')} light={isLight} />
               )}
+              {!isSearchingChat && activeRoomId && !isTeamSystemIdentity(activeConversation) && (
+                <LudoLiveBar
+                  roomId={activeRoomId}
+                  myUserId={chatUser?.id}
+                  onOpen={() => {
+                    triggerHaptic('light')
+                    setShowLudoModal(true)
+                  }}
+                  light={isLight}
+                />
+              )}
 
               {/* ── IN-CHAT MESSAGE SEARCH BAR (WhatsApp / Telegram Standard) ── */}
               {isSearchingChat && (
@@ -14836,7 +14855,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   const groupPollFullLabel = groupDetails?.poll && !groupDetails.poll.closed ? 'View group poll' : 'Create poll'
                   const groupPollShortLabel = groupDetails?.poll && !groupDetails.poll.closed ? 'View poll' : 'Poll'
                   const withMusic = !isTeamSystemIdentity(activeConversation) && (featureFlags.music_share || featureFlags.music_listen)
-                  const attachCount = 4 + (withMusic ? 1 : 0) + (showCapsule ? 1 : 0) + (showGroupPoll || showDirectPoll ? 1 : 0)
+                  const showLudo = Boolean(activeRoomId && !isTeamSystemIdentity(activeConversation) && featureFlags.chat_ludo !== false)
+                  const attachCount = 4 + (withMusic ? 1 : 0) + (showCapsule ? 1 : 0) + (showGroupPoll || showDirectPoll ? 1 : 0) + (showLudo ? 1 : 0)
                   const gridColsClass = attachCount > 6 ? 'grid-cols-4 sm:grid-cols-7' : attachCount >= 6
                     ? 'grid-cols-3 sm:grid-cols-6'
                     : attachCount === 5
@@ -14991,6 +15011,24 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                                   <ChartNoAxesColumn className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-teal-700' : 'text-teal-300/85'}`} />
                                 </span>
                                 <span className={tileLabelClass}>Poll</span>
+                              </button>
+                            )}
+                            {showLudo && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  setShowAttachmentTray(false)
+                                  setShowLudoModal(true)
+                                }}
+                                aria-label="Play Ludo"
+                                title="Play Ludo"
+                                className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
+                              >
+                                <span className={tileCircleClass}>
+                                  <span className="text-[20px] leading-none" aria-hidden="true">🎲</span>
+                                </span>
+                                <span className={tileLabelClass}>Ludo</span>
                               </button>
                             )}
                           </div>
@@ -20948,6 +20986,17 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
           navigate(ticketId ? `/support?ticket=${ticketId}` : '/support')
         }}
         isLight={isLight}
+      />
+      <DeferredChatDialog
+        load={loadLudoRoomModal}
+        label="Ludo"
+        open={showLudoModal && Boolean(activeRoomId)}
+        roomId={activeRoomId}
+        roomType={groupDetails ? 'group' : 'direct'}
+        peerName={activeConversation ? getContactDisplayName(activeConversation) : 'Friend'}
+        myUserId={chatUser?.id}
+        isLight={isLight}
+        onClose={() => setShowLudoModal(false)}
       />
       <DeferredChatDialog
         key={`status-composer:${chatUser?.id ?? 'guest'}`}

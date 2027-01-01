@@ -1569,6 +1569,8 @@ def _check_chat_schema(*, migrate):
         "official_chat_live_locations",
         "official_chat_direct_polls",
         "official_chat_direct_poll_votes",
+        "official_chat_ludo_matches",
+        "official_chat_mail_messages",
         "chat_blocks",
         "chat_reports",
         "official_chat_notifications",
@@ -3439,6 +3441,40 @@ def init_db():
         PRIMARY KEY(poll_row_id, user_id)
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_direct_poll_votes_poll ON official_chat_direct_poll_votes(poll_row_id)')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_ludo_matches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id INTEGER NOT NULL UNIQUE,
+        match_id TEXT NOT NULL,
+        creator_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'lobby',
+        state_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_ludo_matches_room ON official_chat_ludo_matches(room_id)')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_mail_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL,
+        direction TEXT NOT NULL DEFAULT 'inbound',
+        from_email TEXT NOT NULL,
+        from_name TEXT,
+        to_email TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        body_text TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'general',
+        source TEXT NOT NULL DEFAULT 'webhook',
+        status TEXT NOT NULL DEFAULT 'unread',
+        starred INTEGER NOT NULL DEFAULT 0,
+        external_id TEXT,
+        headers_json TEXT,
+        delivery_status TEXT NOT NULL DEFAULT 'received',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_status ON official_chat_mail_messages(status, created_at)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_thread ON official_chat_mail_messages(thread_id, id)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_ext ON official_chat_mail_messages(external_id)')
     ensure_columns('official_chat_calls', [
         ('candidates', 'TEXT'),
         # ICE/SDP signalling columns referenced by the call endpoints; older

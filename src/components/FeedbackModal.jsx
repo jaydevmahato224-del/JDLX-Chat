@@ -488,7 +488,7 @@ const FeedbackModal = memo(function FeedbackModal({
         wakeFromStun(body, { hopImpulse: -195 })
         setBuddyPose('laugh')
         emitBurst('star', 8)
-        speak('Uff… main theek hoon! Chalo feedback bhejte hain!')
+        speak('Phew… I’m okay! Let’s send that feedback!')
         startLoop()
         return
       }

@@ -23,7 +23,7 @@ export const FEEDBACK_MOODS = Object.freeze([
     rating: 5,
     buddyState: 'love',
     expression: 'love',
-    line: 'Aww! Dil khush kar diya! Batao kya sabse best laga?',
+    line: 'Aww! That made my day! What did you love most?',
   }),
   Object.freeze({
     id: 'good',
@@ -32,7 +32,7 @@ export const FEEDBACK_MOODS = Object.freeze([
     rating: 4,
     buddyState: 'greet',
     expression: 'happy',
-    line: 'Yay! Aur better kaise bana sakte hain?',
+    line: 'Yay! How can we make it even better?',
   }),
   Object.freeze({
     id: 'okay',
@@ -41,7 +41,7 @@ export const FEEDBACK_MOODS = Object.freeze([
     rating: 3,
     buddyState: 'think',
     expression: 'curious',
-    line: 'Honestly batao — kya improve karna chahiye?',
+    line: 'Be honest — what could we improve?',
   }),
   Object.freeze({
     id: 'buggy',
@@ -50,7 +50,7 @@ export const FEEDBACK_MOODS = Object.freeze([
     rating: 2,
     buddyState: 'ouch',
     expression: 'ouch',
-    line: 'Oops! Kahan issue aaya? Batao, jaldi fix karwayenge!',
+    line: 'Oops! Where did you hit a bug? We’ll fix it fast!',
   }),
   Object.freeze({
     id: 'upset',
@@ -59,7 +59,7 @@ export const FEEDBACK_MOODS = Object.freeze([
     rating: 1,
     buddyState: 'miss',
     expression: 'miss',
-    line: 'Sorry yaar! Jo bhi problem thi likh do, zaroor sunenge.',
+    line: 'Sorry about that! Tell us what went wrong — we’re listening.',
   }),
 ])
 
@@ -112,41 +112,41 @@ export const FEEDBACK_QUICK_CHIPS = Object.freeze({
 
 export const FEEDBACK_BUDDY_LINES = Object.freeze({
   intro: Object.freeze([
-    'Hey! Kaisa lag raha hai JDLX Chat? Pick a mood!',
-    'Feedback time! Mujhe pakad ke bhi khel sakte ho!',
+    'Hey! How are you liking JDLX Chat? Pick a mood!',
+    'Feedback time! You can grab and toss me too!',
   ]),
   tap: Object.freeze([
-    'Boop! Har feedback dil se padhte hain!',
-    'Hehe! Mujhe toss bhi kar sakte ho!',
-    'Aapka idea JDLX ko aur mast banayega!',
+    'Boop! We read every single note!',
+    'Hehe! You can toss me around too!',
+    'Your ideas help make JDLX Chat even better!',
   ]),
   shake: Object.freeze([
-    'Arre chakkar aa raha hai… feedback likho na!',
-    'Washing machine nahi hoon bhai!',
+    'Whoa, getting dizzy… write your note!',
+    'I’m not a washing machine!',
   ]),
   fainted: Object.freeze([
-    'Behos ho gaya… feedback bhej ke jaga do!',
-    'Chai pila do koi… 2 sec do!',
+    'Knocked out… send feedback to wake me up!',
+    'Need a coffee… give me 2 seconds!',
   ]),
   typing: Object.freeze([
-    'Ooh, likhte raho… dhyaan se sun raha hoon!',
-    'Mast! Har detail help karti hai.',
+    'Ooh, keep going… I’m listening closely!',
+    'Awesome! Every detail helps a lot.',
   ]),
   ready: Object.freeze([
-    'Perfect! Ab Send Feedback daba do!',
-    'Ready! Main team tak pahuncha dunga!',
+    'Perfect! Go ahead and tap Send Feedback!',
+    'Ready! I’ll deliver this straight to the team!',
   ]),
   sending: Object.freeze([
-    'Team tak bhej raha hoon…',
-    'Bas ek second, udaan bhar raha hai!',
+    'Sending this to the team…',
+    'One second, flying your note over!',
   ]),
   sent: Object.freeze([
-    'Woohoo! Mil gaya! Thank you yaar!',
-    'Shukriya! Aapka feedback save ho gaya!',
+    'Woohoo! Delivered! Thank you so much!',
+    'Thanks! Your feedback is saved!',
   ]),
   error: Object.freeze([
-    'Oops! Abhi send nahi hua — Retry dabao!',
-    'Network ne dhokha diya, note safe hai!',
+    'Oops! Couldn’t send just yet — tap Retry!',
+    'Network hiccup, your note is still safe!',
   ]),
 })
 
@@ -185,14 +185,14 @@ export function appendQuickChipText(currentText, chipText, maxLen = FEEDBACK_MAX
 export function validateFeedbackDraft({ moodId, message } = {}) {
   const mood = getFeedbackMoodById(moodId)
   if (!mood) {
-    return { ok: false, field: 'mood', error: 'Pehle ek mood select karo.' }
+    return { ok: false, field: 'mood', error: 'Please pick a mood first.' }
   }
   const cleanMsg = String(message || '').trim()
   if (cleanMsg.length < FEEDBACK_MIN_MESSAGE_LEN) {
     return {
       ok: false,
       field: 'message',
-      error: `Kam se kam ${FEEDBACK_MIN_MESSAGE_LEN} characters likho taaki hum samajh sakein.`,
+      error: `Please write at least ${FEEDBACK_MIN_MESSAGE_LEN} characters so we can understand your note.`,
     }
   }
   if (cleanMsg.length > FEEDBACK_MAX_MESSAGE_LEN) {

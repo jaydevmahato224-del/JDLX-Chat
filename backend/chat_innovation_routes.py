@@ -72,6 +72,7 @@ DEFAULT_FEATURE_FLAGS = {
     "our_memories": True,
     "ghost_mode": True,
     "status_stories": True,
+    "chat_ludo": True,
 }
 
 ALLOWED_ANALYTICS_FEATURES = frozenset({
