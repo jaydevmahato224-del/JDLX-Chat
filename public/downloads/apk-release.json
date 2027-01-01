@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.49",
-  "versionCode": 52,
+  "versionName": "1.2.50",
+  "versionCode": 53,
   "channel": "production",
-  "releaseTitle": "Multi-Step Signup, Birthday Wishes, Email Hardening & Call Fixes",
-  "releasedAt": "2026-12-31T17:36:42Z",
-  "sizeBytes": 4830627,
-  "sha256": "96821d3ea16cf5dc02a5f9893cc7a70ee493f2aa234824ff1eb1b29b4fcd244a",
+  "releaseTitle": "In-Chat Ludo, Animated GIF Picker, Feedback Buddy & Anti-Gambling Policy",
+  "releasedAt": "2027-01-01T07:32:02Z",
+  "sizeBytes": 4886422,
+  "sha256": "b8a2c9f3a5f6b4f23766aedf06e6c6228ebaed973d385bfef67988e9f59f1b0a",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Introduces a 6-step animated signup wizard with auto-suggested unique usernames and Buddy guidance, Date of Birth eligibility and Profile editing, custom animated Month picker, full-screen real-physics Birthday Wishes, existing-user birthday prompt, chat email canonicalization hardening, and call lifecycle/PiP improvements.",
+  "summary": "Adds real-time in-chat Ludo (1 vs 1 DM and up to 6-player hexagonal group boards) with resume and offline practice fallback, an Emoji | GIF tabbed composer with animated device GIF upload and live search proxy, English JDLX Buddy and Feedback sheet, stealth hidden chats guide, friendly send errors, Vibe fade transitions, and updated Terms & Privacy anti-gambling protections.",
   "highlights": [
     {
-      "category": "Multi-Step Signup & Buddy Guide",
-      "description": "Replaces the long single-page registration form with a clean 6-step wizard featuring directional animations, clickable progress bar, rate-limit-safe unique @username auto-suggestions, server error-to-step recovery, and an inline Buddy step guide."
+      "category": "In-Chat Ludo (1 vs 1 & 6P Hex6)",
+      "description": "Play Ludo directly inside direct chats (1 vs 1) and group chats (up to 6 players with automatic hexagonal board), complete with Web Audio SFX, Buddy reactions, match resume controls, and offline practice fallback."
     },
     {
-      "category": "Date of Birth & Real-Physics Birthday Wishes",
-      "description": "Adds a custom animated 3x4 Month picker, private Date of Birth storage with 13+ eligibility and 13–17 parental permission checks, existing-user birthday prompt with 7-day snooze, inline Profile DOB updates with countdown, and a full-screen real-physics Birthday Wish celebration with balloons, confetti cannons, interactive cake, and tossable party-hat Buddy."
+      "category": "Animated GIF Picker & Composer Upgrade",
+      "description": "Adds an Emoji | GIF tabbed drawer and compact GIF pill inside the chat text area supporting animated GIF uploads from device (with E2EE preservation) and server-proxied Tenor/GIPHY search when configured."
     },
     {
-      "category": "Calls & Account Hardening",
-      "description": "Improves direct/group call lifecycle, PiP, notification navigation, and chat email canonicalization and Google identity conflict handling."
+      "category": "Policy, Feedback & Stability",
+      "description": "Updates Terms & Conditions (Section 6A) and Privacy Policy with strict anti-gambling rules, refines Buddy feedback submission and error recovery, and keeps chat and call flows stable."
     }
   ]
 }
