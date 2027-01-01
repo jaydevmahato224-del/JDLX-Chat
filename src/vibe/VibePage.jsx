@@ -213,7 +213,7 @@ function TrackCard({ track, personal, current, inRoom, playing, busy, inQueue, o
         aria-label={inQueue ? `${track.title} is in queue` : `Add ${track.title} to ${room ? 'room ' : ''}queue`}>
         {inQueue ? <Check size={16} strokeWidth={2.4} /> : <ListPlus size={17} />}</button>}
       <TrackMenu track={track} historyEntry={personal} />
-      {!room && <button type="button" className="vd-row-play" onClick={() => playing ? vibePlayer.pause() : onPlay(track)}
+      {!room && <button type="button" className="vd-row-play" onClick={() => playing ? vibePlayer.pause({ fade: true }) : onPlay(track)}
         aria-label={`${playing ? 'Pause' : action} ${track.title}`}>
         {busy ? <Loader2 size={15} className="jdlx-vibe-spin" /> :
           playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
@@ -413,7 +413,7 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
             <button
               type="button"
               className="vd-tool-btn vd-tool-icon"
-              title="Stream & quality settings"
+              title="Stream settings"
               aria-label="Stream settings and more"
               aria-haspopup="dialog"
               aria-expanded={streamSettingsOpen}
@@ -467,7 +467,7 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
                 playing={playing}
                 busy={busy}
                 onPlay={onPlay}
-                onPause={() => vibePlayer.pause()}
+                onPause={() => vibePlayer.pause({ fade: true })}
                 room={room}
                 favourites={Boolean(socialUses.length)}
                 inQueueIds={inQueue}

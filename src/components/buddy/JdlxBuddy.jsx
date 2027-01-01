@@ -348,6 +348,7 @@ function JdlxBuddy({
   const recentTapsRef = useRef([])
   const lastCelebrateTickRef = useRef(signals?.celebrateTick || 0)
   const lastErrorTickRef = useRef(signals?.errorTick || 0)
+  const lastHiddenUnlockTickRef = useRef(signals?.hiddenUnlockCelebrateTick || 0)
   const timersRef = useRef({})
 
   if (!bodyRef.current) {
@@ -4254,11 +4255,14 @@ function JdlxBuddy({
 
     setHighlightTarget({ kind: target.kind, feature: target.feature })
     hopToSurface(target, { isGuide: true, quiet: true })
+    if (activeHint.id === 'hidden_chats_access' && motionEnabled) {
+      emitParticles('sparkle', target.seat.x + spriteSizeRef.current / 2, target.seat.y + spriteSizeRef.current / 2, 6)
+    }
     return () => {
       guideTargetRef.current = null
       if (!searchSessionRef.current) setHighlightTarget(null)
     }
-  }, [activeHint, enabled, suppressed, pageVisible, hopToSurface])
+  }, [activeHint, enabled, suppressed, pageVisible, hopToSurface, motionEnabled, emitParticles])
 
   useLayoutEffect(() => {
     if (!highlightTarget) return
@@ -4272,6 +4276,66 @@ function JdlxBuddy({
     clearTimer('hintClose')
     setActiveHint(null)
   }, [isChatMode, signals?.chatInteraction, activeHint, clearTimer])
+
+  // If a lower-priority hint is open right when the user hides a chat for the
+  // first time, yield the stage immediately so Buddy guides the secret gesture.
+  useEffect(() => {
+    if (!signals?.hiddenChatsGuideUrgent || !enabled || !hintsEnabled || suppressed || !pageVisible) return
+    if (activeHint && activeHint.id !== 'hidden_chats_access') {
+      clearTimer('hintClose')
+      setActiveHint(null)
+    }
+  }, [signals?.hiddenChatsGuideUrgent, enabled, hintsEnabled, suppressed, pageVisible, activeHint, clearTimer])
+
+  // Celebrate with a playful flip & sparkle burst the very first time the
+  // user unlocks Hidden Space via the press-and-hold gesture.
+  useEffect(() => {
+    const tick = Number(signals?.hiddenUnlockCelebrateTick) || 0
+    if (tick <= lastHiddenUnlockTickRef.current) {
+      lastHiddenUnlockTickRef.current = tick
+      return
+    }
+    lastHiddenUnlockTickRef.current = tick
+    if (!enabled || suppressed || !pageVisible) return
+    if (activeHint?.id === 'hidden_chats_access') {
+      clearTimer('hintClose')
+      onDismissHint?.('hidden_chats_access', { permanent: true })
+      setActiveHint(null)
+    }
+    const body = bodyRef.current
+    if (motionEnabled && body && !body.dragging && body.stunState === 'none') {
+      applyVerticalHop(body, -205, { spin: true })
+      emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 7)
+      startPhysicsLoop()
+    }
+    setReaction('celebrate')
+    sayFromPool('hidden_unlocked', BUDDY_TIMINGS.celebrateMs)
+    clearTimer('reaction')
+    timersRef.current.reaction = setTimeout(() => {
+      timersRef.current.reaction = null
+      setReaction(null)
+    }, BUDDY_TIMINGS.celebrateMs)
+  }, [
+    signals?.hiddenUnlockCelebrateTick,
+    enabled,
+    suppressed,
+    pageVisible,
+    activeHint,
+    motionEnabled,
+    onDismissHint,
+    emitParticles,
+    startPhysicsLoop,
+    sayFromPool,
+    clearTimer,
+  ])
+
+  // Close the hidden-chats tip automatically once the user opens Hidden Space.
+  useEffect(() => {
+    if (!signals?.inHiddenView || activeHint?.id !== 'hidden_chats_access') return
+    clearTimer('hintClose')
+    onDismissHint?.('hidden_chats_access', { permanent: true })
+    setActiveHint(null)
+  }, [signals?.inHiddenView, activeHint, onDismissHint, clearTimer])
 
   // The parent creates a fresh signals object on every render. Only restart
   // the delay if the selected hint or its screen actually changes.
@@ -4289,7 +4353,8 @@ function JdlxBuddy({
       sessionShownIds: sessionShownRef.current,
       sessionHintCount: sessionHintCountRef.current,
       lastHintAt: lastHintAtRef.current,
-      bypassCooldown: repeatedErrorCount >= 2 || Boolean(signals?.showFirstFriendAction) || isVibeMode || pageMode === 'login',
+      bypassCooldown: repeatedErrorCount >= 2 || Boolean(signals?.showFirstFriendAction) || Boolean(signals?.hiddenChatsGuideUrgent) || isVibeMode || pageMode === 'login',
+      ignoreSessionCap: Boolean(signals?.hiddenChatsGuideUrgent),
     })
   useEffect(() => {
     if (!candidate) return undefined
@@ -4298,7 +4363,9 @@ function JdlxBuddy({
       ? 5800
       : candidate.id === 'vibe_default_home_tip'
         ? 3200
-        : 500
+        : candidate.id === 'hidden_chats_access'
+          ? 380
+          : 500
     timersRef.current.hintOpen = setTimeout(() => {
       timersRef.current.hintOpen = null
       sessionShownRef.current[candidate.id] = true
@@ -4905,6 +4972,9 @@ function JdlxBuddy({
     }
     if (motionEnabled && physicsPose === 'walk') {
       return 'walk'
+    }
+    if (base === 'guide' && activeHint?.id === 'hidden_chats_access') {
+      return 'secret_hush'
     }
     if (base === 'vibe') {
       return VIBE_STAGE_STATES.includes(vibeRoutine) ? vibeRoutine : 'vibe'

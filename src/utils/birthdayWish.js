@@ -183,21 +183,38 @@ export function getBirthdayStorageKey(userId, year) {
   return `jdlx_bday_wished_${String(userId)}_${String(year)}`
 }
 
-export function shouldShowBirthdayWish({ user, today = new Date(), storage = null } = {}) {
+function birthdayStorage() {
+  try {
+    return window.localStorage
+  } catch {
+    return null
+  }
+}
+
+// A WebView may deny storage or be over quota. Remember dismissals in this
+// document too. Only reminder keys and expiry times belong here, never DOB.
+const wished = new Set()
+const snoozedUntil = new Map()
+
+export function shouldShowBirthdayWish({ user, today = new Date(), storage = birthdayStorage(), replay = false } = {}) {
   const dob = user?.date_of_birth
   const userId = user?.id
   if (!userId || !dob) return { show: false }
   const { isBirthday, isLeapDayFallback } = isBirthdayToday(dob, today)
   if (!isBirthday) return { show: false }
   const year = today.getFullYear()
-  try {
-    if (storage?.getItem(getBirthdayStorageKey(userId, year)) === '1') {
-      return { show: false }
+  if (!replay) {
+    const key = getBirthdayStorageKey(userId, year)
+    if (wished.has(key)) return { show: false }
+    try {
+      if (storage?.getItem(key) === '1') return { show: false }
+    } catch {
+      // The in-memory check above still applies.
     }
-  } catch {
-    // Storage unavailable — still allow in-memory wish.
   }
-  const age = calculateAgeFromDob(dob, today)
+  // The Feb 28 greeting celebrates the upcoming anniversary. The separate
+  // eligibility calculation still uses the actual birth date.
+  const age = year - Number(parseDobParts(dob).year)
   const firstName = String(user?.name || '').trim().split(/\s+/)[0] || ''
   return {
     show: true,
@@ -208,10 +225,12 @@ export function shouldShowBirthdayWish({ user, today = new Date(), storage = nul
   }
 }
 
-export function markBirthdayWished(userId, year, storage = null) {
+export function markBirthdayWished(userId, year, storage = birthdayStorage()) {
   if (!userId || !year) return
+  const key = getBirthdayStorageKey(userId, year)
+  wished.add(key)
   try {
-    storage?.setItem(getBirthdayStorageKey(userId, year), '1')
+    storage?.setItem(key, '1')
   } catch {
     // Ignore storage quota/privacy failures.
   }
@@ -227,10 +246,14 @@ export function getDobPromptSnoozeKey(userId) {
  * Returns true when an existing signed-in user has no saved date_of_birth
  * and hasn't snoozed the reminder inside the current 7-day cooldown window.
  */
-export function shouldShowDobSetupPrompt({ user, nowMs = Date.now(), storage = null } = {}) {
-  if (!user?.id || user?.date_of_birth) return false
+export function shouldShowDobSetupPrompt({ user, nowMs = Date.now(), storage = birthdayStorage() } = {}) {
+  // Partial refresh responses and the offline cache omit this private field.
+  // Wait for an explicit empty value from the authenticated profile.
+  if (!user?.id || (user.date_of_birth !== null && user.date_of_birth !== '')) return false
+  const key = getDobPromptSnoozeKey(user.id)
+  if (snoozedUntil.get(key) > nowMs) return false
   try {
-    const raw = storage?.getItem(getDobPromptSnoozeKey(user.id))
+    const raw = storage?.getItem(key)
     const until = Number(raw)
     if (Number.isFinite(until) && until > nowMs) return false
   } catch {
@@ -239,19 +262,23 @@ export function shouldShowDobSetupPrompt({ user, nowMs = Date.now(), storage = n
   return true
 }
 
-export function snoozeDobSetupPrompt(userId, nowMs = Date.now(), storage = null) {
+export function snoozeDobSetupPrompt(userId, nowMs = Date.now(), storage = birthdayStorage()) {
   if (!userId) return
+  const key = getDobPromptSnoozeKey(userId)
+  snoozedUntil.set(key, nowMs + DOB_PROMPT_SNOOZE_MS)
   try {
-    storage?.setItem(getDobPromptSnoozeKey(userId), String(nowMs + DOB_PROMPT_SNOOZE_MS))
+    storage?.setItem(key, String(nowMs + DOB_PROMPT_SNOOZE_MS))
   } catch {
     // Ignore storage failures.
   }
 }
 
-export function clearDobSetupPromptSnooze(userId, storage = null) {
+export function clearDobSetupPromptSnooze(userId, storage = birthdayStorage()) {
   if (!userId) return
+  const key = getDobPromptSnoozeKey(userId)
+  snoozedUntil.delete(key)
   try {
-    storage?.removeItem(getDobPromptSnoozeKey(userId))
+    storage?.removeItem(key)
   } catch {
     // Ignore storage failures.
   }

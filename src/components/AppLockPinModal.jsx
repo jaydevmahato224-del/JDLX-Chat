@@ -5,6 +5,7 @@ import { verifyAppLockPin } from '../utils/appLock'
 import { AppLockPinPad } from './AppLockScreen'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 import { useDialogA11y } from '../hooks/useDialogA11y'
+import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import {
   backdropMotionClass,
   sheetModalMotionClass,
@@ -68,11 +69,26 @@ export default function AppLockPinModal({ mode, isLight = false, onClose, onSucc
     if (!busy) onClose?.()
   })
 
+  useEffect(() => registerNativeBackHandler(() => {
+    if (!busy) onClose?.()
+    return true
+  }), [busy, onClose])
+
   useEffect(() => {
     const onKeyDown = (event) => {
-      if (/^[0-9]$/.test(event.key)) handleKey(event.key)
-      else if (event.key === 'Backspace') handleKey('back')
-      else if (event.key === 'Enter') handleSubmit()
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
+      // A focused keypad button already receives a native click on Enter.
+      if (event.key === 'Enter' && event.target?.closest?.('button')) return
+      if (/^[0-9]$/.test(event.key) || event.key === 'Backspace') {
+        event.preventDefault()
+        // While typing, Enter should submit this step, even if the close
+        // button received initial dialog focus.
+        dialogRef.current?.focus({ preventScroll: true })
+        handleKey(event.key === 'Backspace' ? 'back' : event.key)
+      } else if (event.key === 'Enter' && !event.repeat) {
+        event.preventDefault()
+        handleSubmit()
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)

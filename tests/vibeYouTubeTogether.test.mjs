@@ -267,7 +267,7 @@ test('Vibe Together shows quality control for admin, manual Sync button for list
     })
   })
 
-  // Render UI checks: Admin gets quality controls; Peer gets Sync button + local quality override.
+  // Render UI checks: manual video quality selector is removed; Peer keeps Sync button.
   const ytRoom = {
     id: ROOM_ID, mode: 'together', room_id: 7, host_id: 1, state: 'joined',
     waiting: false, held: false, needs_ready: false, control_version: 1, revision: 2,
@@ -279,8 +279,7 @@ test('Vibe Together shows quality control for admin, manual Sync button for list
   mod.useChatStore.setState({ chatUser: { id: 1 }, activeRoomId: 7, featureFlags: { music_listen: true, music_chat_listen: true, music_youtube: true } })
   mod.useSocial.setState({ room: ytRoom, connection: 'In sync' })
   const adminOpts = renderComponent(mod.TogetherOptions, { room: ytRoom, uid: 1, busy: false })
-  assert.match(adminOpts, /Video quality/)
-  assert.match(adminOpts, /Controls room quality/)
+  assert.doesNotMatch(adminOpts, /Video quality/)
   assert.doesNotMatch(adminOpts, /Sync now/)
 
   mod.useChatStore.setState({ chatUser: { id: 2 } })
@@ -288,7 +287,7 @@ test('Vibe Together shows quality control for admin, manual Sync button for list
   assert.match(peerBar, /aria-label="Sync with admin"/)
   const peerOpts = renderComponent(mod.TogetherOptions, { room: ytRoom, uid: 2, busy: false })
   assert.match(peerOpts, /Sync now/)
-  assert.match(peerOpts, /Admin set 360p/)
+  assert.doesNotMatch(peerOpts, /Video quality/)
 
   // Event-driven sync: once playing, periodic sync polls MUST NOT auto-seek or change playback rate.
   let seekCalls = 0

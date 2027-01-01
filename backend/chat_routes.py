@@ -2146,6 +2146,19 @@ def validate_chat_date_of_birth(raw_dob, today=None):
     return dob.isoformat(), age, None
 
 
+def _submitted_chat_dob(data, *, current=None):
+    """Legacy clients can omit DOB. Validate any supplied date before writing."""
+    if 'date_of_birth' not in data:
+        return None, None
+    dob, age, error = validate_chat_date_of_birth(data['date_of_birth'])
+    if error:
+        return None, error
+    # Older profile forms also send the unchanged DOB when editing other fields.
+    if dob != current and age < 18 and data.get('parental_permission') is not True:
+        return None, "Users aged 13–17 need permission and supervision from a parent or guardian."
+    return dob, None
+
+
 def normalize_chat_phone(raw_phone):
     """Normalize a phone string to a canonical 10-digit mobile number, or ''."""
     digits = re.sub(r'\D', '', str(raw_phone or ''))
@@ -2161,7 +2174,7 @@ def normalize_chat_phone(raw_phone):
 
 
 @chat_email.conflict_response
-def create_chat_identity(full_name='', username='', phone='', email='', password=None):
+def create_chat_identity(full_name='', username='', phone='', email='', password=None, *, date_of_birth=None):
     """Validate + create a NEW CHAT identity. Returns the chat user dict, or an
     (error_response, status) tuple on validation failure.
 
@@ -2212,8 +2225,8 @@ def create_chat_identity(full_name='', username='', phone='', email='', password
             return error_response(chat_email.CONFLICT, 409)
 
         cursor.execute(
-            "INSERT INTO chat_users (email, phone, name, username, password_hash, role) VALUES (?, ?, ?, ?, ?, 'customer')",
-            (email or None, cleaned_phone or None, full_name, clean_username, pw_hash)
+            "INSERT INTO chat_users (email, phone, name, username, password_hash, date_of_birth, role) VALUES (?, ?, ?, ?, ?, ?, 'customer')",
+            (email or None, cleaned_phone or None, full_name, clean_username, pw_hash, date_of_birth)
         )
         conn.commit()
         cursor.execute("SELECT id, google_sub, email, phone, name, username, gender, date_of_birth, profile_image, role, is_active FROM chat_users WHERE id = ?", (cursor.lastrowid,))
@@ -2351,7 +2364,8 @@ def chat_auth_refresh():
     try:
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT id, google_sub, email, phone, name, username, profile_image, role, is_active, min_token_iat,
+            """SELECT id, google_sub, email, phone, name, username, profile_image, gender, date_of_birth, bio,
+                      role, is_active, min_token_iat,
                       CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
                FROM chat_users WHERE id = ?""",
             (user_id,)
@@ -2438,6 +2452,7 @@ def chat_auth_refresh():
             )
 
         user_data = dict(user_row)
+        user_data.pop('min_token_iat', None)
         new_token, new_refresh = issue_chat_token(
             user_data['id'],
             user_data['email'],
@@ -3371,12 +3386,16 @@ def chat_login_mobile():
     email = chat_email.clean_address(data.get('email'))
     password = data.get('password')
 
+    date_of_birth, dob_err = _submitted_chat_dob(data)
+    if dob_err:
+        return error_response(dob_err, 400)
     chat_user = create_chat_identity(
         full_name=full_name,
         username=raw_username,
         phone=phone,
         email=email,
         password=password,
+        date_of_birth=date_of_birth,
     )
     if isinstance(chat_user, tuple):  # (error_response, status)
         return chat_user
@@ -3471,7 +3490,6 @@ def chat_auth_register():
     password = data.get('password') or ''
     email = chat_email.clean_address(data.get('email'))
     gender = (data.get('gender') or '').strip().lower()
-    raw_dob = (data.get('date_of_birth') or '').strip()
 
     if not full_name or len(full_name) < 2:
         return error_response("Please enter your full name (at least 2 characters).", 400)
@@ -3499,13 +3517,9 @@ def chat_auth_register():
     if gender and gender not in CHAT_GENDERS:
         return error_response("Please select a valid gender.", 400)
 
-    date_of_birth = None
-    if raw_dob:
-        date_of_birth, dob_age, dob_err = validate_chat_date_of_birth(raw_dob)
-        if dob_err:
-            return error_response(dob_err, 400)
-        if dob_age is not None and dob_age < 18 and 'parental_permission' in data and not data.get('parental_permission'):
-            return error_response("Users aged 13–17 need permission and supervision from a parent or guardian.", 400)
+    date_of_birth, dob_err = _submitted_chat_dob(data)
+    if dob_err:
+        return error_response(dob_err, 400)
 
     conn = get_db()
     try:
@@ -3632,7 +3646,6 @@ def chat_google_complete_signup():
     raw_username = (data.get('username') or '').strip()
     phone = (data.get('phone') or '').strip()
     gender = (data.get('gender') or '').strip().lower()
-    raw_dob = (data.get('date_of_birth') or '').strip()
     password = data.get('password') or ''
 
     if not full_name or len(full_name) < 2:
@@ -3642,13 +3655,9 @@ def chat_google_complete_signup():
         return error_response(u_err, 400)
     if gender not in CHAT_GENDERS:
         return error_response("Please select your gender.", 400)
-    date_of_birth = None
-    if raw_dob:
-        date_of_birth, dob_age, dob_err = validate_chat_date_of_birth(raw_dob)
-        if dob_err:
-            return error_response(dob_err, 400)
-        if dob_age is not None and dob_age < 18 and 'parental_permission' in data and not data.get('parental_permission'):
-            return error_response("Users aged 13–17 need permission and supervision from a parent or guardian.", 400)
+    date_of_birth, dob_err = _submitted_chat_dob(data)
+    if dob_err:
+        return error_response(dob_err, 400)
     pw_policy_err = chat_password_policy_error(password)
     if pw_policy_err:
         return error_response(pw_policy_err, 400)
@@ -7937,6 +7946,9 @@ def chat_user_profile():
 
         # PUT: Update profile fields
         data = json_dict_body(request)
+        for field in ('name', 'username', 'bio', 'gender', 'profile_image'):
+            if data.get(field) is not None and not isinstance(data[field], str):
+                return error_response(f"Invalid {field.replace('_', ' ')}.", 400)
         name = (data.get('name') or '').strip()
         raw_username = data.get('username')
         bio = (data.get('bio') or '').strip()
@@ -7950,6 +7962,8 @@ def chat_user_profile():
         current_user = dict(current_user)
 
         # 1. Validate & sanitize Name
+        if 'name' in data and not name:
+            return error_response("Please enter a display name.", 400)
         if name:
             if len(name) > 80:
                 name = name[:80]
@@ -7958,6 +7972,8 @@ def chat_user_profile():
 
         # 2. Validate & sanitize Username if provided
         final_username = current_user.get('username')
+        if 'username' in data and final_username and not (raw_username or '').strip():
+            return error_response("Enter a username to replace your current one.", 400)
         if raw_username is not None and str(raw_username).strip():
             clean_u, u_err = clean_and_validate_chat_username(raw_username)
             if u_err or not clean_u:
@@ -7977,20 +7993,16 @@ def chat_user_profile():
 
         # 4. Gender
         valid_genders = ('male', 'female', 'other', 'prefer_not_to_say')
+        if gender and gender not in valid_genders:
+            return error_response("Please select a valid gender.", 400)
         if gender not in valid_genders:
             gender = current_user.get('gender')
 
         # 4b. Date of Birth (private to owner; enforces 13+ policy whenever updated)
-        date_of_birth = current_user.get('date_of_birth')
-        has_dob_update = False
-        if 'date_of_birth' in data:
-            raw_dob = str(data.get('date_of_birth') or '').strip()
-            if raw_dob:
-                validated_dob, _dob_age, dob_err = validate_chat_date_of_birth(raw_dob)
-                if dob_err:
-                    return error_response(dob_err, 400)
-                date_of_birth = validated_dob
-                has_dob_update = True
+        date_of_birth, dob_err = _submitted_chat_dob(data, current=current_user.get('date_of_birth'))
+        print(f"[DOB Backend Debug] date_of_birth={date_of_birth!r}, current={current_user.get('date_of_birth')!r}, in_data={'date_of_birth' in data}")
+        if dob_err:
+            return error_response(dob_err, 400)
 
         # 5. Profile Image
         if 'profile_image' in data:
@@ -8013,8 +8025,9 @@ def chat_user_profile():
         validated = {'name': name, 'username': final_username, 'bio': bio,
                      'gender': gender, 'profile_image': profile_image}
         updates = {column: value for column, value in validated.items() if column in data}
-        if has_dob_update:
+        if date_of_birth and date_of_birth != current_user.get('date_of_birth'):
             updates['date_of_birth'] = date_of_birth
+        print(f"[DOB Backend Update] updates={updates}, date_of_birth={date_of_birth!r}")
         if updates:
             assignments = ', '.join(f"{column} = ?" for column in updates)
             cursor.execute(f"UPDATE chat_users SET {assignments} WHERE id = ?",

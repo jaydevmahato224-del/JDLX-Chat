@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
 import { MONTH_OPTIONS, formatDobIso, parseDobParts } from '../utils/birthdayWish'
+import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 
 /**
  * Clean, cross-platform Day / Month / Year date-of-birth selector.
@@ -13,10 +14,11 @@ export default function DateOfBirthFields({
   value = '',
   onChange,
   onPartsStateChange = null,
+  initialParts = null,
   isLight = false,
   compact = false,
 }) {
-  const [parts, setParts] = useState(() => parseDobParts(value))
+  const [parts, setParts] = useState(() => initialParts || parseDobParts(value))
   const [monthOpen, setMonthOpen] = useState(false)
   const containerRef = useRef(null)
   const triggerRef = useRef(null)
@@ -27,9 +29,8 @@ export default function DateOfBirthFields({
     const incoming = parseDobParts(value)
     if (!value) return
     setParts((prev) => {
-      if (prev.year === incoming.year && prev.month === incoming.month && prev.day === incoming.day) {
-        return prev
-      }
+      // Don't replace a typed "1" with "01" before the user can type "15".
+      if (formatDobIso(prev.year, prev.month, prev.day) === value) return prev
       return incoming
     })
   }, [value])
@@ -42,18 +43,26 @@ export default function DateOfBirthFields({
         setMonthOpen(false)
       }
     }
+    const closeTray = () => {
+      setMonthOpen(false)
+      triggerRef.current?.focus()
+      return true
+    }
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
+        e.preventDefault()
         e.stopPropagation()
-        setMonthOpen(false)
-        triggerRef.current?.focus()
+        closeTray()
       }
     }
+    const unregisterBack = registerNativeBackHandler(closeTray)
     document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
+    // Handle Escape before the containing profile dialog's capture listener.
+    window.addEventListener('keydown', onKeyDown, true)
     return () => {
+      unregisterBack()
       document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keydown', onKeyDown, true)
     }
   }, [monthOpen])
 
@@ -73,7 +82,7 @@ export default function DateOfBirthFields({
     setParts(nextParts)
     const complete = Boolean(nextParts.day && nextParts.month && nextParts.year.length === 4)
     const iso = formatDobIso(nextParts.year, nextParts.month, nextParts.day)
-    onChange?.(iso)
+    onChange?.(iso, nextParts)
     onPartsStateChange?.({ complete, invalidCalendar: complete && !iso })
   }
 
@@ -115,7 +124,7 @@ export default function DateOfBirthFields({
 
   return (
     <div ref={containerRef} className="space-y-2">
-      <div className="grid grid-cols-[68px_minmax(0,1fr)_88px] gap-2 sm:grid-cols-[76px_minmax(0,1fr)_98px]">
+      <div className="@container grid grid-cols-[minmax(0,0.75fr)_minmax(0,1.45fr)_minmax(0,1fr)] gap-2">
         <div>
           <label htmlFor={`${idPrefix}-day`} className={labelCls}>
             Day
@@ -153,7 +162,7 @@ export default function DateOfBirthFields({
             aria-label="Birth month"
             onClick={() => setMonthOpen((prev) => !prev)}
             className={`ui-input flex w-full cursor-pointer items-center justify-between gap-2 text-left font-semibold transition-all active:scale-[0.99] ${
-              compact ? 'min-h-[42px] px-2.5 text-xs sm:text-sm' : 'min-h-[50px] px-3.5 text-[15px]'
+              compact ? 'min-h-[42px] px-2 text-xs sm:text-sm' : 'min-h-[50px] px-2 text-[15px]'
             } ${
               monthOpen
                 ? isLight
@@ -167,7 +176,14 @@ export default function DateOfBirthFields({
                 ? isLight ? 'text-slate-900' : 'text-white'
                 : isLight ? 'font-normal text-slate-400' : 'font-normal text-zinc-500'
             }`}>
-              {selectedMonth ? (compact ? selectedMonth.short : selectedMonth.label) : 'Month'}
+              {selectedMonth ? (
+                compact ? selectedMonth.short : (
+                  <>
+                    <span className="@[330px]:hidden">{selectedMonth.short}</span>
+                    <span className="hidden @[330px]:inline">{selectedMonth.label}</span>
+                  </>
+                )
+              ) : 'Month'}
             </span>
             <ChevronDown
               className={`h-4 w-4 shrink-0 transition-transform duration-200 ${

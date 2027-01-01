@@ -309,6 +309,54 @@ export function authFailureMessage(error, fallback) {
   return error?.message || fallback
 }
 
+export function describeSendFailure(err, { isTimeout = false, isOffline = false } = {}) {
+  const status = Number(err?.httpStatus || err?.status || 0)
+  if (isOffline) {
+    return {
+      bubble: 'No internet connection. Tap Retry once you’re back online.',
+      toast: 'No internet connection. Check your network and tap Retry to send.',
+    }
+  }
+  if (isTimeout || err?.isTimeout || err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+    return {
+      bubble: 'Internet looks slow right now, so this message wasn’t sent. Tap Retry.',
+      toast: 'Your internet seems slow — message couldn’t be sent. Tap Retry when your connection improves.',
+    }
+  }
+  if (!status && isTransientFetchFailure(err)) {
+    return {
+      bubble: 'Connection dropped or internet is slow. Tap Retry to send.',
+      toast: 'Couldn’t reach the server — your internet may be slow or disconnected. Tap Retry.',
+    }
+  }
+  if (status === 408 || status === 429 || status === 502 || status === 503 || status === 504) {
+    return {
+      bubble: 'Server is busy right now. Please tap Retry in a moment.',
+      toast: SERVER_BUSY_ERROR_MESSAGE,
+    }
+  }
+  if (status === 401) {
+    return {
+      bubble: 'Your session expired. Sign in again and tap Retry.',
+      toast: 'Your session expired. Please sign in again and retry.',
+    }
+  }
+  const raw = typeof err?.message === 'string' ? err.message.trim() : ''
+  if (raw && !/failed to fetch|networkerror|load failed|network request failed|send failed \(http/i.test(raw)) {
+    return { bubble: raw, toast: raw }
+  }
+  if (status >= 500) {
+    return {
+      bubble: 'Something went wrong on our side. Tap Retry to send again.',
+      toast: SERVER_BUSY_ERROR_MESSAGE,
+    }
+  }
+  return {
+    bubble: 'Message couldn’t be sent. Tap Retry to try again.',
+    toast: 'Message couldn’t be sent. Please check your connection and tap Retry.',
+  }
+}
+
 export function extractAuthErrorMessage(res, json, fallbackError = 'Request failed') {
   const serverMsg = typeof json?.message === 'string' ? json.message.trim() : ''
   if (res && res.status >= 500) {

@@ -589,3 +589,19 @@ test('YouTube popup player is recognized as an obstacle and perchable card acros
   assert.ok(typing && typing.x + 56 <= frameRect.left)
   assert.ok(Array.isArray(BUDDY_REACTIONS.yt_popup_perch) && BUDDY_REACTIONS.yt_popup_perch.length > 0)
 })
+
+test('hidden_chats_access targets the All pill and seats Buddy cleanly underneath it', () => {
+  assert.equal(BUDDY_HINT_TARGETS.hidden_chats_access[0].feature, 'all_chats_pill')
+  assert.equal(BUDDY_HINT_TARGETS.hidden_chats_access[0].preferSide, 'below')
+  const allPillRect = { left: 12, top: 112, right: 88, bottom: 144, width: 76, height: 32 }
+  const seat = computeSurfacePerchSeat(allPillRect, {
+    kind: 'control',
+    feature: 'all_chats_pill',
+    viewport: { left: 0, top: 0, w: 390, h: 844 },
+    spriteSize: 46,
+    preferSide: 'below',
+  })
+  assert.equal(seat?.anchorMode, 'below')
+  assert.ok(seat.y >= allPillRect.bottom + 4, 'Buddy must sit below the filter pills so none are covered')
+  assert.equal(seat.facing, 'right')
+})

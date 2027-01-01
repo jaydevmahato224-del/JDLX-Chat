@@ -13,7 +13,6 @@ import {
   wakeFromStun,
 } from '../buddy/buddyPhysics'
 import {
-  calculateAgeFromDob,
   createBalloonSet,
   createCandleSmoke,
   createConfettiBurst,
@@ -24,11 +23,15 @@ import {
   stepBalloons,
   stepBirthdayParticles,
 } from '../utils/birthdayWish'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { triggerHaptic } from '../utils/haptics'
 import './birthdayWish.css'
 
 const BUDDY_SIZE = 74
+// Match the landscape layout in birthdayWish.css.
+const sideLayout = (w, h) => w >= 510 && h <= 480
+const buddyRestX = (w, h) => sideLayout(w, h) ? w - 132 : Math.max(12, Math.round(w / 2 - 166))
 
 function PartyHat() {
   return (
@@ -132,7 +135,6 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
 
   const canvasRef = useRef(null)
   const fxCanvasRef = useRef(null)
-  const stageRef = useRef(null)
   const buddyActorRef = useRef(null)
   const buddySquashRef = useRef(null)
   const speechRef = useRef(null)
@@ -162,43 +164,52 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
     return () => mq.removeEventListener?.('change', onChange)
   }, [])
 
-  const openWish = useCallback((forceReplay = false) => {
-    if (!user?.id || !user?.date_of_birth) return
-    const today = new Date()
-    if (forceReplay) {
-      const age = calculateAgeFromDob(user.date_of_birth, today)
-      const firstName = String(user?.name || '').trim().split(/\s+/)[0] || ''
-      setCandlesLit(true)
-      setBuddyState('celebrate')
-      setBuddyExpression('excited')
-      setWishSession({
-        year: today.getFullYear(),
-        age,
-        firstName: firstName.length > 18 ? firstName.slice(0, 18) : firstName,
-        isLeapDayFallback: false,
-      })
-      return
-    }
-    const check = shouldShowBirthdayWish({
-      user,
-      today,
-      storage: typeof localStorage !== 'undefined' ? localStorage : null,
-    })
+  const userId = user?.id
+  const dob = user?.date_of_birth
+  const name = user?.name
+  const openWish = useCallback((replay = false) => {
+    if (suppressed || wishSession) return
+    const check = shouldShowBirthdayWish({ user: { id: userId, date_of_birth: dob, name }, replay })
     if (!check.show) return
     setCandlesLit(true)
     setBuddyState('celebrate')
     setBuddyExpression('excited')
     setWishSession(check)
-  }, [user])
+  }, [suppressed, wishSession, userId, dob, name])
 
-  // Auto-open once per birthday year when signed-in user enters the app.
+  // Wait for setup, recovery or another dialog to finish. Only explicit
+  // replay from the saved birthday in Profile may open over that dialog.
   useEffect(() => {
-    if (suppressed || !user?.id || !user?.date_of_birth) return undefined
-    const timer = setTimeout(() => openWish(false), 650)
-    return () => clearTimeout(timer)
-  }, [suppressed, user?.id, user?.date_of_birth, openWish])
+    if (suppressed || !dob) {
+      setWishSession(null)
+      return undefined
+    }
+    if (wishSession) return undefined
+    let timer
+    const tryOpen = () => {
+      clearTimeout(timer)
+      if (document.hidden) return
+      if (!shouldShowBirthdayWish({ user: { id: userId, date_of_birth: dob } }).show) {
+        // A persistent chat session can span midnight without a reload.
+        const nextDay = new Date()
+        nextDay.setHours(24, 0, 1, 0)
+        timer = setTimeout(tryOpen, nextDay.getTime() - Date.now())
+        return
+      }
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+        timer = setTimeout(tryOpen, 1000)
+        return
+      }
+      openWish()
+    }
+    timer = setTimeout(tryOpen, 650)
+    document.addEventListener('visibilitychange', tryOpen)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', tryOpen)
+    }
+  }, [suppressed, userId, dob, openWish, wishSession])
 
-  // Allow replay from Profile → Date of Birth on the user's birthday.
   useEffect(() => {
     const onReplay = () => openWish(true)
     window.addEventListener('jdlx:replay-birthday-wish', onReplay)
@@ -206,30 +217,17 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
   }, [openWish])
 
   const dismiss = useCallback(() => {
-    if (wishSession?.year && user?.id) {
-      markBirthdayWished(
-        user.id,
-        wishSession.year,
-        typeof localStorage !== 'undefined' ? localStorage : null
-      )
-    }
+    if (wishSession?.year) markBirthdayWished(userId, wishSession.year)
     setWishSession(null)
-  }, [wishSession, user?.id])
+  }, [wishSession, userId])
 
+  const stageRef = useDialogA11y(Boolean(wishSession), dismiss)
   useEffect(() => {
     if (!wishSession) return undefined
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') dismiss()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    const unregisterBack = registerNativeBackHandler(() => {
+    return registerNativeBackHandler(() => {
       dismiss()
       return true
     })
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      unregisterBack()
-    }
   }, [wishSession, dismiss])
 
   const say = useCallback((text, state = null, expr = null) => {
@@ -296,16 +294,41 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
       squash.style.transform = `rotate(${rot.toFixed(2)}deg) scale(${body.scaleX.toFixed(3)}, ${body.scaleY.toFixed(3)})`
     }
     if (speech) {
-      const maxW = Math.min(248, w - 32)
+      const rightSpace = w - body.x - BUDDY_SIZE - 24
+      const leftSpace = body.x - 24
+      const beside = !sideLayout(w, h) && body.y >= h - 120 && Math.max(rightSpace, leftSpace) >= 180
+      const maxW = sideLayout(w, h) ? 158 : Math.min(248, beside ? Math.max(rightSpace, leftSpace) : w - 32)
       speech.style.maxWidth = `${maxW}px`
       const halfW = (speech.offsetWidth || maxW) / 2
       const sh = speech.offsetHeight || 52
-      const cx = Math.max(halfW + 14, Math.min(w - halfW - 14, body.x + BUDDY_SIZE / 2))
-      const top = body.y >= sh + 26 ? body.y - sh - 10 : body.y + BUDDY_SIZE + 14
+      const cx = beside
+        ? (rightSpace > leftSpace ? body.x + BUDDY_SIZE + 10 + halfW : body.x - 10 - halfW)
+        : Math.max(halfW + 14, Math.min(w - halfW - 14, body.x + BUDDY_SIZE / 2))
+      const top = beside
+        ? body.y + (BUDDY_SIZE - sh) / 2
+        : (body.y >= sh + 40 ? body.y - sh - 26 : body.y + BUDDY_SIZE + 14)
       speech.style.left = `${Math.round(cx)}px`
       speech.style.top = `${Math.round(Math.max(14, Math.min(h - sh - 14, top)))}px`
     }
   }, [])
+
+  // With motion off there is no frame loop to position a newly mounted
+  // speech bubble or adapt its width when the device rotates.
+  useEffect(() => {
+    if (!wishSession || motionEnabled) return undefined
+    const placeBuddy = () => {
+      const body = bodyRef.current
+      if (!body) return
+      const { innerWidth: w, innerHeight: h } = window
+      sizeRef.current = { w, h }
+      body.x = buddyRestX(w, h)
+      body.y = Math.max(16, h - BUDDY_SIZE - 26)
+      applyBuddyDom()
+    }
+    placeBuddy()
+    window.addEventListener('resize', placeBuddy)
+    return () => window.removeEventListener('resize', placeBuddy)
+  }, [wishSession, motionEnabled, lineTick, applyBuddyDom])
 
   // Main real-physics loop: Canvas confetti + balloons + smoke AND Buddy rigid body!
   useEffect(() => {
@@ -315,7 +338,7 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
     sizeRef.current = { w, h }
 
     const floorY = Math.max(120, h - BUDDY_SIZE - 26)
-    const startX = Math.max(16, Math.round(w / 2 - BUDDY_SIZE / 2))
+    const startX = buddyRestX(w, h)
     const body = createBuddyBody({ x: startX, y: h + 16, floorY })
     body.facing = 'right'
     bodyRef.current = body
@@ -361,6 +384,10 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
       if (bodyRef.current) {
         const nf = Math.max(80, nh - BUDDY_SIZE - 26)
         bodyRef.current.floorY = nf
+        if (bodyRef.current.onGround && !bodyRef.current.dragging) {
+          bodyRef.current.x = buddyRestX(nw, nh)
+          bodyRef.current.y = nf
+        }
         if (bodyRef.current.y > nf) bodyRef.current.y = nf
         if (bodyRef.current.x > nw - BUDDY_SIZE - 8) bodyRef.current.x = Math.max(8, nw - BUDDY_SIZE - 8)
       }
@@ -413,6 +440,8 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
       // Step physics for Buddy rigid body
       const bBody = bodyRef.current
       if (bBody) {
+        const facing = bBody.facing
+        const speed = Math.hypot(bBody.vx, bBody.vy)
         const events = stepBuddyPhysics(bBody, dt, {
           minX: 8,
           maxX: Math.max(12, cw - BUDDY_SIZE - 8),
@@ -421,10 +450,10 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
           allowHorizontalBounce: true,
           speedScale: 1,
         })
-        if (bBody.facing !== buddyFacing) setBuddyFacing(bBody.facing)
+        if (bBody.facing !== facing) setBuddyFacing(bBody.facing)
         for (const ev of events) {
-          if (ev.type === 'bounce_wall' || ev.type === 'bounce_ceiling' || ev.type === 'land') {
-            if ((ev.speed || 0) > 190) {
+          if (ev === 'wall_bounce' || ev === 'ceiling_bonk' || ev === 'land') {
+            if (speed > 190) {
               particlesRef.current.push(...createSparkleBurst({
                 originX: bBody.x + BUDDY_SIZE / 2,
                 originY: bBody.y + BUDDY_SIZE / 2,
@@ -432,11 +461,11 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
               }))
             }
           }
-          if (ev.type === 'hit_dizzy' || ev.type === 'hit_ko') {
+          if (ev === 'impact_dizzy' || ev === 'impact_ko') {
             setBuddyState('dizzy')
             setBuddyExpression('dizzy')
             say('Whoa! Too much birthday spin!', 'dizzy', 'dizzy')
-          } else if (ev.type === 'stun_recovered') {
+          } else if (ev === 'stun_recover') {
             setBuddyState('celebrate')
             setBuddyExpression('laugh')
             say('Phew! Still ready to party!', 'laugh', 'laugh')
@@ -491,8 +520,7 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
       rafRef.current = null
       window.removeEventListener('resize', resize)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wishSession, copy, motionEnabled, isLight])
+  }, [wishSession, copy, motionEnabled, isLight, applyBuddyDom, fireConfettiCannons, say])
 
   const handleStageClick = (e) => {
     if (!motionEnabled) return
@@ -535,7 +563,7 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
       }
       fireConfettiCannons(1.45)
       if (bodyRef.current && motionEnabled) {
-        launchJumpTo(bodyRef.current, Math.max(16, w / 2 - BUDDY_SIZE / 2), Math.max(24, h * 0.14), {
+        launchJumpTo(bodyRef.current, buddyRestX(w, h), Math.max(24, h * 0.14), {
           arcHeight: 82,
           floorYAfter: Math.max(40, h - BUDDY_SIZE - 26),
           spin: true,
@@ -638,11 +666,12 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
   return (
     <div
       ref={stageRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={copy.headline}
       onClick={handleStageClick}
-      className={`jdlx-bday-overlay fixed inset-0 z-[9999997] flex flex-col items-center justify-center overflow-hidden px-5 py-[max(1.25rem,env(safe-area-inset-top,0px))] pb-[max(1.5rem,env(safe-area-inset-bottom,0px))] ${
+      className={`jdlx-bday-overlay fixed inset-0 z-[9999997] flex flex-col items-center justify-center overflow-hidden px-4 pt-[calc(4rem+env(safe-area-inset-top,0px))] pb-[max(8rem,env(safe-area-inset-bottom,0px))] ${
         isLight
           ? 'bg-gradient-to-b from-[#fffbeb]/98 via-[#fef9c3]/95 to-[#ffe4e6]/96 text-slate-900'
           : 'bg-gradient-to-b from-[#0b0a12]/98 via-[#12101a]/97 to-[#090a0c]/98 text-white'
@@ -690,7 +719,7 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
       {/* Main Birthday Greeting Card */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`jdlx-bday-card relative z-20 flex w-full max-w-[392px] flex-col items-center rounded-[30px] border px-6 py-7 text-center backdrop-blur-xl ${
+        className={`jdlx-bday-card relative z-20 flex max-h-full w-full max-w-[392px] flex-col items-center overflow-y-auto overscroll-contain rounded-[30px] border px-6 py-7 text-center [overflow-wrap:anywhere] backdrop-blur-xl ${
           isLight
             ? 'border-amber-200/90 bg-white/88 shadow-[0_30px_70px_-20px_rgba(245,158,11,0.34)]'
             : 'border-amber-400/25 bg-[#15141e]/82 shadow-[0_32px_80px_-20px_rgba(0,0,0,0.85)]'
@@ -757,7 +786,7 @@ const BirthdayWishModal = memo(function BirthdayWishModal({
         </div>
 
         <p className={`mt-3 text-[10.5px] font-medium ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-          Tap balloons to pop · Toss Buddy around!
+          {motionEnabled ? 'Tap balloons to pop · Toss Buddy around!' : 'Tap Buddy for another message!'}
         </p>
       </div>
 

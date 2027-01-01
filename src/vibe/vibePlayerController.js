@@ -32,6 +32,10 @@ const YOUTUBE_CONTAINER_WAIT_MS = 2000
 const YOUTUBE_BUFFER_DOWNGRADE_MS = 3500
 const YOUTUBE_BUFFER_WINDOW_MS = 20_000
 const YOUTUBE_DOWNGRADE_COOLDOWN_MS = 10_000
+const FADE_IN_START_MS = 750
+const FADE_IN_RESUME_MS = 550
+const FADE_OUT_PAUSE_MS = 200
+const FADE_ROOM_MS = 400
 const STREAM_PREFS_STORAGE_KEY = 'jdlx_vibe_stream_prefs_v1'
 export const VIBE_PLAYBACK_SPEEDS = Object.freeze([0.75, 1, 1.25, 1.5])
 
@@ -192,6 +196,14 @@ export class VibePlayerController {
     this._activeUrlExpiresAtMs = 0
     this._socialSuspended = false
     this._fadeTimer = null
+    this._ytFadeTimer = null
+    this._targetAudioVolume = 1
+    this._targetYouTubeVolume = 1
+    this._ytVolume = 1
+    this._audioFadeInPending = false
+    this._youtubeFadeInPending = false
+    this._fadingOutToPause = false
+    this._fadeInDurationMs = FADE_IN_START_MS
     this._roomVolume = 1
     this._beforeStatus = null
     this._windowListenersBound = false
@@ -306,7 +318,9 @@ export class VibePlayerController {
           return
         }
         if (this._audio.paused) return
-        if (this._room?.together) this._ramp(this._roomVolume || 1, 400)
+        if (this._room?.together || this._audioFadeInPending) {
+          this._startAudioFadeIn(this._audio)
+        }
         if (this._state.currentTrack) {
           this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
         }
@@ -403,6 +417,7 @@ export class VibePlayerController {
     this._iosFullscreen = iosFullscreen
     const adapter = this._ensureYouTubeAdapter({ keepQuality: true })
     adapter.setMuted(this._youtubeMuted || this._autoMutedForPlay)
+    if (autoplay) this._prepareYouTubeFadeIn(adapter, FADE_IN_RESUME_MS)
     this._emit({
       currentTime: position, status: autoplay ? 'loading' : 'paused',
       reportedQuality: null, availableQualities: [], effectiveQuality: this._effectiveQuality,
@@ -581,6 +596,37 @@ export class VibePlayerController {
     this._streamMuted = next
     this._youtubeMuted = next
     this._autoMutedForPlay = false
+    if (next) {
+      if (this._fadingOutToPause) {
+        this._clearFadeTimers()
+        this._audioFadeInPending = false
+        this._youtubeFadeInPending = false
+        if (this._activeProvider === 'youtube') {
+          try { this._youtube?.pause() } catch { /* ignore */ }
+        } else {
+          try { this._audio?.pause() } catch { /* ignore */ }
+        }
+      } else {
+        this._clearFadeTimers()
+        this._audioFadeInPending = false
+        this._youtubeFadeInPending = false
+      }
+      this._restoreAudioTargetVolume(this._audio)
+      this._restoreYouTubeTargetVolume(this._youtube)
+    } else if (this._state.status === 'playing') {
+      if (this._activeProvider === 'youtube' && this._youtube && (this._youtubeFadeInPending || this._ytVolume === 0)) {
+        this._youtubeFadeInPending = false
+        this._rampYouTube(this._youtube, this._targetYouTubeVolume || 1, FADE_IN_RESUME_MS)
+      } else if (this._activeProvider !== 'youtube' && this._audio && (this._audioFadeInPending || this._audio.volume === 0)) {
+        this._audioFadeInPending = false
+        this._ramp(this._targetAudioVolume || 1, FADE_IN_RESUME_MS)
+      }
+    } else {
+      this._audioFadeInPending = false
+      this._youtubeFadeInPending = false
+      this._restoreAudioTargetVolume(this._audio)
+      this._restoreYouTubeTargetVolume(this._youtube)
+    }
     if (this._audio) {
       try { this._audio.muted = next } catch { /* ignore */ }
     }
@@ -636,9 +682,16 @@ export class VibePlayerController {
   }
 
   unmuteAutoplay() {
+    const wasAutoMuted = this._autoMutedForPlay
     this._autoMutedForPlay = false
     if (this._youtube) {
-      try { this._youtube.setMuted(Boolean(this._youtubeMuted)) } catch { /* ignore */ }
+      if (wasAutoMuted && !this._youtubeMuted) {
+        this._prepareYouTubeFadeIn(this._youtube, FADE_IN_RESUME_MS)
+        try { this._youtube.setMuted(false) } catch { /* ignore */ }
+        this._startYouTubeFadeIn(this._youtube)
+      } else {
+        try { this._youtube.setMuted(Boolean(this._youtubeMuted)) } catch { /* ignore */ }
+      }
     }
     this._emit({ mutedByAutoplay: false })
   }
@@ -681,6 +734,12 @@ export class VibePlayerController {
 
   _destroyYouTubeAdapter() {
     this._clearYouTubeTimers()
+    if (this._ytFadeTimer) {
+      clearInterval(this._ytFadeTimer)
+      this._ytFadeTimer = null
+    }
+    this._youtubeFadeInPending = false
+    this._fadingOutToPause = false
     this._iosFullscreen = false
     const adapter = this._youtube
     this._loadedVideoId = null
@@ -763,6 +822,7 @@ export class VibePlayerController {
         this._youtubeBufferTimer = null
       }
       this._gestureRetryUntil = 0
+      if (this._youtubeFadeInPending) this._startYouTubeFadeIn(adapter)
       const dur = adapter.getDuration()
       this._emit({
         status: 'playing',
@@ -809,6 +869,8 @@ export class VibePlayerController {
         if (!this._youtubeMuted && this._autoMuteRetriedForToken !== this._playToken) {
           this._autoMuteRetriedForToken = this._playToken
           this._autoMutedForPlay = true
+          this._youtubeFadeInPending = false
+          this._restoreYouTubeTargetVolume(adapter)
           try { adapter.setMuted(true) } catch { /* ignore */ }
           this._scheduleYouTubeAutoplayCheck(this._playToken)
           this._emit({ status: 'loading', mutedByAutoplay: true })
@@ -966,6 +1028,47 @@ export class VibePlayerController {
     if (previous) this._emit({ ...previous, status: previous.currentTrack ? 'paused' : 'idle' })
   }
 
+  _clearFadeTimers() {
+    if (this._fadeTimer) {
+      clearInterval(this._fadeTimer)
+      this._fadeTimer = null
+    }
+    if (this._ytFadeTimer) {
+      clearInterval(this._ytFadeTimer)
+      this._ytFadeTimer = null
+    }
+    this._fadingOutToPause = false
+  }
+
+  _captureAudioTargetVolume(audio) {
+    if (
+      !this._fadeTimer &&
+      !this._audioFadeInPending &&
+      !this._fadingOutToPause &&
+      typeof audio?.volume === 'number' &&
+      Number.isFinite(audio.volume) &&
+      audio.volume > 0
+    ) {
+      this._targetAudioVolume = Math.min(1, audio.volume)
+    }
+    return this._targetAudioVolume > 0 ? this._targetAudioVolume : 1
+  }
+
+  _restoreAudioTargetVolume(audio) {
+    if (typeof audio?.volume !== 'number' || !Number.isFinite(audio.volume)) return
+    const target = this._targetAudioVolume > 0 ? this._targetAudioVolume : 1
+    if (audio.volume === target) return
+    try { audio.volume = target } catch { /* hardware volume */ }
+  }
+
+  _restoreYouTubeTargetVolume(adapter) {
+    const target = this._targetYouTubeVolume > 0 ? this._targetYouTubeVolume : 1
+    if (this._ytVolume === target) return
+    this._ytVolume = target
+    if (!adapter || adapter.isDestroyed?.()) return
+    try { adapter.setVolume?.(target) } catch { /* ignore */ }
+  }
+
   // Some mobile engines keep volume under hardware control. Always run the
   // pause callback, even if the media element rejects a volume change.
   _ramp(target, duration, done) {
@@ -988,24 +1091,115 @@ export class VibePlayerController {
     }, 16)
   }
 
+  _rampYouTube(adapter, target, duration, done) {
+    if (this._ytFadeTimer) {
+      clearInterval(this._ytFadeTimer)
+      this._ytFadeTimer = null
+    }
+    if (!adapter || adapter.isDestroyed?.()) return done?.()
+    const from = Number.isFinite(this._ytVolume) ? this._ytVolume : 1
+    if (from === target) return done?.()
+    const started = this._now()
+    this._ytFadeTimer = setInterval(() => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter || adapter.isDestroyed?.()) {
+        clearInterval(this._ytFadeTimer)
+        this._ytFadeTimer = null
+        return
+      }
+      const t = Math.min(1, Math.max(0, (this._now() - started) / duration))
+      const next = from + (target - from) * t * t * (3 - 2 * t)
+      this._ytVolume = next
+      try { adapter.setVolume?.(next) } catch { /* hardware volume */ }
+      if (t >= 1) {
+        clearInterval(this._ytFadeTimer)
+        this._ytFadeTimer = null
+        done?.()
+      }
+    }, 16)
+  }
+
   _prepareRoomAudio(audio) {
     if (!this._room?.together || !audio) return
-    if (this._fadeTimer) {
-      clearInterval(this._fadeTimer)
-      this._fadeTimer = null
-    }
+    this._clearFadeTimers()
     audio.muted = Boolean(this._room.muted)
     try { audio.volume = 0 } catch { /* hardware volume */ }
   }
 
+  _prepareAudioFadeIn(audio, durationMs = FADE_IN_START_MS) {
+    if (!audio) return
+    if (this._room?.together) {
+      this._prepareRoomAudio(audio)
+      return
+    }
+    this._captureAudioTargetVolume(audio)
+    this._clearFadeTimers()
+    if (this._streamMuted || typeof audio.volume !== 'number' || !Number.isFinite(audio.volume)) {
+      this._audioFadeInPending = false
+      return
+    }
+    this._audioFadeInPending = true
+    this._fadeInDurationMs = durationMs
+    try { audio.volume = 0 } catch { /* hardware volume */ }
+  }
+
+  _startAudioFadeIn(audio) {
+    if (!audio) return
+    if (this._room?.together) {
+      this._ramp(this._roomVolume || 1, FADE_ROOM_MS)
+      return
+    }
+    if (!this._audioFadeInPending || this._streamMuted || this._fadingOutToPause) return
+    this._audioFadeInPending = false
+    this._ramp(this._targetAudioVolume || 1, this._fadeInDurationMs || FADE_IN_START_MS)
+  }
+
+  _prepareYouTubeFadeIn(adapter, durationMs = FADE_IN_START_MS) {
+    if (this._ytFadeTimer) {
+      clearInterval(this._ytFadeTimer)
+      this._ytFadeTimer = null
+    }
+    this._fadingOutToPause = false
+    if (!adapter || this._youtubeMuted || this._autoMutedForPlay) {
+      this._youtubeFadeInPending = false
+      this._restoreYouTubeTargetVolume(adapter)
+      return
+    }
+    this._youtubeFadeInPending = true
+    this._fadeInDurationMs = durationMs
+    this._ytVolume = 0
+    try { adapter.setVolume?.(0) } catch { /* hardware volume */ }
+  }
+
+  _startYouTubeFadeIn(adapter) {
+    if (!adapter || !this._youtubeFadeInPending || this._youtubeMuted || this._autoMutedForPlay || this._fadingOutToPause) return
+    this._youtubeFadeInPending = false
+    this._rampYouTube(adapter, this._targetYouTubeVolume || 1, this._fadeInDurationMs || FADE_IN_START_MS)
+  }
+
   muteRoom(value) {
     if (!this._room?.together) return
-    this._room.muted = Boolean(value)
-    this._youtubeMuted = Boolean(value)
+    const next = Boolean(value)
+    this._room.muted = next
+    this._youtubeMuted = next
     this._autoMutedForPlay = false
-    if (this._audio) this._audio.muted = Boolean(value)
-    if (this._youtube) this._youtube.setMuted(Boolean(value))
-    this._emit({ streamMuted: Boolean(value), mutedByAutoplay: false })
+    if (next) {
+      this._audioFadeInPending = false
+      this._youtubeFadeInPending = false
+      this._clearFadeTimers()
+      this._restoreAudioTargetVolume(this._audio)
+      this._restoreYouTubeTargetVolume(this._youtube)
+    } else if (this._state.status === 'playing') {
+      if (this._activeProvider === 'youtube' && this._youtube && (this._youtubeFadeInPending || this._ytVolume === 0)) {
+        this._youtubeFadeInPending = false
+        this._rampYouTube(this._youtube, this._targetYouTubeVolume || 1, FADE_IN_RESUME_MS)
+      } else if (this._activeProvider !== 'youtube' && this._audio && (this._audioFadeInPending || this._audio.volume === 0)) {
+        this._audioFadeInPending = false
+        this._ramp(this._roomVolume || 1, FADE_ROOM_MS)
+      }
+    }
+    if (this._audio) this._audio.muted = next
+    if (this._youtube) this._youtube.setMuted(next)
+    this._emit({ streamMuted: next, mutedByAutoplay: false })
   }
 
   _clearRoomAudio() {
@@ -1102,13 +1296,18 @@ export class VibePlayerController {
 
   _handleOffline() {
     // A signed URL or audio.play() can resolve after the network comes back.
+    this._clearFadeTimers()
+    this._audioFadeInPending = false
+    this._youtubeFadeInPending = false
     this._playToken += 1
     this._inFlightStream.clear()
     this._gestureRetryUntil = 0
     this._clearYouTubeTimers()
     this.setRate()
     try { this._audio?.pause() } catch { /* unsupported */ }
+    this._restoreAudioTargetVolume(this._audio)
     try { this._youtube?.pause() } catch { /* unsupported */ }
+    this._restoreYouTubeTargetVolume(this._youtube)
     this._emit({
       offline: true,
       isRefreshingUrl: false,
@@ -1178,6 +1377,8 @@ export class VibePlayerController {
     const track = this._state.currentTrack
     if (!track) return
     if (this._state.status === 'paused') {
+      this._clearFadeTimers()
+      this._audioFadeInPending = false
       this._audioAttached = false
       this._activeUrlExpiresAtMs = 0
       this._streamCache.delete(this._streamKey(track.id))
@@ -1241,7 +1442,7 @@ export class VibePlayerController {
       /* ignore */
     }
     this._syncMediaSession(track)
-    this._prepareRoomAudio(audio)
+    this._prepareAudioFadeIn(audio, FADE_IN_START_MS)
     if (!this._room?.together) {
       try { audio.muted = Boolean(this._streamMuted) } catch { /* ignore */ }
     }
@@ -1279,10 +1480,10 @@ export class VibePlayerController {
         return
       }
       this._gestureRetryUntil = 0
-      // Guarantee Vibe Together volume ramps up even if a WebView resolved
-      // play() without emitting a fresh `playing` event after _prepareRoomAudio.
-      if (this._room?.together && !audio.paused && !this._fadeTimer && audio.volume === 0) {
-        this._ramp(this._roomVolume || 1, 400)
+      // Guarantee playback volume ramps up even if a WebView resolved
+      // play() without emitting a fresh `playing` event after fade prep.
+      if (!audio.paused && !this._fadeTimer && (this._room?.together ? audio.volume === 0 : this._audioFadeInPending)) {
+        this._startAudioFadeIn(audio)
       }
       this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
     } catch (err) {
@@ -1358,11 +1559,18 @@ export class VibePlayerController {
 
     // The shared media elements still belong to the previous selection
     // until the new stream is authorized. Ignore any events in this gap.
+    const targetIsYouTube = isYouTubeTrack(track)
+    this._clearFadeTimers()
+    this._audioFadeInPending = false
+    this._youtubeFadeInPending = false
+    if (this._audio && !targetIsYouTube) {
+      try { this._audio.pause() } catch { /* ignore */ }
+      this._restoreAudioTargetVolume(this._audio)
+    }
     this._audioAttached = false
     this._loadedVideoId = null
     this._pendingSeekSeconds = null
     this._clearYouTubeTimers()
-    const targetIsYouTube = isYouTubeTrack(track)
     if (targetIsYouTube || startPaused) this._releaseAudioMediaSession()
     if (this._youtube) {
       // Keep the selected presentation for subsequent solo videos. Shared
@@ -1409,12 +1617,11 @@ export class VibePlayerController {
 
     // Never allow simultaneous B2 and YouTube audio playback.
     if (targetIsYouTube) {
-      if (this._fadeTimer) {
-        clearInterval(this._fadeTimer)
-        this._fadeTimer = null
-      }
+      this._clearFadeTimers()
+      this._audioFadeInPending = false
       if (this._audio) {
         try { this._audio.pause() } catch { /* ignore */ }
+        this._restoreAudioTargetVolume(this._audio)
       }
     }
 
@@ -1465,6 +1672,7 @@ export class VibePlayerController {
         this._autoDowngraded = this._videoQuality === 'auto' && initQuality !== 'auto'
         try { adapter.setPlaybackQuality?.(initQuality) } catch { /* ignore */ }
         try { adapter.setMuted(Boolean(this._youtubeMuted)) } catch { /* ignore */ }
+        this._prepareYouTubeFadeIn(adapter, FADE_IN_START_MS)
         this._emit({
           duration: dur,
           currentTime: startSeconds,
@@ -1514,19 +1722,64 @@ export class VibePlayerController {
     }
   }
 
-  pause() {
-    if (this._fadeTimer) {
-      clearInterval(this._fadeTimer)
-      this._fadeTimer = null
+  pause({ fade = false } = {}) {
+    const shouldFade =
+      Boolean(fade) &&
+      !this._room &&
+      !this._state.offline &&
+      !this._socialSuspended &&
+      this._state.status === 'playing'
+
+    if (shouldFade) {
+      if (this._activeProvider === 'youtube') {
+        const adapter = this._youtube
+        if (!this._youtubeMuted && !this._autoMutedForPlay && adapter?.isReady?.() && this._ytVolume > 0) {
+          this._youtubeFadeInPending = false
+          this._clearYouTubeTimers()
+          this._gestureRetryUntil = 0
+          this._playToken += 1
+          this._fadingOutToPause = true
+          this._emit({ status: 'paused', isRefreshingUrl: false })
+          this._rampYouTube(adapter, 0, FADE_OUT_PAUSE_MS, () => {
+            this._fadingOutToPause = false
+            try { adapter.pause() } catch { /* ignore */ }
+            this._restoreYouTubeTargetVolume(adapter)
+          })
+          return
+        }
+      } else {
+        const audio = this._audio
+        if (!this._streamMuted && typeof audio?.volume === 'number' && Number.isFinite(audio.volume) && audio.volume > 0) {
+          this._captureAudioTargetVolume(audio)
+          this._audioFadeInPending = false
+          this._gestureRetryUntil = 0
+          this._playToken += 1
+          this._fadingOutToPause = true
+          this._emit({ status: 'paused', isRefreshingUrl: false })
+          this._ramp(0, FADE_OUT_PAUSE_MS, () => {
+            this._fadingOutToPause = false
+            this.setRate()
+            try { audio.pause() } catch { /* ignore */ }
+            this._restoreAudioTargetVolume(audio)
+          })
+          return
+        }
+      }
     }
+
+    this._clearFadeTimers()
+    this._audioFadeInPending = false
+    this._youtubeFadeInPending = false
     this._clearYouTubeTimers()
     this._gestureRetryUntil = 0
     this._playToken += 1
     this.setRate()
     if (this._activeProvider === 'youtube') {
       try { this._youtube?.pause() } catch { /* ignore */ }
+      this._restoreYouTubeTargetVolume(this._youtube)
     } else {
       try { this._audio?.pause() } catch { /* ignore */ }
+      this._restoreAudioTargetVolume(this._audio)
     }
     this._emit({ status: this._state.currentTrack ? 'paused' : 'idle', isRefreshingUrl: false })
   }
@@ -1537,7 +1790,7 @@ export class VibePlayerController {
     if (!track || (track.social && this._socialSuspended)) return
     if (this._state.status === 'playing' || this._state.status === 'buffering' || this._state.status === 'loading') {
       // Room callers request a resume. A second sync must never toggle it off.
-      if (!fromRoom) this.pause()
+      if (!fromRoom) this.pause({ fade: !this._room && this._state.status === 'playing' })
       return
     }
     if (!this._getOnline()) {
@@ -1545,6 +1798,15 @@ export class VibePlayerController {
       return
     }
     if (isYouTubeTrack(track)) {
+      if (!fromRoom && this._fadingOutToPause && this._youtube?.isReady?.()) {
+        this._clearFadeTimers()
+        const target = this._targetYouTubeVolume > 0 ? this._targetYouTubeVolume : 1
+        const remainRatio = Math.max(0.25, Math.min(1, 1 - this._ytVolume / target))
+        this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
+        this._startYouTubeProgressTimer()
+        this._rampYouTube(this._youtube, target, Math.round(FADE_IN_RESUME_MS * remainRatio))
+        return
+      }
       const target = fromRoom && Number.isFinite(roomPosition)
         ? Math.max(0, roomPosition) : Math.max(0, this._state.currentTime || 0)
       const replayFromSeek = !fromRoom && target > 0 && this._youtube?.getState?.() === 'ended'
@@ -1573,12 +1835,21 @@ export class VibePlayerController {
       if (fromRoom && Math.abs(this._youtube.getCurrentTime() - target) > 0.25) {
         this._youtube.seekTo(target, true)
       }
+      this._prepareYouTubeFadeIn(this._youtube, FADE_IN_RESUME_MS)
       this._emit({ status: 'loading', error: null, mutedByAutoplay: false })
       this._scheduleYouTubeAutoplayCheck(token)
       this._youtube.play()
       return
     }
     const audio = this._audio
+    if (!fromRoom && this._fadingOutToPause && audio && !audio.paused) {
+      this._clearFadeTimers()
+      const target = this._targetAudioVolume > 0 ? this._targetAudioVolume : 1
+      const remainRatio = Math.max(0.25, Math.min(1, 1 - (Number(audio.volume) || 0) / target))
+      this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
+      this._ramp(target, Math.round(FADE_IN_RESUME_MS * remainRatio))
+      return
+    }
     const target = fromRoom && Number.isFinite(roomPosition)
       ? Math.max(0, roomPosition) : Math.max(0, this._state.currentTime || 0)
     const needsFreshUrl =
@@ -1603,7 +1874,7 @@ export class VibePlayerController {
     if (fromRoom && Math.abs(audio.currentTime - target) > 0.25) {
       try { audio.currentTime = target } catch { this._pendingSeekSeconds = target }
     }
-    this._prepareRoomAudio(audio)
+    this._prepareAudioFadeIn(audio, FADE_IN_RESUME_MS)
     if (!this._room && this._playbackSpeed !== 1) {
       try { audio.playbackRate = this._playbackSpeed } catch { /* unsupported */ }
     }
@@ -1624,8 +1895,8 @@ export class VibePlayerController {
         return
       }
       this._gestureRetryUntil = 0
-      if (this._room?.together && !audio.paused && !this._fadeTimer && audio.volume === 0) {
-        this._ramp(this._roomVolume || 1, 400)
+      if (!audio.paused && !this._fadeTimer && (this._room?.together ? audio.volume === 0 : this._audioFadeInPending)) {
+        this._startAudioFadeIn(audio)
       }
       this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
     } catch (err) {
@@ -1646,6 +1917,7 @@ export class VibePlayerController {
 
   async seekTo(targetSeconds, fromRoom = false) {
     if (this._room && !fromRoom) return this._room.open()
+    if (this._fadingOutToPause) this.pause()
     const track = this._state.currentTrack
     if (!track) return
     const dur = this._state.duration || 0
@@ -1763,10 +2035,9 @@ export class VibePlayerController {
 
   stopAndReset() {
     this._releaseAudioMediaSession()
-    if (this._fadeTimer) {
-      clearInterval(this._fadeTimer)
-      this._fadeTimer = null
-    }
+    this._clearFadeTimers()
+    this._audioFadeInPending = false
+    this._youtubeFadeInPending = false
     this._beforeStatus = null
     this.setRate()
     this._playToken += 1
@@ -1793,6 +2064,7 @@ export class VibePlayerController {
     if (this._audio) {
       try {
         this._audio.pause()
+        this._restoreAudioTargetVolume(this._audio)
         this._audio.removeAttribute('title')
         this._audio.removeAttribute('src')
         this._audio.load?.()

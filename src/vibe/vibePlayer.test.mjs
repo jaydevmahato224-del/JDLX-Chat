@@ -547,3 +547,137 @@ test('play identity survives pauses, URL refresh, seeking and room restoration, 
   await h.ctrl.playTrack(track)
   assert.notEqual(identity(), replay)
 })
+
+test('solo B2 audio fades in smoothly on play/next/prev, fades out on user pause, and recovers cleanly', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
+  const listeners = new Map()
+  const audio = {
+    src: '',
+    preload: 'none',
+    volume: 0.8,
+    muted: false,
+    currentTime: 0,
+    duration: 180,
+    paused: true,
+    pauseCalls: 0,
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener(name, fn) {
+      const list = listeners.get(name) || []
+      list.push(fn)
+      listeners.set(name, list)
+    },
+    emit(name) {
+      for (const fn of listeners.get(name) || []) fn()
+    },
+    load() {},
+    async play() {
+      this.paused = false
+      this.emit('playing')
+    },
+    pause() {
+      this.pauseCalls += 1
+      this.paused = true
+    },
+  }
+  let clock = 1_000_000
+  const ctrl = new VibePlayerController({
+    createAudio: () => audio,
+    now: () => clock,
+    requestStream: async (trackId) => ({
+      trackId,
+      url: `https://example.invalid/${trackId}.mp3`,
+      expiresAtMs: clock + 180_000,
+      durationMs: 180_000,
+    }),
+  })
+  t.after(() => ctrl.destroy())
+  const tick = (ms) => {
+    for (let i = 0; i < ms; i += 20) {
+      clock += 20
+      t.mock.timers.tick(20)
+    }
+  }
+
+  // Play starts at 0 and smoothly ramps to 0.8 over ~750ms
+  await ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
+  assert.equal(audio.volume, 0)
+  tick(360)
+  assert.ok(audio.volume > 0 && audio.volume < 0.8)
+  tick(440)
+  assert.equal(audio.volume, 0.8)
+
+  // Mid-song buffering recovery must NOT dip volume back to 0
+  audio.emit('waiting')
+  audio.emit('playing')
+  assert.equal(audio.volume, 0.8)
+
+  // User pause via togglePlayPause fades out smoothly then pauses & restores 0.8
+  const pausesBefore = audio.pauseCalls
+  await ctrl.togglePlayPause()
+  assert.equal(ctrl.getState().status, 'paused')
+  tick(100)
+  assert.ok(audio.volume > 0 && audio.volume < 0.8 && !audio.paused)
+  tick(140)
+  assert.equal(audio.pauseCalls, pausesBefore + 1)
+  assert.equal(audio.paused, true)
+  assert.equal(audio.volume, 0.8)
+
+  // Resume fades back in smoothly from 0 -> 0.8
+  await ctrl.togglePlayPause()
+  assert.equal(audio.volume, 0)
+  tick(300)
+  assert.ok(audio.volume > 0 && audio.volume < 0.8)
+  tick(300)
+  assert.equal(audio.volume, 0.8)
+
+  // Rapid pause -> play mid fade-out resumes smoothly without pausing audio
+  const pausesMid = audio.pauseCalls
+  await ctrl.togglePlayPause()
+  tick(100)
+  const midVol = audio.volume
+  assert.ok(midVol > 0 && midVol < 0.8)
+  await ctrl.togglePlayPause()
+  assert.equal(audio.pauseCalls, pausesMid)
+  assert.equal(ctrl.getState().status, 'playing')
+  assert.ok(audio.volume >= midVol)
+  tick(600)
+  assert.equal(audio.volume, 0.8)
+
+  // Next and Previous tracks also fade in smoothly from 0 -> 0.8
+  ctrl.playNext()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(audio.volume, 0)
+  tick(800)
+  assert.equal(audio.volume, 0.8)
+
+  ctrl.playPrevious()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(audio.volume, 0)
+  tick(800)
+  assert.equal(audio.volume, 0.8)
+
+  // Direct immediate pause() (e.g. privacy/offline) pauses synchronously & restores 0.8
+  const pausesSync = audio.pauseCalls
+  ctrl.pause()
+  assert.equal(audio.pauseCalls, pausesSync + 1)
+  assert.equal(audio.paused, true)
+  assert.equal(audio.volume, 0.8)
+
+  // Muting before fade-in completes and unmuting while playing never sticks at volume 0
+  await ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
+  ctrl.setStreamMuted(true)
+  assert.equal(audio.muted, true)
+  assert.equal(audio.volume, 0.8)
+  ctrl.setStreamMuted(false)
+  assert.equal(audio.muted, false)
+  assert.equal(audio.volume, 0.8)
+
+  // Muting mid fade-out completes pause cleanly and restores target volume
+  const pausesMute = audio.pauseCalls
+  await ctrl.togglePlayPause()
+  tick(80)
+  ctrl.setStreamMuted(true)
+  assert.equal(audio.pauseCalls, pausesMute + 1)
+  assert.equal(audio.volume, 0.8)
+})

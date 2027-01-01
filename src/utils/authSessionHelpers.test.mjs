@@ -12,6 +12,7 @@ import {
   classifyRefreshFailureStatus,
   consumeLegacyAuthFromStorage,
   createTimeoutError,
+  describeSendFailure,
   executeAuthSubmission,
   hasSessionHintInStorage,
   hasStoredSessionHintInStorage,
@@ -35,6 +36,31 @@ function createMockStorage(initial = {}) {
     dump: () => Object.fromEntries(map.entries()),
   }
 }
+
+test('describeSendFailure turns raw fetch/timeout/offline errors into friendly copy without hiding real server messages', () => {
+  const offline = describeSendFailure(new TypeError('Failed to fetch (jdlx-chat-production.up.railway.app)'), { isOffline: true })
+  assert.match(offline.bubble, /no internet/i)
+  assert.doesNotMatch(offline.bubble + offline.toast, /railway\.app|failed to fetch/i)
+
+  const chromeFetch = describeSendFailure(new TypeError('Failed to fetch (jdlx-chat-production.up.railway.app)'))
+  assert.match(chromeFetch.bubble, /slow|connection/i)
+  assert.doesNotMatch(chromeFetch.bubble + chromeFetch.toast, /railway\.app|failed to fetch/i)
+
+  const timedOut = describeSendFailure(createTimeoutError(), { isTimeout: true })
+  assert.match(timedOut.bubble, /slow/i)
+  assert.match(timedOut.toast, /slow/i)
+
+  const busy = describeSendFailure(Object.assign(new Error('Send failed (HTTP 503)'), { httpStatus: 503 }))
+  assert.match(busy.bubble, /busy/i)
+  assert.equal(busy.toast, SERVER_BUSY_ERROR_MESSAGE)
+
+  const forbidden = describeSendFailure(Object.assign(new Error('Send failed (HTTP 403)'), { httpStatus: 403 }))
+  assert.doesNotMatch(forbidden.bubble + forbidden.toast, /HTTP 403/i)
+
+  const realServerMsg = describeSendFailure(Object.assign(new Error('You cannot message this user.'), { httpStatus: 403 }))
+  assert.equal(realServerMsg.bubble, 'You cannot message this user.')
+  assert.equal(realServerMsg.toast, 'You cannot message this user.')
+})
 
 test('resolveChatRequestUrl uses same-origin /api proxy only for Vercel web cookie auth', () => {
   const apiBase = 'https://jdlx-chat-production.up.railway.app/api'

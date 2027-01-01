@@ -651,4 +651,46 @@ test('JdlxBuddySvg and BuddySettingsCard render cleanly with unique gradient IDs
   for (const poolKey of ['grid_vibe_track', 'grid_vibe_playing', 'grid_vibe_video', 'grid_vibe_spot', 'grid_card_sit', 'outfit_gold', 'outfit_obsidian', 'outfit_mint']) {
     assert.ok(BUDDY_REACTIONS[poolKey].every((line) => !/\b(card|grid|seat)\b/i.test(line)))
   }
+
+  // Stealth hidden-chats guide: high priority, one-time, ignores cap when urgent, secret_hush rig
+  const afterFirstLaunch = dismissBuddyHint(BUDDY_DEFAULT_PREFS, 'first_launch', { permanent: true, nowMs: 1000 })
+  assert.equal(
+    computeNextHint({ prefs: afterFirstLaunch, signals: { hasHiddenChats: false, inHiddenView: false } }),
+    null
+  )
+  assert.equal(
+    computeNextHint({ prefs: afterFirstLaunch, signals: { hasHiddenChats: true, inHiddenView: true } }),
+    null
+  )
+  assert.equal(
+    computeNextHint({ prefs: afterFirstLaunch, signals: { hasHiddenChats: true, mobileChatRoom: true } }),
+    null
+  )
+  assert.equal(
+    computeNextHint({ prefs: afterFirstLaunch, isVibeRoute: true, signals: { hasHiddenChats: true } })?.id,
+    'vibe_first_use'
+  )
+  const hiddenTip = computeNextHint({
+    prefs: afterFirstLaunch,
+    signals: { hasHiddenChats: true, inHiddenView: false, showFirstFriendAction: true },
+    sessionHintCount: BUDDY_TIMINGS.maxHintsPerSession,
+    bypassCooldown: true,
+    ignoreSessionCap: true,
+    nowMs: 2000,
+  })
+  assert.equal(hiddenTip?.id, 'hidden_chats_access')
+  assert.equal(hiddenTip?.oneTime, true)
+  const afterHiddenSeen = dismissBuddyHint(afterFirstLaunch, 'hidden_chats_access', { permanent: false, nowMs: 3000 })
+  assert.equal(
+    computeNextHint({ prefs: afterHiddenSeen, signals: { hasHiddenChats: true, inHiddenView: false } }),
+    null
+  )
+  assert.equal(resolveBuddyExpression({ state: 'secret_hush' }), 'wink')
+  assert.ok(pickBuddyLine('hidden_unlocked').length > 0)
+  const secretHtml = renderToStaticMarkup(
+    React.createElement(JdlxBuddySvg, { state: 'secret_hush', expression: 'wink', size: 46 })
+  )
+  assert.match(secretHtml, /jb-secret-lock/)
+  const secretIds = [...secretHtml.matchAll(/id="([^"]+)"/g)].map((m) => m[1])
+  assert.equal(secretIds.length, new Set(secretIds).size)
 })

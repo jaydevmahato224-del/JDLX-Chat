@@ -445,6 +445,34 @@ test('useChatStore fetchBlockedUsers, blockUser, and unblockUser keep blockedUse
     activeConversation: { id: 10, type: 'direct', other_user: { id: 101, name: 'Ravi' }, blocked_by_me: true },
   })
 
+  await t.test('showing presence waits for the server and a failed save keeps it private', async () => {
+    const fetchBefore = globalThis.fetch
+    const { fetchConversations } = useChatStore.getState()
+    useChatStore.setState({ fetchConversations: async () => {} })
+    let visibilityChanges = 0
+    const privateSettings = { hide_online_status: true, hide_read_receipts: true }
+    useChatStore.setState({
+      ghostSettings: privateSettings,
+      _presenceVisibilityHandler: () => { visibilityChanges++ },
+    })
+    const request = Promise.withResolvers()
+    globalThis.fetch = () => request.promise
+    const save = useChatStore.getState().updateGhostSettings({ hide_online_status: false, hide_read_receipts: false })
+    assert.deepEqual(useChatStore.getState().ghostSettings, privateSettings)
+    request.resolve(Response.json({ success: false }, { status: 503 }))
+    assert.equal((await save).success, false)
+    assert.equal(visibilityChanges, 0)
+    assert.deepEqual(useChatStore.getState().ghostSettings, privateSettings)
+    const visible = { hide_online_status: false, hide_read_receipts: false }
+    globalThis.fetch = async () => Response.json({ success: true, data: { settings: visible } })
+    const saved = await useChatStore.getState().updateGhostSettings(visible)
+    assert.ok(saved.success)
+    assert.equal(visibilityChanges, 1)
+    assert.deepEqual(useChatStore.getState().ghostSettings, visible)
+    useChatStore.setState({ _presenceVisibilityHandler: null, fetchConversations })
+    globalThis.fetch = fetchBefore
+  })
+
   // 1) Fetch blocked users filters out official team_system account
   const list = await useChatStore.getState().fetchBlockedUsers()
   assert.equal(list.length, 1)
@@ -460,7 +488,27 @@ test('useChatStore fetchBlockedUsers, blockUser, and unblockUser keep blockedUse
 
   // 3) Successful unblock updates blockedUsers + conversation + activeConversation
   failNextUnblock = false
+  const pending = Promise.withResolvers()
+  const normalFetch = globalThis.fetch
+  globalThis.fetch = () => pending.promise
+  const late = useChatStore.getState().unblockUser(101)
+  useChatStore.setState({
+    activeConversation: { id: 12, other_user: { id: 204 } },
+    conversations: [...useChatStore.getState().conversations, { id: 12, unread: 1 }],
+  })
+  pending.resolve(Response.json({ success: false }))
+  assert.equal(await late, false)
+  assert.equal(useChatStore.getState().activeConversation.id, 12)
+  assert.equal(useChatStore.getState().conversations.at(-1).unread, 1)
+  assert.equal(useChatStore.getState().blockedUsers[0].id, 101)
+  useChatStore.setState({ activeConversation: useChatStore.getState().conversations[0] })
+  const oldList = Promise.withResolvers()
+  globalThis.fetch = () => oldList.promise
+  const stale = useChatStore.getState().fetchBlockedUsers()
+  globalThis.fetch = normalFetch
   const okUnblock = await useChatStore.getState().unblockUser(101)
+  oldList.resolve(Response.json({ success: true, data: [{ id: 101 }] }))
+  await stale
   assert.equal(okUnblock, true)
   assert.equal(useChatStore.getState().blockedUsers.length, 0)
   assert.equal(useChatStore.getState().activeConversation.blocked_by_me, false)
@@ -471,4 +519,36 @@ test('useChatStore fetchBlockedUsers, blockUser, and unblockUser keep blockedUse
   assert.equal(okBlock, true)
   assert.ok(useChatStore.getState().blockedUsers.some((u) => u.id === 102))
   assert.equal(useChatStore.getState().conversations.find((c) => c.id === 11).blocked_by_me, true)
+})
+
+test('profile drafts patch edited fields only, preserving late server updates and explicit clears', async () => {
+  const { profileEditorValues, profileChanges, editProfileField, profileHandleError } =
+    await loadJsxModule('src/utils/profileEdits.js')
+  const before = profileEditorValues({ name: 'Sam', username: 'sam_01' })
+  const remote = profileEditorValues({ name: 'Sam', username: 'sam_01', bio: 'Synced', gender: 'other' })
+  let draft = editProfileField({}, before, 'name', '  New name  ')
+  assert.deepEqual(profileChanges(draft, remote), { name: 'New name' })
+  draft = editProfileField(draft, remote, 'bio', '')
+  draft = editProfileField(draft, remote, 'name', 'Sam')
+  assert.deepEqual(profileChanges(draft, remote), { bio: '' })
+  for (const handle of ['', '_a_', '1234', 'jdlx_team', 'invalid.address', 'abc@gmail.com']) {
+    assert.ok(profileHandleError(handle, 'sam_01'))
+  }
+  assert.equal(profileHandleError('', ''), null)
+  assert.equal(profileHandleError('legacy', 'legacy'), null)
+  assert.equal(profileHandleError('sam_02', 'sam_01'), null)
+})
+
+test('profile renders blocked list errors, accessible fields and unsaved actions', async t => {
+  installDomShims(t)
+  const { default: Modal } = await loadJsxModule('src/components/ProfileSettingsModal.jsx')
+  const html = renderComponent(Modal, baseProfileProps({ blockedUsersError: true, hasProfileChanges: true }))
+  assert.match(html, /Could not refresh contacts/)
+  assert.doesNotMatch(html, /No blocked users right now|0 blocked/)
+  assert.match(html, /Unsaved profile changes/)
+  assert.match(html, /form="my-profile-details"/)
+  assert.match(html, /for="profile-username"/)
+  assert.match(html, /aria-label="Choose profile photo"/)
+  const security = renderComponent(Modal, baseProfileProps({ profileTab: 'security' }))
+  assert.match(security, /aria-pressed="true"/)
 })

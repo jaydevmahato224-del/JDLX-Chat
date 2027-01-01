@@ -42,6 +42,7 @@ function JdlxBuddySvg({
   const isWideEyes = !isFainted && !isDizzy && !isOuch && !isFunny && !isLove && !isMiss && !isLaugh && (isInnocent || expression === 'curious' || state === 'air' || state === 'drag' || state === 'peek' || state === 'climb' || state === 'climb_caught' || state === 'search')
   const isSearching = state === 'search'
   const isGuiding = state === 'guide'
+  const isSecretHush = state === 'secret_hush'
   const isHandsBehindBack = state === 'think_walk'
   const isThinking = state === 'think' || state === 'think_walk'
   const blushOpacity = isFainted ? 0.36 : isLove ? 1 : isExcited || isLaugh || isOuch || isInnocent || isFunny || isMiss ? 0.94 : isHappy || isWink ? 0.86 : isSleep ? 0.48 : 0.72
@@ -443,6 +444,15 @@ function JdlxBuddySvg({
       )}
       {isGuiding && (
         <span className="jb-guide-dot" aria-hidden="true" />
+      )}
+      {isSecretHush && (
+        <span className="jb-secret-lock" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="11" height="11" fill="none">
+            <path d="M5 7V5.2a3 3 0 0 1 6 0V7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+            <rect x="3.2" y="7" width="9.6" height="6.8" rx="2" fill="currentColor" />
+            <circle cx="8" cy="10.4" r="1" fill="#171204" />
+          </svg>
+        </span>
       )}
     </span>
   )

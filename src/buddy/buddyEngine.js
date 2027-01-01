@@ -96,7 +96,7 @@ export function resolveBuddyExpression({ state = 'idle', reaction = null, vibeSt
   if (state === 'innocent' || state === 'inspect_type' || state === 'peek_behind') return 'innocent'
   if (state === 'laugh') return 'laugh'
   if (state === 'sleep') return 'sleepy'
-  if (reaction === 'wink') return 'wink'
+  if (reaction === 'wink' || state === 'secret_hush') return 'wink'
   if (state === 'celebrate' || state === 'flip') return 'excited'
   if (state === 'vibe' || state === 'greet' || state === 'slide' || state === 'sit_perch') return 'happy'
   if (state === 'guide' || state === 'search' || state === 'think' || state === 'think_walk' || state === 'peek' || state === 'air' || state === 'drag') return 'curious'
@@ -405,11 +405,12 @@ export function computeNextHint({
   lastHintAt = 0,
   nowMs = Date.now(),
   bypassCooldown = false,
+  ignoreSessionCap = false,
 } = {}) {
   if (!prefs?.enabled || !prefs?.hintsEnabled) return null
   if (pageMode === 'chat' && signals?.chatInteraction) return null
   if (pageMode === 'quiet') return null
-  if (sessionHintCount >= BUDDY_TIMINGS.maxHintsPerSession) return null
+  if (!ignoreSessionCap && sessionHintCount >= BUDDY_TIMINGS.maxHintsPerSession) return null
   if (!bypassCooldown && lastHintAt > 0 && nowMs - lastHintAt < BUDDY_TIMINGS.hintCooldownMs) {
     return null
   }

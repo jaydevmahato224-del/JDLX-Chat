@@ -427,16 +427,17 @@ const ManageStorageModal = memo(function ManageStorageModal({
           {/* 2. Downloaded Media Destination Sync (APK & PWA) */}
           {typeof onChangeDownloadDestination === 'function' && (
             <div
-              className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+              className={`p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
                 isLight ? 'bg-slate-50/85 border-slate-200' : 'bg-[#16171c] border-white/[0.07]'
               }`}
             >
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1 basis-40">
                 <div className={`text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
                   Save Downloads To
                 </div>
                 <p className={`text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  {downloadDestination === 'app'
+                  {!isNative ? 'Your browser controls web downloads. Gallery and private storage apply in the Android app.'
+                    : downloadDestination === 'app'
                     ? 'Private inside JDLX Chat storage (hidden from Gallery)'
                     : 'Device Gallery / Downloads folder'}
                 </p>

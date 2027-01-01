@@ -25,6 +25,7 @@ import {
   LogOut,
   Mail,
   Maximize2,
+  MessageSquareHeart,
   Monitor,
   Moon,
   Palette,
@@ -48,6 +49,7 @@ import {
 import AvatarImage from './AvatarImage'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 import { backdropMotionClass, sheetModalMotionClass } from '../hooks/useAnimatedPresence'
+import { profileHandleError } from '../utils/profileEdits'
 import { filterBlockedUsers } from '../utils/chatUiHelpers'
 import { getFullScreenCallUiPlatformHint, getNativeFullScreenSettingsAction } from '../utils/callUiPreference'
 import { triggerHaptic } from '../utils/haptics'
@@ -244,14 +246,15 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   setEditBio,
   editGender,
   setEditGender,
-  editDob = '',
-  setEditDob = null,
-  onSaveDob = null,
+  dobDraft = null,
+  setDobDraft,
+  hasProfileChanges = false,
   isSavingDob = false,
   isSavingProfile,
   onSaveProfile,
   blockedUsers = [],
   blockedUsersLoading = false,
+  blockedUsersError = false,
   unblockingUserId = null,
   onRefreshBlockedUsers,
   onUnblockUser,
@@ -300,6 +303,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   isPwaInstalled,
   onTriggerPwaInstall,
   onNavigateAbout,
+  onOpenFeedback,
   onNavigateSupport,
   onLogout,
   onNavigateDeleteAccount,
@@ -326,6 +330,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   onOpenRecoverySetup,
   chatSessions,
   sessionsLoading,
+  sessionsError = false,
   sessionActionBusy,
   onRefreshSessions,
   onRevokeSession,
@@ -345,15 +350,46 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   const [showAdvancedSecurity, setShowAdvancedSecurity] = useState(false)
 
   useEffect(() => {
-    if (!presence?.mounted || profileTab !== 'profile') {
+    if (!presence?.mounted || presence.isClosing) {
+      setShowAdvancedSecurity(false)
+      setShowAdvancedSettings(false)
       setShowGenderEditor(false)
       setShowDobEditor(false)
       setShowBlockedUsers(false)
       setBlockedSearch('')
     }
-  }, [presence?.mounted, profileTab])
+  }, [presence?.mounted, presence?.isClosing])
 
   if (!presence?.mounted) return null
+
+  // Only an explicit edit can write DOB. Keep the current server value as
+  // the default if a profile sync finishes while the drawer is open.
+  const savedDob = chatUser?.date_of_birth || ''
+  const editDob = dobDraft?.iso ?? savedDob
+  const dobCheck = editDob ? validateSignupDob(editDob) : null
+  const hasDobChanges = dobDraft !== null && (!editDob || editDob !== savedDob)
+  const needsPermission = hasDobChanges && dobCheck?.requiresParentPermission
+  const blockedDob = hasDobChanges && (!dobCheck?.valid || (needsPermission && !dobDraft.permission))
+  const profileBusy = isSavingDob || isSavingProfile
+  const handleError = profileHandleError(editUsername, chatUser?.username || '') || usernameError
+  const invalidName = !editName.trim()
+  const saveProfile = async (event, birthdayOnly = false) => {
+    event.preventDefault()
+    if (profileBusy || blockedDob || (birthdayOnly && !hasDobChanges)) return
+    if (!birthdayOnly && (invalidName || handleError)) {
+      event.currentTarget.querySelector(invalidName ? '#profile-name' : '#profile-username')?.focus()
+      return
+    }
+    const birthday = hasDobChanges ? {
+      date_of_birth: dobCheck.iso,
+      ...(needsPermission ? { parental_permission: dobDraft.permission } : {}),
+    } : undefined
+    const ok = await onSaveProfile({ birthday, birthdayOnly })
+    if (ok && birthday) {
+      setDobDraft(null)
+      setShowDobEditor(false)
+    }
+  }
 
   const filteredBlockedUsers = filterBlockedUsers(blockedUsers, blockedSearch)
 
@@ -391,7 +427,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
             ? `${chatSessions.length} Devices`
             : null
 
-  const previewDisplayName = (editName || chatUser?.name || chatUser?.username || 'Your Name').trim()
+  const previewDisplayName = editName.trim() || chatUser?.name || chatUser?.username || 'Your Name'
   const previewHandle = (editUsername || chatUser?.username || '').trim()
 
   const rowHoverClass = isLight ? 'hover:bg-slate-100/70' : 'hover:bg-white/[0.03]'
@@ -420,6 +456,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
 
         {/* Modal Header */}
         <div
+          data-profile-header=""
           className={`flex items-center justify-between px-4 sm:px-5 py-3.5 border-b shrink-0 ${
             isLight ? 'border-slate-200 bg-slate-50/80' : 'border-white/[0.07] bg-[#141519]'
           }`}
@@ -478,6 +515,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
 
         {/* Segmented 3-Tab Switcher */}
         <div
+          data-profile-tabs=""
           className={`px-4 py-2.5 border-b shrink-0 ${
             isLight ? 'border-slate-200 bg-white' : 'border-white/[0.07] bg-[#0f1114]'
           }`}
@@ -500,6 +538,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                 <button
                   key={id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => {
                     triggerHaptic('light')
                     setProfileTab(id)
@@ -524,11 +563,11 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:p-5 space-y-5 custom-scrollbar">
+        <div key={profileTab} className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 sm:p-5 space-y-5 custom-scrollbar">
           {/* ── TAB 1: PROFILE ── */}
           {profileTab === 'profile' && (
             <div className="space-y-4">
-              <form onSubmit={onSaveProfile} className="space-y-4">
+              <form id="my-profile-details" onSubmit={saveProfile} aria-busy={profileBusy} className="space-y-4">
                 <input
                   type="file"
                   ref={avatarFileInputRef}
@@ -550,44 +589,46 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
               >
                 <div className="flex items-center gap-4">
                   {/* Squircle Avatar */}
-                  <div
-                    className="relative group cursor-pointer shrink-0"
-                    onClick={() => {
-                      if (chatUser?.profile_image) {
-                        onOpenAvatarLightbox()
-                      } else {
-                        triggerAvatarPicker(avatarFileInputRef)
-                      }
-                    }}
-                    title={chatUser?.profile_image ? 'Tap to view full photo' : 'Tap to upload photo'}
-                  >
-                    <div
-                      data-buddy-profile-avatar="true"
-                      className={`w-20 h-20 sm:w-24 sm:h-24 rounded-[22px] overflow-hidden flex items-center justify-center font-black text-2xl border-2 transition-all shadow-lg ${
-                        isLight
-                          ? 'bg-amber-100 text-amber-800 border-amber-300 ring-4 ring-amber-100/70'
-                          : 'bg-gradient-to-br from-yellow-500/20 to-amber-600/20 text-[#facc15] border-[#facc15]/50 ring-4 ring-yellow-500/10'
-                      }`}
-                    >
-                      {isUploadingAvatar ? (
-                        <Loader2 className="w-7 h-7 animate-spin text-[#facc15]" />
-                      ) : (
-                        <AvatarImage
-                          src={chatUser?.profile_image}
-                          alt={chatUser?.name || 'User'}
-                          loading="eager"
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 jdlx-protected-image"
-                          fallback={<span>{chatUser?.name?.[0]?.toUpperCase() || 'U'}</span>}
-                          {...protectedMediaProps}
-                        />
-                      )}
-                    </div>
+                  <div className="relative group shrink-0">
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        triggerAvatarPicker(avatarFileInputRef)
+                      disabled={isUploadingAvatar}
+                      aria-label={chatUser?.profile_image ? 'View profile photo' : 'Choose profile photo'}
+                      className="block cursor-pointer rounded-[22px]"
+                      onClick={() => {
+                        if (chatUser?.profile_image) {
+                          onOpenAvatarLightbox()
+                        } else {
+                          triggerAvatarPicker(avatarFileInputRef)
+                        }
                       }}
+                      title={chatUser?.profile_image ? 'Tap to view full photo' : 'Tap to upload photo'}
+                    >
+                      <span
+                        data-buddy-profile-avatar="true"
+                        className={`w-20 h-20 sm:w-24 sm:h-24 rounded-[22px] overflow-hidden flex items-center justify-center font-black text-2xl border-2 transition-all shadow-lg ${
+                          isLight
+                            ? 'bg-amber-100 text-amber-800 border-amber-300 ring-4 ring-amber-100/70'
+                            : 'bg-gradient-to-br from-yellow-500/20 to-amber-600/20 text-[#facc15] border-[#facc15]/50 ring-4 ring-yellow-500/10'
+                        }`}
+                      >
+                        {isUploadingAvatar ? (
+                          <Loader2 className="w-7 h-7 animate-spin text-[#facc15]" />
+                        ) : (
+                          <AvatarImage
+                            src={chatUser?.profile_image}
+                            alt={chatUser?.name || 'User'}
+                            loading="eager"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 jdlx-protected-image"
+                            fallback={<span>{chatUser?.name?.[0]?.toUpperCase() || 'U'}</span>}
+                            {...protectedMediaProps}
+                          />
+                        )}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => triggerAvatarPicker(avatarFileInputRef)}
                       disabled={isUploadingAvatar}
                       aria-label="Upload new photo"
                       title="Upload new photo"
@@ -668,7 +709,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                 >
                   {/* Display Name */}
                   <div className="space-y-1.5">
-                    <label className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                    <label htmlFor="profile-name" className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                       Display Name <span className="text-amber-500">*</span>
                     </label>
                     <div data-buddy-surface="display_name" className="relative">
@@ -677,6 +718,9 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                       </div>
                       <input
                         type="text"
+                        id="profile-name"
+                        aria-invalid={invalidName}
+                        disabled={isSavingProfile}
                         data-buddy-field="display_name"
                         value={editName}
                         onChange={(e) => setEditName(e.target.value)}
@@ -692,10 +736,12 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     </div>
                   </div>
 
+                  {invalidName && <p role="alert" className="text-xs text-rose-500">Enter a display name.</p>}
+
                   {/* Username */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <label className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                      <label htmlFor="profile-username" className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                         Username (@handle)
                       </label>
                       <span className={`text-[10px] font-medium ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
@@ -708,17 +754,18 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                       </div>
                       <input
                         type="text"
+                        id="profile-username"
+                        disabled={isSavingProfile}
+                        aria-invalid={Boolean(handleError)}
+                        aria-describedby={handleError ? 'profile-username-error' : undefined}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         data-buddy-field="username"
                         value={editUsername}
                         onChange={(e) => {
-                          const raw = e.target.value
-                          const cleaned = raw.toLowerCase().replace(/[^a-z0-9_]/g, '')
-                          setEditUsername(cleaned)
-                          if (cleaned !== raw.toLowerCase()) {
-                            setUsernameError('Only lowercase letters, numbers and underscores are allowed')
-                          } else {
-                            setUsernameError('')
-                          }
+                          setEditUsername(e.target.value.toLowerCase().replace(/^@/, ''))
+                          setUsernameError('')
                         }}
                         placeholder="your_handle"
                         maxLength={30}
@@ -729,9 +776,9 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                         }`}
                       />
                     </div>
-                    {usernameError && (
-                      <p className={`text-[10px] font-medium text-rose-500 ${isLight ? '' : 'dark:text-rose-400'}`}>
-                        {usernameError}
+                    {handleError && (
+                      <p id="profile-username-error" role="alert" className={`text-[10px] font-medium text-rose-500 ${isLight ? '' : 'dark:text-rose-400'}`}>
+                        {handleError}
                       </p>
                     )}
                   </div>
@@ -739,7 +786,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                   {/* About / Bio */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <label className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                      <label htmlFor="profile-bio" className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                         About / Bio
                       </label>
                       <span className={`text-[10px] font-mono ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
@@ -748,6 +795,8 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     </div>
                     <textarea
                       data-buddy-surface="bio"
+                      id="profile-bio"
+                      disabled={isSavingProfile}
                       data-buddy-field="bio"
                       value={editBio}
                       onChange={(e) => setEditBio(e.target.value)}
@@ -771,6 +820,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                             key={preset}
                             type="button"
                             aria-pressed={editBio === preset}
+                            disabled={isSavingProfile}
                             onClick={() => setEditBio(preset)}
                             className={`px-2.5 py-1 rounded-xl text-[11px] font-bold transition-all cursor-pointer border ${
                               editBio === preset
@@ -858,6 +908,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                                 key={id}
                                 type="button"
                                 aria-pressed={selected}
+                                disabled={isSavingProfile}
                                 onClick={() => {
                                   triggerHaptic('light')
                                   setEditGender(id)
@@ -885,15 +936,10 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                   </div>
 
                   {/* Date of Birth — private, powers annual Buddy birthday wish */}
-                  {setEditDob && (() => {
-                    const effectiveDob = editDob || chatUser?.date_of_birth || ''
-                    const savedDob = chatUser?.date_of_birth || ''
-                    const formattedDob = formatDobDisplay(effectiveDob)
-                    const dobCheck = editDob ? validateSignupDob(editDob) : null
-                    const bdayToday = Boolean(effectiveDob && isBirthdayToday(effectiveDob).isBirthday)
-                    const countdown = effectiveDob ? getDaysUntilNextBirthday(effectiveDob) : null
-                    const hasDobChanges = Boolean(dobCheck?.valid && dobCheck.iso !== savedDob)
-                    const inlineSaveDisabled = isSavingDob || !dobCheck?.valid || !hasDobChanges
+                  {(() => {
+                    const formattedDob = formatDobDisplay(savedDob)
+                    const bdayToday = Boolean(savedDob && isBirthdayToday(savedDob).isBirthday)
+                    const countdown = savedDob ? getDaysUntilNextBirthday(savedDob) : null
                     return (
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between gap-2 ml-0.5">
@@ -918,9 +964,11 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                           <button
                             type="button"
                             aria-expanded={showDobEditor}
-                            aria-label="Edit date of birth"
+                            aria-label={showDobEditor && hasDobChanges ? 'Cancel birthday changes' : 'Edit date of birth'}
+                            disabled={profileBusy}
                             onClick={() => {
                               triggerHaptic('light')
+                              setDobDraft(null)
                               setShowDobEditor((prev) => !prev)
                             }}
                             className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
@@ -962,7 +1010,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                                       : 'bg-yellow-500/15 border-[#facc15]/35 text-[#facc15]'
                                 }`}
                               >
-                                {showDobEditor ? 'Close' : formattedDob ? 'Edit' : 'Set'}
+                                {showDobEditor ? (hasDobChanges ? 'Cancel' : 'Close') : formattedDob ? 'Edit' : 'Set'}
                               </span>
                               <ChevronDown
                                 className={`w-4 h-4 transition-transform duration-200 ${
@@ -975,8 +1023,9 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                           <div className="jdlx-dob-expand" data-open={showDobEditor ? 'true' : 'false'}>
                             <div className="jdlx-dob-expand-inner">
                               {showDobEditor && (
-                                <div
-                                  className={`p-3 border-t space-y-2.5 ${
+                                <fieldset
+                                  disabled={profileBusy}
+                                  className={`min-w-0 p-3 border-t space-y-2.5 ${
                                     isLight
                                       ? 'border-slate-200/80 bg-slate-50/75'
                                       : 'border-white/[0.06] bg-white/[0.02]'
@@ -987,8 +1036,12 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                                     value={editDob}
                                     isLight={isLight}
                                     compact
-                                    onChange={(iso) => setEditDob(iso)}
+                                    initialParts={dobDraft?.parts}
+                                    onChange={(iso, parts) => setDobDraft({ iso, parts, permission: false })}
                                   />
+                                  {hasDobChanges && !editDob && (
+                                    <p className="text-[11px] font-semibold">Complete your birthday or cancel the edit to save other changes.</p>
+                                  )}
                                   {dobCheck && !dobCheck.valid && (
                                     <p className="text-[11px] font-semibold text-rose-500" role="alert">
                                       {dobCheck.error}
@@ -1001,28 +1054,36 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                                       {' · '}Kept private on your profile.
                                     </p>
                                   )}
-                                  {onSaveDob && (
-                                    <div className="flex items-center justify-end gap-2 pt-0.5">
-                                      <button
-                                        type="button"
-                                        disabled={inlineSaveDisabled}
-                                        onClick={async () => {
-                                          triggerHaptic('medium')
-                                          const ok = await onSaveDob(editDob)
-                                          if (ok) setShowDobEditor(false)
-                                        }}
-                                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2 text-[11.5px] font-bold text-[#171204] shadow-sm transition-all active:scale-95 disabled:cursor-not-allowed disabled:opacity-45 hover:bg-amber-300`}
-                                      >
-                                        {isSavingDob ? (
-                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                        ) : (
-                                          <Check className="h-3.5 w-3.5 stroke-[2.6]" />
-                                        )}
-                                        <span>{savedDob ? 'Update Birthday' : 'Save Birthday'}</span>
-                                      </button>
-                                    </div>
+                                  {needsPermission && (
+                                    <label className="flex cursor-pointer items-start gap-2 text-xs leading-snug">
+                                      <input
+                                        type="checkbox"
+                                        checked={dobDraft.permission}
+                                        onChange={(e) => setDobDraft({ ...dobDraft, permission: e.target.checked })}
+                                        className="h-4 w-4 shrink-0 accent-amber-500"
+                                      />
+                                      I confirm I have my parent or guardian’s permission and supervision to use JDLX Chat.
+                                    </label>
                                   )}
-                                </div>
+                                  <div className="flex items-center justify-end gap-2 pt-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={!hasDobChanges || blockedDob}
+                                      onClick={(event) => {
+                                        triggerHaptic('medium')
+                                        saveProfile(event, true)
+                                      }}
+                                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2 text-[11.5px] font-bold text-[#171204] shadow-sm transition-all active:scale-95 disabled:cursor-not-allowed disabled:opacity-45 hover:bg-amber-300`}
+                                    >
+                                      {isSavingDob ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      ) : (
+                                        <Check className="h-3.5 w-3.5 stroke-[2.6]" />
+                                      )}
+                                      <span>{savedDob ? 'Update Birthday' : 'Save Birthday'}</span>
+                                    </button>
+                                  </div>
+                                </fieldset>
                               )}
                             </div>
                           </div>
@@ -1097,8 +1158,8 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
               {/* Save Profile CTA */}
               <button
                 type="submit"
-                disabled={isSavingProfile}
-                className="w-full py-3 rounded-2xl bg-gradient-to-r from-[#facc15] via-[#eab308] to-[#ca8a04] text-[#09090b] font-black text-xs hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer shadow-lg shadow-yellow-500/20 flex items-center justify-center gap-2"
+                disabled={profileBusy || blockedDob}
+                className="disabled:opacity-50 disabled:cursor-not-allowed w-full py-3 rounded-2xl bg-gradient-to-r from-[#facc15] via-[#eab308] to-[#ca8a04] text-[#09090b] font-black text-xs hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer shadow-lg shadow-yellow-500/20 flex items-center justify-center gap-2"
               >
                 {isSavingProfile ? (
                   <>
@@ -1134,7 +1195,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                           : 'bg-zinc-900 text-zinc-400 border-zinc-800'
                     }`}
                   >
-                    {blockedUsers.length} blocked
+                    {blockedUsersError ? 'Unavailable' : blockedUsersLoading && !blockedUsers.length ? 'Loading…' : `${blockedUsers.length} blocked`}
                   </span>
                 </div>
 
@@ -1172,7 +1233,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                           Blocked contacts
                         </span>
                         <span className={`block text-[10.5px] font-medium mt-0.5 truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          {blockedUsersLoading && blockedUsers.length === 0
+                          {blockedUsersError ? 'Could not refresh contacts' : blockedUsersLoading && blockedUsers.length === 0
                             ? 'Loading blocked contacts…'
                             : blockedUsers.length === 0
                               ? 'No blocked users right now'
@@ -1254,12 +1315,15 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                       </div>
 
                       <div className="max-h-60 overflow-y-auto custom-scrollbar space-y-2 pr-0.5">
+                        {blockedUsersError && (
+                          <p role="alert" className="text-xs text-rose-500">Could not load blocked users. Tap refresh to try again.</p>
+                        )}
                         {blockedUsersLoading && blockedUsers.length === 0 ? (
                           <div className={`py-6 flex items-center justify-center gap-2 text-xs font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                             <Loader2 className="w-4 h-4 animate-spin text-[#facc15]" />
                             <span>Loading blocked users…</span>
                           </div>
-                        ) : blockedUsers.length === 0 ? (
+                        ) : blockedUsersError && !blockedUsers.length ? null : blockedUsers.length === 0 ? (
                           <div
                             className={`p-3 rounded-xl border text-center text-[11px] leading-relaxed ${
                               isLight
@@ -1593,8 +1657,8 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                   isLight={isLight}
                 />
                 <SettingsGroup isLight={isLight}>
-                  <div className="p-3.5 flex items-start justify-between gap-3">
-                    <div className="min-w-0">
+                  <div className="p-3.5 flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 basis-40">
                       <div className={`text-xs font-black flex items-center gap-1.5 flex-wrap ${isLight ? 'text-slate-900' : 'text-white'}`}>
                         <Bell className="w-3.5 h-3.5 text-amber-500" />
                         <span>Push Notifications</span>
@@ -1885,14 +1949,14 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                 </div>
 
                 {/* Downloaded Media Destination */}
-                <div className="p-3.5 flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1">
+                <div className="p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 basis-40">
                     <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
                       <Download className="w-3.5 h-3.5 text-amber-500" />
                       <span>Downloaded Media</span>
                     </div>
                     <p className={`text-[10.5px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                      Save downloaded photos &amp; videos to Gallery or keep them private inside JDLX Chat only.
+                      {isNative ? 'Save photos and videos to Gallery or keep them inside JDLX Chat.' : 'Your browser controls web downloads. Gallery and private storage apply in the Android app.'}
                     </p>
                   </div>
                   <select
@@ -1941,7 +2005,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                           <button
                             key={item.alias}
                             type="button"
-                            disabled={granted || busy}
+                            disabled={granted || Boolean(requestingPermAlias)}
                             onClick={() => onRequestPermission(item.alias)}
                             className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-1.5 transition-all ${
                               granted
@@ -2020,6 +2084,27 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     </span>
                     <ChevronRight className={`w-4 h-4 shrink-0 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
                   </button>
+
+                  {onOpenFeedback && (
+                    <button
+                      type="button"
+                      onClick={onOpenFeedback}
+                      className={`w-full p-3.5 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${rowHoverClass}`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <MessageSquareHeart className="w-4 h-4 text-amber-500 shrink-0" />
+                        <span className="min-w-0">
+                          <span className={`block text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                            Send Feedback
+                          </span>
+                          <span className={`block text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            Share ideas or report bugs with Buddy
+                          </span>
+                        </span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -2280,7 +2365,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1 custom-scrollbar">
                       {friends.map((fr) => (
                         <div
-                          key={fr.friend_id}
+                          key={fr.friend_id ?? fr.id}
                           className={`p-2 rounded-xl flex items-center justify-between text-xs border ${
                             isLight ? 'bg-white border-slate-200' : 'bg-[#0f1114] border-white/[0.07]'
                           }`}
@@ -2382,6 +2467,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     </span>
                     <button
                       type="button"
+                      disabled={!identityPublicKey && !chatUser?.public_key}
                       onClick={onCopyPublicKey}
                       className={`text-[10px] font-black flex items-center gap-1 px-2.5 py-1 rounded-lg border transition-all cursor-pointer ${
                         isLight
@@ -2400,7 +2486,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                   >
                     {(identityPublicKey || chatUser?.public_key)
                       ? `${String(identityPublicKey || chatUser.public_key).slice(0, 48)}...${String(identityPublicKey || chatUser.public_key).slice(-32)}`
-                      : 'ECDH P-256 active on this browser session'}
+                      : 'Device key unavailable. Try again when connected.'}
                   </div>
                 </div>
 
@@ -2414,7 +2500,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     <button
                       type="button"
                       onClick={onRefreshSessions}
-                      disabled={sessionsLoading}
+                      disabled={sessionsLoading || Boolean(sessionActionBusy)}
                       className={`text-[10px] font-black flex items-center gap-1 px-2.5 py-1 rounded-lg border transition-all cursor-pointer ${
                         isLight
                           ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -2426,9 +2512,14 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     </button>
                   </div>
 
+                  {sessionsError && (
+                    <p role="alert" className="text-xs text-rose-500">
+                      Could not refresh devices. {chatSessions.length > 0 && 'Showing the last known list. '}Tap Refresh to try again.
+                    </p>
+                  )}
                   {sessionsLoading && chatSessions.length === 0 ? (
                     <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>Loading devices…</p>
-                  ) : chatSessions.length === 0 ? (
+                  ) : sessionsError && chatSessions.length === 0 ? null : chatSessions.length === 0 ? (
                     <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>No active device sessions found.</p>
                   ) : (
                     <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
@@ -2449,13 +2540,13 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                               )}
                             </div>
                             <div className={`text-[9.5px] font-medium truncate ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                              {session.ip_address ? `${session.ip_address} · ` : ''}Active {formatSessionTime(session.last_active_at)}
+                              {session.ip_address ? `${session.ip_address} · ` : ''}{session.last_active_at ? `Active ${formatSessionTime(session.last_active_at)}` : 'Last active time unknown'}
                             </div>
                           </div>
                           <button
                             type="button"
                             onClick={() => onRevokeSession(session.session_id)}
-                            disabled={Boolean(sessionActionBusy)}
+                            disabled={Boolean(sessionActionBusy) || sessionsLoading || sessionsError}
                             className={`px-2.5 py-1 rounded-lg text-[10px] font-black border transition-all cursor-pointer shrink-0 ${
                               sessionActionBusy === session.session_id
                                 ? 'opacity-50'
@@ -2477,14 +2568,14 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     <button
                       type="button"
                       onClick={onRevokeOtherSessions}
-                      disabled={Boolean(sessionActionBusy)}
+                      disabled={Boolean(sessionActionBusy) || sessionsLoading || sessionsError}
                       className="w-full py-2 rounded-xl bg-rose-500/10 text-rose-500 border border-rose-500/30 text-[10.5px] font-black uppercase tracking-wider hover:bg-rose-500/20 transition-all cursor-pointer disabled:opacity-50"
                     >
                       {sessionActionBusy === 'others' ? 'Signing out other devices…' : 'Sign out all other devices'}
                     </button>
                   )}
                   {onLogoutEverywhere && (
-                    <button type="button" onClick={onLogoutEverywhere} disabled={Boolean(sessionActionBusy)}
+                    <button type="button" onClick={onLogoutEverywhere} disabled={Boolean(sessionActionBusy) || sessionsLoading || sessionsError}
                       className="w-full py-2 rounded-xl text-xs font-semibold text-rose-500 disabled:opacity-50">
                       Log out of all devices
                     </button>
@@ -2504,15 +2595,39 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
         >
           <span className={`text-[10px] font-medium flex items-center gap-1.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            <span>Protected by JDLX Security Engine</span>
+            <span>{hasProfileChanges ? 'Unsaved profile changes' : 'Protected by JDLX Security Engine'}</span>
           </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-5 py-2 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black font-black text-xs hover:brightness-105 active:scale-95 transition-all cursor-pointer shadow-sm shrink-0"
-          >
-            Done
-          </button>
+          {hasProfileChanges && (
+            <button
+              type="button"
+              disabled={profileBusy}
+              onClick={onClose}
+              className="shrink-0 px-1 py-2 text-xs font-bold disabled:opacity-50"
+            >
+              Cancel
+            </button>
+          )}
+          {hasProfileChanges && profileTab === 'profile' ? (
+            <button
+              key="save-profile"
+              type="submit"
+              form="my-profile-details"
+              disabled={profileBusy || blockedDob}
+              className="shrink-0 rounded-xl bg-amber-400 px-5 py-2 text-xs font-black text-black disabled:opacity-50"
+            >
+              {profileBusy ? 'Saving…' : 'Save'}
+            </button>
+          ) : (
+            <button
+              key="close-or-review"
+              type="button"
+              disabled={profileBusy}
+              onClick={hasProfileChanges ? () => setProfileTab('profile') : onClose}
+              className="px-5 py-2 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black font-black text-xs hover:brightness-105 active:scale-95 transition-all cursor-pointer shadow-sm shrink-0"
+            >
+              {hasProfileChanges ? 'Review' : 'Done'}
+            </button>
+          )}
         </div>
       </div>
     </div>

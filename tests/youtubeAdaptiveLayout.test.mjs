@@ -440,7 +440,7 @@ test('fullscreen geometry, velocity-aware PiP fling, and gesture classifier beha
   assert.equal((hostSrc.match(/ev\.type === 'pointercancel'/g) || []).length, 3)
   assert.match(hostSrc, /effectiveChromeVisible \? 51 : 14/)
   assert.match(hostSrc, /showResizeFooter \? 14 : 0/)
-  assert.match(hostSrc, /floatingChromeHeight = .* \+ qualityHeight/)
+  assert.match(hostSrc, /floatingChromeHeight = headerHeight \+ \(showResizeFooter \? 14 : 0\)/)
   assert.match(ytCss, /\.jdlx-yt-grabber-rail\s*\{[\s\S]*?height:\s*14px;/)
   assert.match(ytCss, /\.jdlx-yt-resize-footer\s*\{[^}]*height:\s*14px;[^}]*background:\s*transparent;/)
   assert.match(ytCss, /\.jdlx-yt-host\[data-layout='stacked'\][^{]*\[data-mode='floating'\][^{]*\{[^}]*background:\s*transparent;/)
@@ -451,9 +451,9 @@ test('fullscreen geometry, velocity-aware PiP fling, and gesture classifier beha
   assert.match(hostSrc, /hudReserveY/)
   assert.match(hostSrc, /readSafeAreaInsets/)
   assert.match(ytCss, /\[data-fs-flow='stacked'\]/)
-  // An absolute quality popover used to cover the embedded video on wide screens.
-  assert.doesNotMatch(ytCss, /\.jdlx-yt-quality-row-fs\s*\{[^}]*position:\s*absolute/)
-  assert.match(hostSrc, /jdlx-yt-fs-top"[\s\S]*?jdlx-yt-quality-row-fs"[\s\S]*?jdlx-yt-fs-actions"/)
+  // Manual YouTube quality picker rows stay removed from player overlays.
+  assert.doesNotMatch(hostSrc, /jdlx-yt-quality-row-fs|jdlx-yt-quality-btn/)
+  assert.match(hostSrc, /jdlx-yt-fs-top"[\s\S]*?jdlx-yt-fs-actions"/)
 
   const landscapeStacked = computeFullscreenGeometry({ viewportW: 844, viewportH: 390, hudReserveY: 102 })
   assert.ok(landscapeStacked.frameHeight <= 390 - 102 && landscapeStacked.frameHeight >= YT_MIN_HEIGHT)

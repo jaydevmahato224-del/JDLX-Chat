@@ -96,6 +96,7 @@ function createFakeAdapter() {
     setTime(v) { currentTime = v },
     setDuration(v) { duration = v },
     setMuted(v) { muted = Boolean(v); calls.push(['setMuted', muted]) },
+    setVolume(v) { calls.push(['setVolume', v]) },
     setPlaybackQuality(q) { calls.push(['setPlaybackQuality', q]) },
     getPlaybackQuality() { return 'hd720' },
     getAvailableQualityLevels() { return ['hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'] },
@@ -656,10 +657,9 @@ test('VibeYouTubeHost stays null for B2/suspended and keeps >=200x200 visible vi
 
   mod.vibePlayer._emit({ videoQuality: 'tiny', reportedQuality: 'hd720' })
   const qualityHtml = renderComponent(mod.Host, {})
-  assert.match(qualityHtml, /Preferred 144p · YouTube 720p/)
-  assert.match(qualityHtml, /<span>720p<\/span>/)
+  assert.doesNotMatch(qualityHtml, /jdlx-yt-quality-btn|Video quality/)
   mod.vibePlayer._emit({ reportedQuality: null })
-  assert.match(renderComponent(mod.Host, {}), /<span>Quality<\/span>/)
+  assert.doesNotMatch(renderComponent(mod.Host, {}), /jdlx-yt-quality-btn|Video quality/)
 
   // Keyboard-open dock mode marks attribute so CSS repositions above composer.
   const kbHtml = renderComponent(mod.Host, { isLight: true, suspended: false, keyboardOpen: true })
@@ -927,4 +927,77 @@ test('resume selection opens the player at the requested time after fresh author
     await ctrl.openTrack(track, queue, { restart: true, startSeconds: 47 })
     assert.equal(ctrl.getState().currentTime, 0)
   }
+})
+
+test('YouTube video playback fades in on play/next/prev, fades out on user pause, and restores volume on autoplay fallback', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
+  const { ctrl, adapters } = makeHarness()
+  t.after(() => ctrl.destroy())
+  ctrl.setYouTubeContainer({})
+
+  const lastVol = (ad) => {
+    const entry = [...ad.calls].reverse().find((c) => c[0] === 'setVolume')
+    return entry ? entry[1] : undefined
+  }
+  const tick = (ms) => {
+    for (let i = 0; i < ms; i += 20) t.mock.timers.tick(20)
+  }
+
+  await ctrl.playTrack(YT_TRACK, [YT_TRACK, YT_TRACK_2])
+  const ad = adapters[0]
+  assert.equal(lastVol(ad), 0)
+  ad.emit('playing')
+  tick(360)
+  assert.ok(lastVol(ad) > 0 && lastVol(ad) < 1)
+  tick(440)
+  assert.equal(lastVol(ad), 1)
+
+  // User pause fades down then pauses and restores target volume
+  await ctrl.togglePlayPause()
+  assert.equal(ctrl.getState().status, 'paused')
+  tick(100)
+  assert.ok(lastVol(ad) > 0 && lastVol(ad) < 1)
+  tick(140)
+  assert.ok(ad.calls.some((c) => c[0] === 'pause'))
+  assert.equal(lastVol(ad), 1)
+
+  // Resume fades back in smoothly
+  await ctrl.togglePlayPause()
+  assert.equal(lastVol(ad), 0)
+  ad.emit('playing')
+  tick(600)
+  assert.equal(lastVol(ad), 1)
+
+  // Next track fades in smoothly from 0
+  ctrl.playNext()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(lastVol(ad), 0)
+  ad.emit('playing')
+  tick(800)
+  assert.equal(lastVol(ad), 1)
+
+  // Autoplay blocked fallback restores target volume and unmuteAutoplay fades in cleanly
+  ctrl.playPrevious()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(lastVol(ad), 0)
+  ad.emit('autoplayblocked')
+  assert.equal(ad.muted, true)
+  assert.equal(lastVol(ad), 1)
+  ctrl.unmuteAutoplay()
+  assert.equal(ad.muted, false)
+  assert.equal(lastVol(ad), 0)
+  tick(600)
+  assert.equal(lastVol(ad), 1)
+
+  // Muting before YouTube `playing` fires, then unmuting, restores full target volume
+  await ctrl.playTrack(YT_TRACK, [YT_TRACK, YT_TRACK_2])
+  const ad2 = adapters[adapters.length - 1]
+  assert.equal(lastVol(ad2), 0)
+  ctrl.setStreamMuted(true)
+  assert.equal(ad2.muted, true)
+  assert.equal(lastVol(ad2), 1)
+  ad2.emit('playing')
+  ctrl.setStreamMuted(false)
+  assert.equal(ad2.muted, false)
+  assert.equal(lastVol(ad2), 1)
 })

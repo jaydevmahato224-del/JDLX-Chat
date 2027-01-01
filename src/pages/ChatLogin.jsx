@@ -435,6 +435,7 @@ export default function ChatLogin() {
   const [termsAgreed, setTermsAgreed] = useState(false)
   const regFullName = joinFullName(regFirstName, regLastName)
   const dobStatus = regDob ? validateSignupDob(regDob) : null
+  const dobBlocked = Boolean(dobStatus && (!dobStatus.valid || (dobStatus.requiresParentPermission && !parentPermission)))
   const activeRegStep = SIGNUP_STEPS[regStep] || SIGNUP_STEPS[0]
   const activeRegStepId = activeRegStep.id
 
@@ -492,7 +493,7 @@ export default function ChatLogin() {
     setCpShowCurrent(false)
     setCpShowNew(false)
     setCpShowConfirm(false)
-  }, [authMode, PolicyPage])
+  }, [authMode, PolicyPage, regStep])
 
   // React StrictMode replays mount effects; a handoff code is single-use, so
   // make sure only the first invocation attempts the exchange.
@@ -567,23 +568,21 @@ export default function ChatLogin() {
   const goToRegStep = useCallback((nextIdx, direction) => {
     const clamped = Math.max(0, Math.min(SIGNUP_STEPS.length - 1, nextIdx))
     setErrorMsg('')
-    setRegStep((prev) => {
-      if (clamped === prev) return prev
-      setRegStepDir(direction || (clamped > prev ? 'forward' : 'backward'))
-      return clamped
-    })
+    setRegStepDir(direction)
+    setRegStep(clamped)
   }, [])
 
   const switchAuthMode = useCallback((nextMode) => {
     if (authActionBusy) return
-    if (googleSignupTicket && nextMode !== 'register') resetSignup()
+    if (authMode === 'register' && nextMode !== 'register') resetSignup()
+    if (authMode === 'signin' && nextMode !== 'signin') setLoginPassword('')
     if (nextMode === 'register' && authMode !== 'register') {
       setRegStep(0)
       setRegStepDir('forward')
     }
     setAuthMode(nextMode === 'register' && registrationClosed ? 'signin' : nextMode)
     setErrorMsg('')
-  }, [authActionBusy, authMode, googleSignupTicket, registrationClosed, resetSignup])
+  }, [authActionBusy, authMode, registrationClosed, resetSignup])
 
   // Branding may arrive after someone has already tapped Create account.
   useEffect(() => {
@@ -1027,8 +1026,9 @@ export default function ChatLogin() {
     const cleanPhone = regPhone.replace(/\D/g, '')
 
     if (stepIdx === 0) {
-      if (!cleanFullName || cleanFullName.length < 2) {
-        return 'Please enter your first name (at least 2 characters).'
+      if (!regFirstName.trim()) return 'Please enter your first name.'
+      if (cleanFullName.length < 2) {
+        return 'Please enter at least 2 characters for your name.'
       }
       return null
     }
@@ -1074,7 +1074,7 @@ export default function ChatLogin() {
       return null
     }
     return null
-  }, [regFullName, regUsername, regDob, parentPermission, regEmail, regPhone, regGender, regPassword, termsAgreed, googleSignupTicket, usernameStatus])
+  }, [regFirstName, regFullName, regUsername, regDob, parentPermission, regEmail, regPhone, regGender, regPassword, termsAgreed, googleSignupTicket, usernameStatus])
 
   const handleRegNext = useCallback(() => {
     if (authActionBusy) return
@@ -1103,103 +1103,31 @@ export default function ChatLogin() {
       return
     }
 
-    const cleanFullName = regFullName.trim()
+    // Re-check every step, including late availability results, with the
+    // same validation used by Continue. Preserve the draft on field errors.
+    for (let idx = 0; idx < SIGNUP_STEPS.length; idx += 1) {
+      const error = validateRegStep(idx)
+      if (error) {
+        if (idx !== regStep) goToRegStep(idx, 'backward')
+        setErrorMsg(error)
+        return
+      }
+    }
+
     const cleanUsername = regUsername.trim()
-    const cleanEmail = regEmail.trim().toLowerCase()
-    const cleanPhone = regPhone.replace(/\D/g, '')
     const dobCheck = validateSignupDob(regDob)
-
-    if (!cleanFullName || cleanFullName.length < 2) {
-      goToRegStep(0, 'backward')
-      setErrorMsg('Full Name is mandatory so contacts can identify you.')
-      return
+    const account = {
+      fullName: regFullName.trim(),
+      username: cleanUsername,
+      phone: regPhone.replace(/\D/g, ''),
+      gender: regGender,
+      dateOfBirth: dobCheck.iso,
+      parentalPermission: dobCheck.requiresParentPermission ? parentPermission : undefined,
+      password: regPassword,
     }
-
-    const usernameErr = getUsernameValidationError(cleanUsername)
-    if (usernameErr) {
-      goToRegStep(1, 'backward')
-      setErrorMsg(usernameErr)
-      return
-    }
-
-    if (!dobCheck.valid) {
-      goToRegStep(2, 'backward')
-      setErrorMsg(dobCheck.error)
-      return
-    }
-
-    if (dobCheck.requiresParentPermission && !parentPermission) {
-      goToRegStep(2, 'backward')
-      setErrorMsg('Please confirm you have parental or guardian permission to continue.')
-      return
-    }
-
-    if (!regGender) {
-      goToRegStep(3, 'backward')
-      setErrorMsg('Please select your gender.')
-      return
-    }
-
-    if (!cleanEmail || getEmailValidationError(cleanEmail)) {
-      goToRegStep(4, 'backward')
-      setErrorMsg('Please enter a valid email address.')
-      return
-    }
-
-    if (!cleanPhone) {
-      goToRegStep(4, 'backward')
-      setErrorMsg(
-        googleSignupTicket
-          ? 'Please enter your 10-digit mobile number to finish Google sign-up.'
-          : 'Mobile number is required so your contacts can find you on chat.'
-      )
-      return
-    }
-
-    if (cleanPhone.length !== 10) {
-      goToRegStep(4, 'backward')
-      setErrorMsg('Please enter a valid 10-digit mobile number.')
-      return
-    }
-
-    if (!termsAgreed) {
-      setErrorMsg('Please accept the Terms & Conditions to create an account.')
-      return
-    }
-
-    const passwordPolicyError = getPasswordPolicyError(regPassword)
-    if (passwordPolicyError) {
-      setErrorMsg(passwordPolicyError)
-      return
-    }
-
-    if (usernameStatus.available === false) {
-      goToRegStep(1, 'backward')
-      setErrorMsg(usernameStatus.message || 'Please choose an available username.')
-      return
-    }
-
     const result = googleSignupTicket
-      ? await completeGoogleSignup({
-          ticket: googleSignupTicket,
-          fullName: cleanFullName,
-          username: cleanUsername,
-          phone: cleanPhone,
-          gender: regGender,
-          dateOfBirth: dobCheck.iso,
-          parentalPermission: dobCheck.requiresParentPermission ? parentPermission : undefined,
-          password: regPassword
-        })
-      : await registerWithPassword({
-          fullName: cleanFullName,
-          username: cleanUsername,
-          email: cleanEmail,
-          phone: cleanPhone,
-          gender: regGender,
-          dateOfBirth: dobCheck.iso,
-          parentalPermission: dobCheck.requiresParentPermission ? parentPermission : undefined,
-          password: regPassword
-        })
+      ? await completeGoogleSignup({ ...account, ticket: googleSignupTicket })
+      : await registerWithPassword({ ...account, email: regEmail.trim().toLowerCase() })
 
     if (result.success) {
       acceptTerms()
@@ -1209,6 +1137,14 @@ export default function ChatLogin() {
       if (wantsPasswordChange) navigate('/chat', { replace: true })
     } else {
       const msg = result.error || 'Registration failed. Please check your information.'
+      // An expired Google ticket cannot be repaired by editing a read-only
+      // email or resubmitting the final step. Offer a fresh sign-in.
+      if (googleSignupTicket && (result.status === 401 || /sign in with Google again/i.test(msg))) {
+        resetSignup()
+        setAuthMode('signin')
+        setErrorMsg(msg)
+        return
+      }
       const targetStep = getSignupStepForError(msg)
       if (targetStep === 1) {
         setUsernameEdited(true)
@@ -1332,7 +1268,7 @@ export default function ChatLogin() {
     ? getSignupBuddyGuide({
         stepId: activeRegStepId,
         firstName: regFirstName,
-        fullNameValid: regFullName.trim().length >= 2,
+        fullNameValid: Boolean(regFirstName.trim()) && regFullName.trim().length >= 2,
         usernameStatus,
         autoSuggesting,
         dobStatus,
@@ -1940,12 +1876,8 @@ export default function ChatLogin() {
                 <div className="space-y-3">
                   {/* Interactive step progress bar (tap completed steps to jump back) */}
                   <div
-                    role="progressbar"
-                    aria-label="Account creation progress"
-                    aria-valuemin={1}
-                    aria-valuemax={SIGNUP_STEPS.length}
-                    aria-valuenow={regStep + 1}
-                    aria-valuetext={`Step ${regStep + 1} of ${SIGNUP_STEPS.length}: ${activeRegStep.label}`}
+                    role="group"
+                    aria-label={`Account creation, step ${regStep + 1} of ${SIGNUP_STEPS.length}: ${activeRegStep.label}`}
                     className="grid grid-cols-6 gap-1.5"
                   >
                     {SIGNUP_STEPS.map((step, idx) => {
@@ -1955,11 +1887,12 @@ export default function ChatLogin() {
                         <button
                           key={step.id}
                           type="button"
-                          disabled={idx > regStep || authActionBusy}
+                          aria-current={active ? 'step' : undefined}
+                          disabled={!done || authActionBusy}
                           onClick={() => goToRegStep(idx, 'backward')}
                           aria-label={done ? `Go back to ${step.label}` : step.label}
                           title={done ? `Back to ${step.label}` : step.label}
-                          className={`group flex h-4 items-center ${done ? 'cursor-pointer' : 'cursor-default'}`}
+                          className={`group flex h-6 items-center ${done ? 'cursor-pointer' : 'cursor-default'}`}
                         >
                           <span
                             className={`relative block h-1.5 w-full overflow-hidden rounded-full ${
@@ -2189,7 +2122,7 @@ export default function ChatLogin() {
                         if (errorMsg) setErrorMsg('')
                         setLoginIdentifier(e.target.value)
                       }}
-                      className={`min-w-0 flex-1 bg-transparent py-2.5 text-sm font-medium placeholder:font-normal focus:outline-none ${
+                      className={`no-focus-outline min-w-0 flex-1 bg-transparent py-2.5 text-sm font-medium placeholder:font-normal focus:outline-none ${
                         isLight
                           ? 'text-slate-900 placeholder:text-slate-400'
                           : 'text-white placeholder:text-zinc-500'
@@ -2594,7 +2527,7 @@ export default function ChatLogin() {
                             placeholder="your_handle"
                             value={regUsername}
                             onChange={(e) => handleUsernameChange(e.target.value)}
-                            className={`min-w-0 flex-1 bg-transparent px-3 py-3 font-mono text-[15px] font-semibold placeholder:font-normal focus:outline-none ${
+                            className={`no-focus-outline min-w-0 flex-1 bg-transparent px-3 py-3 font-mono text-[15px] font-semibold placeholder:font-normal focus:outline-none ${
                               isLight
                                 ? 'text-slate-900 placeholder:text-slate-400'
                                 : 'text-white placeholder:text-zinc-500'
@@ -2646,7 +2579,7 @@ export default function ChatLogin() {
                                     type="button"
                                     disabled={selected || authActionBusy}
                                     onClick={() => handleSelectUsernameSuggestion(item)}
-                                    className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-3 py-1.5 font-mono text-xs font-semibold transition-all active:scale-95 ${
+                                    className={`inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full border px-3 py-1.5 font-mono text-xs font-semibold transition-all active:scale-95 ${
                                       selected
                                         ? isLight
                                           ? 'border-amber-400 bg-amber-50 text-amber-900'
@@ -2656,7 +2589,7 @@ export default function ChatLogin() {
                                           : 'border-white/[0.1] bg-white/[0.04] text-zinc-200 hover:border-amber-400/35 hover:bg-white/[0.08]'
                                     }`}
                                   >
-                                    <span>@{item}</span>
+                                    <span className="break-all">@{item}</span>
                                   </button>
                                 )
                               })}
@@ -2711,14 +2644,7 @@ export default function ChatLogin() {
                           onChange={(iso) => {
                             if (errorMsg) setErrorMsg('')
                             setRegDob(iso)
-                            if (!iso) {
-                              setParentPermission(false)
-                              return
-                            }
-                            const nextCheck = validateSignupDob(iso)
-                            if (!nextCheck.requiresParentPermission) {
-                              setParentPermission(false)
-                            }
+                            setParentPermission(false)
                           }}
                         />
 
@@ -2775,6 +2701,9 @@ export default function ChatLogin() {
                           </div>
                         )}
 
+                        {dobStatus && !dobStatus.valid && !dobStatus.blockedUnder13 && (
+                          <p role="alert" className="text-xs font-semibold text-rose-500">{dobStatus.error}</p>
+                        )}
                         {dobStatus?.blockedUnder13 && (
                           <div className="space-y-3">
                             <div
@@ -2798,9 +2727,9 @@ export default function ChatLogin() {
                       <div className="jdlx-step-stagger-2 pt-1">
                         <button
                           type="submit"
-                          disabled={Boolean(dobStatus?.blockedUnder13 || (dobStatus?.requiresParentPermission && !parentPermission))}
+                          disabled={dobBlocked}
                           className={`ui-btn ui-btn-primary min-h-[50px] w-full rounded-full text-[15px] font-bold shadow-[0_14px_30px_-10px_rgba(245,158,11,0.5)] touch-manipulation ${
-                            dobStatus?.blockedUnder13 || (dobStatus?.requiresParentPermission && !parentPermission)
+                            dobBlocked
                               ? 'cursor-not-allowed opacity-50'
                               : ''
                           }`}
@@ -2851,7 +2780,7 @@ export default function ChatLogin() {
                                   if (errorMsg) setErrorMsg('')
                                   setRegGender(opt.value)
                                 }}
-                                className={`flex min-h-[60px] cursor-pointer items-center justify-between gap-2 rounded-2xl border px-4 py-3.5 text-left text-[13.5px] font-bold transition-all duration-150 active:scale-[0.97] ${
+                                className={`flex min-h-[60px] cursor-pointer items-center justify-between gap-2 rounded-2xl border px-3 py-3.5 text-left text-[13.5px] sm:px-4 font-bold transition-all duration-150 active:scale-[0.97] ${
                                   selected
                                     ? isLight
                                       ? 'border-amber-500 bg-amber-50 text-amber-950 shadow-sm ring-1 ring-amber-400/40'
@@ -2861,7 +2790,7 @@ export default function ChatLogin() {
                                       : 'border-white/[0.1] bg-white/[0.04] text-zinc-200 hover:border-white/25 hover:bg-white/[0.07]'
                                 }`}
                               >
-                                <span className="truncate">{opt.label}</span>
+                                <span className="min-w-0 leading-snug">{opt.label}</span>
                                 <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-all ${
                                   selected
                                     ? isLight
@@ -2891,7 +2820,7 @@ export default function ChatLogin() {
                     </>
                   )}
 
-                  {/* STEP 4: EMAIL & MOBILE CONTACT */}
+                  {/* STEP 5: EMAIL & MOBILE CONTACT */}
                   {activeRegStepId === 'contact' && (
                     <>
                       <div className="space-y-1">
@@ -2983,7 +2912,7 @@ export default function ChatLogin() {
                               value={formatIndianPhone(regPhone)}
                               onChange={handlePhoneChange}
                               required
-                              className={`min-w-0 flex-1 bg-transparent px-3 py-3 text-[15px] font-medium tracking-wide placeholder:font-normal focus:outline-none ${
+                              className={`no-focus-outline min-w-0 flex-1 bg-transparent px-3 py-3 text-[15px] font-medium tracking-wide placeholder:font-normal focus:outline-none ${
                                 isLight
                                   ? 'text-slate-900 placeholder:text-slate-400'
                                   : 'text-white placeholder:text-zinc-500'
@@ -3008,7 +2937,7 @@ export default function ChatLogin() {
                     </>
                   )}
 
-                  {/* STEP 5: PASSWORD & TERMS (FINISH) */}
+                  {/* STEP 6: PASSWORD & TERMS (FINISH) */}
                   {activeRegStepId === 'security' && (
                     <>
                       <div className="space-y-1">

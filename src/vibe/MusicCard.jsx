@@ -58,7 +58,7 @@ function TrackControls({ track, details, onPlaying }) {
   const inRoom = useSocial(s => Boolean(s.room))
   const toggle = () => {
     if (useSocial.getState().room) return openMusic('room')
-    if (active) vibePlayer.pause()
+    if (active) vibePlayer.pause({ fade: true })
     else if (state) vibePlayer.togglePlayPause()
     else vibePlayer.playTrack(track, [track])
   }

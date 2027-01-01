@@ -389,12 +389,13 @@ export async function getAdminInnovationAnalytics() {
 
 // ── Help & Support ticket inbox ──
 
-export async function getAdminSupportTickets({ status = 'all', category = '', priority = '', q = '' } = {}) {
+export async function getAdminSupportTickets({ status = 'all', category = '', priority = '', q = '', limit = 0 } = {}) {
   const params = new URLSearchParams()
   if (status && status !== 'all') params.set('status', status)
   if (category) params.set('category', category)
   if (priority) params.set('priority', priority)
   if (q) params.set('q', q)
+  if (Number.isFinite(limit) && limit > 0) params.set('limit', String(limit))
   const qs = params.toString() ? `?${params.toString()}` : ''
   const res = await adminFetch(`/admin/support/tickets${qs}`)
   const json = await res.json().catch(() => null)

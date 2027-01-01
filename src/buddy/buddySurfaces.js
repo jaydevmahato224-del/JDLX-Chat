@@ -33,6 +33,9 @@ export const BUDDY_HINT_TARGETS = Object.freeze({
   alert_nudge_context: Object.freeze([
     { selector: '[data-buddy-feature="alert_nudge"]', kind: 'control', feature: 'alert_nudge' },
   ]),
+  hidden_chats_access: Object.freeze([
+    { selector: '[data-buddy-feature="all_chats_pill"]', kind: 'control', feature: 'all_chats_pill', preferSide: 'below' },
+  ]),
   vibe_first_use: Object.freeze([
     { selector: '.jdlx-vibe-page .vd-track[data-current="true"]', kind: 'grid_card', feature: 'vibe_track' },
     { selector: '.jdlx-vibe-page .vd-track', kind: 'grid_card', feature: 'vibe_track' },
@@ -297,6 +300,11 @@ export function computeSurfacePerchSeat(rect, {
     const canSitBelow = clipBottom - rect.bottom >= spriteSize + 6
     const centerY = rect.top + (rect.height - spriteSize) / 2
 
+    if (preferSide === 'below' && canSitBelow) {
+      const x = Math.round(clampNum(centerTargetX - spriteSize / 2, minX, maxX))
+      const y = Math.round(clampNum(rect.bottom + 8, minY, maxY))
+      return { x, y, facing: 'right', anchorMode: 'below', kind, feature }
+    }
     if ((preferSide === 'left' || (preferSide === 'auto' && spaceLeft >= spaceRight)) && spaceLeft >= spriteSize + 12) {
       const x = Math.round(clampNum(rect.left - spriteSize - 8, minX, maxX))
       const y = Math.round(clampNum(centerY, minY, maxY))
@@ -584,6 +592,7 @@ export function findHintTarget(doc, hintId, {
         bounds,
         spriteSize,
         avoidTopRightPx: spec.feature === 'vibe_track' ? 42 : 16,
+        preferSide: spec.preferSide || 'auto',
       })
       if (!seat) continue
       return {

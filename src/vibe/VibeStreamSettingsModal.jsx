@@ -23,7 +23,7 @@ import { muteTogether, openMusic, setRoomVideoQuality, useSocial } from './socia
 import { useDefaultHome } from './useDefaultHome'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { VIBE_PLAYBACK_SPEEDS } from './vibePlayerController'
-import { YT_QUALITY_LEVELS, describeYouTubeQuality, formatYouTubeQuality } from './youtubePlayerAdapter'
+import { describeYouTubeQuality } from './youtubePlayerAdapter'
 
 function connection() {
   return typeof navigator === 'undefined' ? null :
@@ -48,9 +48,9 @@ function readNetworkSummary() {
 }
 
 /**
- * Unified 3-dot stream & quality settings sheet for JDLX Vibe.
- * Controls video quality, slow-network auto-downgrade, data saver,
- * solo audio playback speed, autoplay-next, mute, and quick actions.
+ * Unified 3-dot stream settings sheet for JDLX Vibe.
+ * Controls slow-network auto-downgrade, data saver, solo audio playback speed,
+ * autoplay-next, mute, and quick actions.
  */
 function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
   const player = useVibePlayerState()
@@ -69,7 +69,6 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
     currentTrack,
     queue = [],
     offline = false,
-    videoQuality = 'auto',
     autoQualityDrop = true,
     dataSaver = false,
     playbackSpeed = 1,
@@ -79,7 +78,6 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
   } = player
 
   const isAdminInTogether = Boolean(room?.mode === 'together' && String(room.host_id) === String(uid))
-  const isListenerInTogether = Boolean(room?.mode === 'together' && !isAdminInTogether)
   const canShareQuality = isAdminInTogether && !away && !room.waiting && !room.held
   const displayedSpeed = room ? 1 : playbackSpeed
   const isYouTube = currentTrack?.playback_provider === 'youtube' || room?.track?.playback_provider === 'youtube'
@@ -93,14 +91,6 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
     : currentTrack.playback_provider === 'youtube'
       ? 'YouTube stream'
       : 'JDLX audio stream'
-
-  const selectQuality = (value) => {
-    if (isAdminInTogether) {
-      setRoomVideoQuality(value)
-    } else {
-      vibePlayer.setVideoQuality(value)
-    }
-  }
 
   const toggleMute = () => {
     if (mutedByAutoplay && !streamMuted) {
@@ -151,7 +141,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             <SlidersHorizontal size={17} />
           </span>
           <div className="vd-stream-head-copy">
-            <h2 id="vd-stream-settings-title" tabIndex={-1}>Stream &amp; quality</h2>
+            <h2 id="vd-stream-settings-title" tabIndex={-1}>Stream settings</h2>
             <small>Applies across songs and videos</small>
           </div>
           <button
@@ -170,10 +160,12 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
               <small>Source</small>
               <strong>{sourceLabel}</strong>
             </div>
-            <div className="vd-stream-status-item">
-              <small>{isYouTube ? 'YouTube reports' : 'Preferred quality'}</small>
-              <strong>{isYouTube ? quality.reported || 'Unknown' : quality.preferred}</strong>
-            </div>
+            {isYouTube && quality.reported && (
+              <div className="vd-stream-status-item">
+                <small>YouTube reports</small>
+                <strong>{quality.reported}</strong>
+              </div>
+            )}
             <div className="vd-stream-status-item">
               <small>Network</small>
               <strong className="vd-stream-net">
@@ -183,42 +175,11 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             </div>
           </div>
 
-          <div className="vd-stream-group" role="group" aria-label="Video streaming quality">
-            <div className="vd-stream-group-head">
-              <strong>Video quality preference</strong>
-              <span className="vd-stream-badge">{quality.preferred}</span>
-            </div>
-            <div className="vd-stream-chips">
-              {YT_QUALITY_LEVELS.map((level) => (
-                <button
-                  key={level.value}
-                  type="button"
-                  className="vd-stream-chip"
-                  aria-pressed={videoQuality === level.value}
-                  disabled={canShareQuality && busy}
-                  onClick={() => selectQuality(level.value)}
-                >
-                  {level.label}
-                </button>
-              ))}
-            </div>
-            <small className="vd-stream-note">
-              {canShareQuality
-                ? 'Shares your preference with the room. '
-                : isAdminInTogether
-                  ? 'Local only until both listeners return to the chat. '
-                : isListenerInTogether
-                  ? `Admin set ${formatYouTubeQuality(room?.video_quality || 'auto')}. Adjusts this device only. `
-                  : ''}
-              {quality.hint}
-            </small>
-          </div>
-
           <div className="vd-stream-group" role="group" aria-label="Playback and data preferences">
             <label className="vd-stream-switch">
               <span>
-                <strong>Auto-lower on slow internet</strong>
-                <small>On Auto, request lower quality when buffering or on 2G/3G</small>
+                <strong>Auto-lower quality on slow internet</strong>
+                <small>When set to Auto quality, automatically request lower resolution when buffering or on 2G/3G networks to maintain smooth playback.</small>
               </span>
               <input
                 type="checkbox"
@@ -230,8 +191,8 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
 
             <label className="vd-stream-switch">
               <span>
-                <strong>Data saver (240p target)</strong>
-                <small>On Auto, prefer 240p or lower</small>
+                <strong>Data saver mode (240p target)</strong>
+                <small>Prefer 240p or lower resolution to reduce mobile data usage. Recommended for limited data plans or slow connections.</small>
               </span>
               <input
                 type="checkbox"
@@ -244,13 +205,18 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             <label className="vd-stream-switch">
               <span>
                 <strong>Autoplay next track</strong>
-                <small>{room ? 'Follows the shared queue while listening together' : 'Play the next song in queue automatically'}</small>
+                <small>
+                  {room 
+                    ? 'Queue playback is managed by the room host while listening together. This setting applies only to solo listening.' 
+                    : 'Automatically play the next song in your queue when the current track ends.'}
+                </small>
               </span>
               <input
                 type="checkbox"
                 role="switch"
                 checked={room ? true : autoPlayNext}
                 disabled={Boolean(room)}
+                aria-disabled={Boolean(room)}
                 onChange={(e) => vibePlayer.setAutoPlayNext(e.target.checked)}
               />
             </label>
@@ -258,7 +224,11 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             <label className="vd-stream-switch">
               <span>
                 <strong>Mute playback</strong>
-                <small>{mutedByAutoplay && !streamMuted ? 'Muted by browser autoplay · toggle to unmute' : 'Silence audio and video output locally'}</small>
+                <small>
+                  {mutedByAutoplay && !streamMuted 
+                    ? 'Currently muted by browser autoplay policy. Toggle to unmute and enable sound.' 
+                    : 'Silence all audio and video output on this device. Other participants cannot see your mute status.'}
+                </small>
               </span>
               <input
                 type="checkbox"
@@ -285,6 +255,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                   className="vd-stream-chip"
                   disabled={Boolean(room) || isYouTube}
                   aria-pressed={displayedSpeed === speed}
+                  aria-disabled={Boolean(room) || isYouTube}
                   onClick={() => vibePlayer.setPlaybackSpeed(speed)}
                 >
                   {speed}×
@@ -293,10 +264,10 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             </div>
             <small className="vd-stream-note">
               {room
-                ? 'Locked at 1× while listening together so playback stays in sync.'
+                ? 'Playback speed is locked at 1× while listening together to keep all participants in sync.'
                 : isYouTube
-                  ? 'Applies to JDLX audio tracks; YouTube videos use native player speed.'
-                  : 'Adjust speed for solo JDLX audio streaming.'}
+                  ? 'Speed control applies only to JDLX audio tracks. YouTube videos use the native player speed controls.'
+                  : 'Adjust playback speed for JDLX audio tracks (0.75× to 1.5×).'}
             </small>
           </div>
 
@@ -332,10 +303,10 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             </div>
             <small className="vd-stream-note">
               {!uid
-                ? 'Sign in to save a default home page on this device.'
+                ? 'Sign in to save your preferred home page on this device.'
                 : defaultHome === 'vibe'
-                  ? 'JDLX Chat will open directly on Vibe when you launch the app on this device.'
-                  : 'Choose which page opens first when you launch the app on this device.'}
+                  ? 'JDLX Chat will open directly on the Vibe music player when you launch the app on this device.'
+                  : 'JDLX Chat will open on your conversations list when you launch the app. Change this anytime from settings.'}
             </small>
           </div>
 

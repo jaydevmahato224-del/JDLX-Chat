@@ -42,7 +42,8 @@ import {
   Share2,
   Copy,
   Clock,
-  MessageCircle,  MessageSquare, 
+  MessageCircle,  MessageSquare,
+  MessageSquareHeart,
   Ban,
   Flag,
   Mic,
@@ -106,7 +107,7 @@ import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
 import { getPendingUpload, nextLocalMessageId, pendingMediaForRoom } from '../store/pendingMedia'
 import { matchesChatRow, pickLocalSendStatus, resolveChatRowPreview } from '../utils/chatListPreview'
-import { apiFetch, getMemoryChatToken, refreshChatAccessToken } from '../utils/apiFetch'
+import { apiFetch, getChatSessionEpoch, getMemoryChatToken, refreshChatAccessToken } from '../utils/apiFetch'
 import {
   compressImageForChat,
   compressAvatarImage,
@@ -143,6 +144,7 @@ import {
 } from '../utils/uploadHelpers'
 import { transcodeVideoFile } from '../utils/videoTrimCompress'
 import { sameId } from '../utils/ids'
+import { editProfileField, profileChanges, profileEditorValues } from '../utils/profileEdits'
 import { directChatTitle, isOwnChatMessage, matchesChatAccount } from '../utils/messageSender'
 import {
   decryptMessageForRoom,
@@ -416,6 +418,7 @@ import { mergeRoomCallsWithMessages } from '../utils/callTimelineHelpers'
 const loadCallHistory = () => import('../components/CallHistorySheet')
 const loadMemories = () => import('../components/MemoriesModal')
 const loadStatusComposer = () => import('../components/StatusComposerModal')
+const loadFeedbackModal = () => import('../components/FeedbackModal')
 
 // Intl formatters are expensive to construct. Reuse one per format instead of
 // building a new formatter for every timestamp on every render.
@@ -597,6 +600,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     peerLastDeliveredId,
     blockedUsers,
     blockedUsersLoading,
+    blockedUsersError,
     fetchBlockedUsers,
     blockUser,
     unblockUser,
@@ -896,6 +900,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   }, [])
   const [showMemoriesModal, setShowMemoriesModal] = useState(false)
   const [showGhostModal, setShowGhostModal] = useState(false)
+  const [showFeedbackModal, setShowFeedbackModal] = useState(false)
   const [showStatusComposer, setShowStatusComposer] = useState(false)
   const [showViewedStatuses, setShowViewedStatuses] = useState(false)
   const {
@@ -2282,12 +2287,17 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   // ── EDITABLE PROFILE & LUXURY SETTINGS STATE ──
   const [profileTab, setProfileTab] = useState('profile') // 'profile' | 'settings' | 'security'
-  const [editName, setEditName] = useState('')
-  const [editUsername, setEditUsername] = useState('')
+  const [profileDraft, setProfileDraft] = useState({})
+  const [dobDraft, setDobDraft] = useState(null)
   const [usernameError, setUsernameError] = useState('')
-  const [editBio, setEditBio] = useState('')
-  const [editGender, setEditGender] = useState('prefer_not_to_say')
-  const [editDob, setEditDob] = useState('')
+  const savedProfile = profileEditorValues(chatUser)
+  const profileFields = { ...savedProfile, ...profileDraft }
+  const changeProfileField = (field, value) => {
+    setProfileDraft((prev) => editProfileField(prev, savedProfile, field, value))
+  }
+  const profilePatch = profileChanges(profileDraft, savedProfile)
+  const hasProfileChanges = Object.keys(profilePatch).length > 0 ||
+    Boolean(dobDraft && (!dobDraft.iso || dobDraft.iso !== chatUser?.date_of_birth))
   const [isSavingDob, setIsSavingDob] = useState(false)
   const [isSavingProfile, setIsSavingProfile] = useState(false)
   const [isUploadingAvatar, setIsUploadingAvatar] = useState(false)
@@ -2431,66 +2441,72 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const [sessionsLoading, setSessionsLoading] = useState(false)
   const [sessionActionBusy, setSessionActionBusy] = useState('')
 
-  const loadChatSessions = useCallback(async () => {
-    setSessionsLoading(true)
-    try {
-      const res = await apiFetch('/chat/auth/sessions', { timeoutMs: 15000 })
-      const json = await res.json().catch(() => ({}))
-      if (res.ok && json?.success) setChatSessions(json?.data?.sessions || [])
-    } catch {
-      /* device list is non-critical; keep the last known list */
-    } finally {
-      setSessionsLoading(false)
-    }
-  }, [])
+  const [sessionsError, setSessionsError] = useState(false)
+  const sessionListVersion = useRef(0)
+  const sessionOwner = chatUser?.id
 
   useEffect(() => {
-    if (profileTab === 'security') loadChatSessions()
-  }, [profileTab, loadChatSessions])
+    setChatSessions([])
+    setSessionActionBusy('')
+    setSessionsError(false)
+    setSessionsLoading(false)
+    setStorageSummaryText('')
+    sessionListVersion.current++
+  }, [sessionOwner])
 
-  const revokeChatSession = useCallback(async (sessionId) => {
-    if (!sessionId || sessionActionBusy) return
-    setSessionActionBusy(sessionId)
+  const loadChatSessions = useCallback(async () => {
+    const version = ++sessionListVersion.current
+    const epoch = getChatSessionEpoch()
+    const current = () => version === sessionListVersion.current && epoch === getChatSessionEpoch()
+      && sameId(useChatStore.getState().chatUser?.id, sessionOwner)
+    setSessionsLoading(true)
+    setSessionsError(false)
     try {
-      const res = await apiFetch(`/chat/auth/sessions/${sessionId}/revoke`, {
-        method: 'POST',
-        timeoutMs: 15000,
-      })
-      const json = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(json?.error || json?.message || 'Could not sign out this device.')
-      if (json?.data?.current) {
-        // Device management already revoked this family on the server.
+      const res = await apiFetch('/chat/auth/sessions', { timeoutMs: 15000 })
+      const json = await res.json().catch(() => null)
+      if (!current()) return
+      if (!res.ok || !json?.success || !Array.isArray(json.data?.sessions)) {
+        setSessionsError(true)
+        return
+      }
+      setChatSessions(json.data.sessions)
+    } catch {
+      if (current()) setSessionsError(true)
+    } finally {
+      if (current()) setSessionsLoading(false)
+    }
+  }, [sessionOwner])
+
+  useEffect(() => {
+    if (showProfileDrawer && profileTab === 'security' && !sessionActionBusy) loadChatSessions()
+  }, [showProfileDrawer, profileTab, sessionActionBusy, loadChatSessions])
+
+  const revokeChatSession = useCallback(async (sessionId, others = false) => {
+    if ((!sessionId && !others) || sessionActionBusy || sessionsLoading) return
+    const epoch = getChatSessionEpoch()
+    const current = () => epoch === getChatSessionEpoch() && sameId(useChatStore.getState().chatUser?.id, sessionOwner)
+    if (!current()) return
+    setSessionActionBusy(others ? 'others' : sessionId)
+    const message = others ? 'Could not sign out other devices.' : 'Could not sign out this device.'
+    try {
+      const path = others ? 'revoke-others' : `${encodeURIComponent(sessionId)}/revoke`
+      const res = await apiFetch(`/chat/auth/sessions/${path}`, { method: 'POST', timeoutMs: 15000 })
+      const json = await res.json().catch(() => null)
+      if (!current()) return
+      if (!res.ok || !json?.success) throw new Error(json?.error || json?.message || message)
+      if (!others && json.data?.current) {
         chatLogout(true, 'local')
         navigate('/chat/login', { replace: true })
         return
       }
-      setChatSessions((prev) => prev.filter((session) => session.session_id !== sessionId))
-      toast.success('Device signed out')
+      setChatSessions((prev) => prev.filter((session) => others ? session.current : session.session_id !== sessionId))
+      toast.success(others ? 'Other devices signed out' : 'Device signed out')
     } catch (err) {
-      toast.error(err?.message || 'Could not sign out this device.')
+      if (current()) toast.error(err?.message || message)
     } finally {
-      setSessionActionBusy('')
+      if (current()) setSessionActionBusy('')
     }
-  }, [sessionActionBusy, chatLogout, navigate])
-
-  const revokeOtherChatSessions = useCallback(async () => {
-    if (sessionActionBusy) return
-    setSessionActionBusy('others')
-    try {
-      const res = await apiFetch('/chat/auth/sessions/revoke-others', {
-        method: 'POST',
-        timeoutMs: 15000,
-      })
-      const json = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(json?.error || json?.message || 'Could not sign out other devices.')
-      setChatSessions((prev) => prev.filter((session) => session.current))
-      toast.success('Other devices signed out')
-    } catch (err) {
-      toast.error(err?.message || 'Could not sign out other devices.')
-    } finally {
-      setSessionActionBusy('')
-    }
-  }, [sessionActionBusy])
+  }, [sessionOwner, sessionActionBusy, sessionsLoading, chatLogout, navigate])
 
   const formatSessionTime = useCallback((epochSeconds) => {
     if (!epochSeconds) return 'Unknown'
@@ -2518,30 +2534,27 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   // AudioContext for the whole app and one preference behind the toggle.
   const playChatSound = useCallback(() => playSound('receive'), [])
 
-  // Prefill editable fields when the Profile drawer opens (or the account
-  // changes). Deliberately keyed on the user id, not the whole `chatUser`
-  // object: an avatar upload or a background profile sync replaces that object
-  // and would otherwise wipe text the user is still typing in the form.
-  const profilePrefillUserId = chatUser?.id
+  // Keep drafts local to one account and drawer visit. Unedited fields
+  // follow the authenticated profile, including a late bio after login.
   useEffect(() => {
-    if (!showProfileDrawer) return
-    const currentUser = useChatStore.getState().chatUser
-    if (!currentUser) return
-    setEditName(currentUser.name || '')
-    setEditUsername(currentUser.username || '')
-    // Only show the saved about text. The "Hey there!…" default lives in the
-    // placeholder, so saving an untouched form no longer stores that sentence
-    // as if the user had written it.
-    setEditBio(currentUser.bio || '')
-    setEditGender(currentUser.gender || 'prefer_not_to_say')
-    setEditDob(currentUser.date_of_birth || '')
-    // The field is prefilled with a saved (already clean) handle, so any error
-    // left over from an earlier edit no longer applies.
+    setProfileDraft({})
+    setDobDraft(null)
     setUsernameError('')
+    setProfileTab('profile')
+  }, [chatUser?.id])
+
+  useEffect(() => {
+    if (!showProfileDrawer) {
+      setProfileDraft({})
+      setDobDraft(null)
+      setUsernameError('')
+      return
+    }
+    syncChatProfile()
     if (isCapacitorNative()) {
       getAppPermissionsStatus().then(setAppPermissions).catch(() => {})
     }
-  }, [showProfileDrawer, profilePrefillUserId])
+  }, [showProfileDrawer, chatUser?.id, syncChatProfile])
 
   // Reset contact rename & note draft states when modal closes
   useEffect(() => {
@@ -2599,6 +2612,25 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         ? 'Lock-screen incoming calls enabled'
         : 'Lock-screen incoming calls disabled'
     )
+  }
+
+  const handleDownloadDestination = (destination) => {
+    const next = setDownloadDestination(destination)
+    const saved = getDownloadDestination()
+    setDownloadDestinationState(saved)
+    if (next !== saved) {
+      toast.error('Could not save the download preference on this device.')
+      return
+    }
+    triggerHaptic('light')
+    const message = isCapacitorNative()
+      ? next === 'gallery' ? 'Downloads will save to Gallery' : 'Downloads will stay inside JDLX Chat'
+      : 'Your browser controls where web downloads are saved.'
+    toast(message, {
+      icon: !isCapacitorNative() ? 'ℹ️' : next === 'gallery' ? '🖼️' : '🔒',
+      duration: 2500,
+      style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
+    })
   }
 
   const handleToggleDoodle = (enabled) => {
@@ -2700,6 +2732,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     const file = e.target.files?.[0]
     if (!file || isUploadingAvatar) return
     const userId = chatUser?.id
+    const epoch = getChatSessionEpoch()
     setIsUploadingAvatar(true)
     try {
       const check = await validateChatUploadFile(file, { allowedKinds: ['image'] })
@@ -2708,7 +2741,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         return
       }
       const compressedAvatar = await compressAvatarImage(file)
-      if (!sameId(useChatStore.getState().chatUser?.id, userId)) return
+      if (epoch !== getChatSessionEpoch() || !sameId(useChatStore.getState().chatUser?.id, userId)) return
       const res = await uploadProfileAvatar(compressedAvatar)
       if (res.success) {
         toast.success('Profile avatar updated successfully!')
@@ -2723,72 +2756,38 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
   }
 
-  const handleSaveProfile = async (e) => {
-    e?.preventDefault?.()
-    if (!editName.trim()) {
+  const handleSaveProfile = async ({ birthday, birthdayOnly = false }) => {
+    if (isSavingDob || isSavingProfile) return false
+    if (!birthdayOnly && !profileFields.name.trim()) {
       toast.error('Full Name cannot be empty')
-      return
-    }
-    if (editDob) {
-      const { validateSignupDob } = await import('../utils/birthdayWish')
-      const dobCheck = validateSignupDob(editDob)
-      if (!dobCheck.valid) {
-        toast.error(dobCheck.error)
-        return
-      }
-    }
-    setIsSavingProfile(true)
-    try {
-      const payload = {
-        name: editName.trim(),
-        username: editUsername.trim() || '',
-        bio: editBio.trim(),
-        gender: editGender,
-      }
-      if (editDob) payload.date_of_birth = editDob
-      const res = await updateChatProfile(payload)
-      if (res.success) {
-        setUsernameError('')
-        if (editDob) {
-          const { clearDobSetupPromptSnooze } = await import('../utils/birthdayWish')
-          clearDobSetupPromptSnooze(chatUser?.id, typeof localStorage !== 'undefined' ? localStorage : null)
-        }
-        toast.success('Profile updated successfully!')
-      } else {
-        toast.error(res.error || 'Failed to update profile')
-      }
-    } catch (err) {
-      toast.error(err.message || 'Error updating profile')
-    } finally {
-      setIsSavingProfile(false)
-    }
-  }
-
-  const handleSaveDobOnly = async (dobIso) => {
-    const { clearDobSetupPromptSnooze, isBirthdayToday, validateSignupDob } = await import('../utils/birthdayWish')
-    const dobCheck = validateSignupDob(dobIso)
-    if (!dobCheck.valid) {
-      toast.error(dobCheck.error)
       return false
     }
-    setIsSavingDob(true)
+    if (!birthday && !Object.keys(profilePatch).length) {
+      setProfileDraft({})
+      toast('Your profile is up to date.')
+      return true
+    }
+    const setSaving = birthdayOnly ? setIsSavingDob : setIsSavingProfile
+    setSaving(true)
     try {
-      const res = await updateChatProfile({ date_of_birth: dobCheck.iso })
+      const payload = birthdayOnly ? birthday : { ...profilePatch, ...birthday }
+      const res = await updateChatProfile(payload)
       if (!res.success) {
-        toast.error(res.error || 'Could not update birthday')
+        if (payload.username && /username|handle/i.test(res.error || '')) setUsernameError(res.error)
+        toast.error(res.error || (birthdayOnly ? 'Could not update birthday' : 'Failed to update profile'))
         return false
       }
-      clearDobSetupPromptSnooze(chatUser?.id, typeof localStorage !== 'undefined' ? localStorage : null)
-      toast.success('Birthday updated!')
-      if (isBirthdayToday(dobCheck.iso).isBirthday) {
-        window.dispatchEvent(new CustomEvent('jdlx:replay-birthday-wish'))
+      if (!birthdayOnly) {
+        setProfileDraft({})
+        setUsernameError('')
       }
+      toast.success(birthdayOnly ? 'Birthday updated!' : 'Profile updated successfully!')
       return true
     } catch (err) {
-      toast.error(err.message || 'Error updating birthday')
+      toast.error(err.message || 'Error updating profile')
       return false
     } finally {
-      setIsSavingDob(false)
+      setSaving(false)
     }
   }
 
@@ -3525,8 +3524,78 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     persistDeletedRooms(next)
   }, [conversations, deletedRooms, persistDeletedRooms])
 
-  // Thumb filter tabs for sidebar ('all' | 'unread' | 'pinned' | 'hidden')
+  // Thumb filter tabs for sidebar ('all' | 'unread' | 'pinned' | 'friends' | 'hidden')
+  // Note: 'hidden' is intentionally NOT shown as a visible tab pill so others
+  // glancing at the phone cannot spot it; the owner opens it via press-and-hold on "All".
   const [conversationTabFilter, setConversationTabFilter] = useState('all')
+  const conversationTabFilterRef = useRef(conversationTabFilter)
+  conversationTabFilterRef.current = conversationTabFilter
+  const [isHoldingAllReveal, setIsHoldingAllReveal] = useState(false)
+  const [hiddenGuideUrgent, setHiddenGuideUrgent] = useState(false)
+  const [buddyHiddenUnlockTick, setBuddyHiddenUnlockTick] = useState(0)
+  const [listReturnPulse, setListReturnPulse] = useState(false)
+  const prevTabFilterRef = useRef(conversationTabFilter)
+  const pendingFirstHiddenUnlockRef = useRef(false)
+  const allHoldDelayTimerRef = useRef(null)
+  const allHoldUnlockTimerRef = useRef(null)
+  const allHoldStartRef = useRef(null)
+  const suppressAllClickRef = useRef(false)
+
+  const clearAllHoldTimers = useCallback(() => {
+    if (allHoldDelayTimerRef.current) {
+      clearTimeout(allHoldDelayTimerRef.current)
+      allHoldDelayTimerRef.current = null
+    }
+    if (allHoldUnlockTimerRef.current) {
+      clearTimeout(allHoldUnlockTimerRef.current)
+      allHoldUnlockTimerRef.current = null
+    }
+    allHoldStartRef.current = null
+    setIsHoldingAllReveal(false)
+  }, [])
+
+  useEffect(() => () => clearAllHoldTimers(), [clearAllHoldTimers])
+
+  // Track smooth return settle when closing Hidden Space back to the inbox
+  useEffect(() => {
+    const prev = prevTabFilterRef.current
+    prevTabFilterRef.current = conversationTabFilter
+    if (prev === 'hidden' && conversationTabFilter === 'all') {
+      setListReturnPulse(true)
+      const t = setTimeout(() => setListReturnPulse(false), 260)
+      return () => clearTimeout(t)
+    }
+    return undefined
+  }, [conversationTabFilter])
+
+  // Auto-close Hidden Space whenever the app goes to background or locks
+  useEffect(() => {
+    const closeIfHidden = () => {
+      if (document.visibilityState === 'hidden' && conversationTabFilterRef.current === 'hidden') {
+        clearAllHoldTimers()
+        setConversationTabFilter('all')
+      }
+    }
+    document.addEventListener('visibilitychange', closeIfHidden)
+    return () => document.removeEventListener('visibilitychange', closeIfHidden)
+  }, [clearAllHoldTimers])
+
+  useEffect(() => {
+    if (appLockEnabled && !appLockUnlocked && conversationTabFilter === 'hidden') {
+      clearAllHoldTimers()
+      setConversationTabFilter('all')
+    }
+  }, [appLockEnabled, appLockUnlocked, conversationTabFilter, clearAllHoldTimers])
+
+  // Clear urgent flag once Buddy has delivered the first-time hidden guide
+  useEffect(() => {
+    if (
+      hiddenGuideUrgent &&
+      (buddyPrefs.seenHints?.hidden_chats_access || buddyPrefs.dismissedHints?.hidden_chats_access || conversationTabFilter === 'hidden')
+    ) {
+      setHiddenGuideUrgent(false)
+    }
+  }, [hiddenGuideUrgent, buddyPrefs.seenHints?.hidden_chats_access, buddyPrefs.dismissedHints?.hidden_chats_access, conversationTabFilter])
 
   const restoreHiddenRoom = useCallback((roomId) => {
     if (!roomId || roomId === 'jdlx-team') return false
@@ -3562,6 +3631,62 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   useEffect(() => {
     if (conversationTabFilter === 'hidden' && !hiddenConversations.length) setConversationTabFilter('all')
   }, [conversationTabFilter, hiddenConversations.length])
+
+  // Allow existing users with previously hidden chats to get the one-time
+  // celebratory reaction when they first test the press-and-hold reveal.
+  useEffect(() => {
+    if (
+      hiddenConversations.length > 0 &&
+      !buddyPrefs.seenHints?.hidden_chats_access &&
+      !buddyPrefs.dismissedHints?.hidden_chats_access
+    ) {
+      pendingFirstHiddenUnlockRef.current = true
+    }
+  }, [hiddenConversations.length, buddyPrefs.seenHints?.hidden_chats_access, buddyPrefs.dismissedHints?.hidden_chats_access])
+
+  const openHiddenSpace = useCallback(() => {
+    if (hiddenConversations.length === 0) return
+    clearAllHoldTimers()
+    triggerHaptic('medium')
+    setConversationTabFilter('hidden')
+    if (pendingFirstHiddenUnlockRef.current) {
+      pendingFirstHiddenUnlockRef.current = false
+      setBuddyHiddenUnlockTick((t) => t + 1)
+    }
+  }, [hiddenConversations.length, clearAllHoldTimers])
+
+  const handleAllPillPointerDown = useCallback((e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    if (conversationTabFilterRef.current === 'hidden' || hiddenConversations.length === 0) return
+    clearAllHoldTimers()
+    suppressAllClickRef.current = false
+    allHoldStartRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId }
+    // Quiet 140ms deadzone so normal taps never show any visual hint or flicker.
+    allHoldDelayTimerRef.current = setTimeout(() => {
+      allHoldDelayTimerRef.current = null
+      if (!allHoldStartRef.current) return
+      setIsHoldingAllReveal(true)
+      triggerHaptic('light')
+    }, 140)
+    allHoldUnlockTimerRef.current = setTimeout(() => {
+      allHoldUnlockTimerRef.current = null
+      if (!allHoldStartRef.current) return
+      suppressAllClickRef.current = true
+      openHiddenSpace()
+    }, 520)
+  }, [hiddenConversations.length, clearAllHoldTimers, openHiddenSpace])
+
+  const handleAllPillPointerMove = useCallback((e) => {
+    const start = allHoldStartRef.current
+    if (!start || start.pointerId !== e.pointerId) return
+    if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
+      clearAllHoldTimers()
+    }
+  }, [clearAllHoldTimers])
+
+  const handleAllPillPointerEnd = useCallback(() => {
+    clearAllHoldTimers()
+  }, [clearAllHoldTimers])
 
   const pinnedRoomIdsRef = useRef(pinnedRoomIds)
   pinnedRoomIdsRef.current = pinnedRoomIds
@@ -3600,11 +3725,26 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     persistHiddenRoomIds(next)
     const conv = (conversations || []).find((c) => sameId(c.id, roomId))
     const displayName = conv ? getContactDisplayName(conv) : 'this chat'
+    if (!isHidden) {
+      const firstTimeGuide = !buddyPrefs.seenHints?.hidden_chats_access && !buddyPrefs.dismissedHints?.hidden_chats_access
+      if (firstTimeGuide) {
+        pendingFirstHiddenUnlockRef.current = true
+        if (buddyPrefs.enabled && buddyPrefs.hintsEnabled) {
+          setHiddenGuideUrgent(true)
+        } else {
+          toast.success("Hidden. Hold 'All' anytime to view hidden chats.", {
+            icon: '🤫',
+            duration: 4200,
+          })
+          return
+        }
+      }
+    }
     toast.success(isHidden ? 'Restored to chat list' : `Hidden from chat list: ${displayName}`, {
       icon: isHidden ? '📥' : '📤',
       duration: 2000
     })
-  }, [conversations, getContactDisplayName, persistHiddenRoomIds])
+  }, [conversations, getContactDisplayName, persistHiddenRoomIds, buddyPrefs.seenHints, buddyPrefs.dismissedHints, buddyPrefs.enabled, buddyPrefs.hintsEnabled])
 
   // Swiped-open conversation row ID (mobile swipe to reveal Pin/Clear)
   const [openSwipeId, setOpenSwipeId] = useState(null)
@@ -3958,7 +4098,27 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     setGlobalSearchQuery('')
     setGlobalSearchResults([])
   }, 'input[type="search"], input[placeholder^="Search by @username"]')
-  const profileDialogRef = useDialogA11y(showProfileDrawer, () => setShowProfileDrawer(false))
+  const leaveProfile = (afterClose) => {
+    if (isSavingProfile || isSavingDob) {
+      toast('Saving your profile…', { id: 'profile-saving' })
+      return
+    }
+    const leave = () => {
+      setShowProfileDrawer(false)
+      afterClose?.()
+    }
+    if (!hasProfileChanges) return leave()
+    requestConfirm({
+      title: 'Discard profile changes?',
+      message: 'You have unsaved changes. Keep editing to save them before leaving.',
+      confirmLabel: 'Discard',
+      cancelLabel: 'Keep editing',
+      destructive: true,
+      onConfirm: leave,
+    })
+  }
+  const closeProfile = () => leaveProfile()
+  const profileDialogRef = useDialogA11y(showProfileDrawer, closeProfile)
   const manageStorageDialogRef = useDialogA11y(showManageStorageModal, () => setShowManageStorageModal(false))
   const notificationsDialogRef = useDialogA11y(showNotificationsDrawer, () => setShowNotificationsDrawer(false))
   const notificationSettingsDialogRef = useDialogA11y(showNotificationSettings, () => setShowNotificationSettings(false))
@@ -5133,11 +5293,12 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       try {
         await deferredPrompt.prompt()
         const choice = await deferredPrompt.userChoice
+        setDeferredPrompt(null)
         if (choice?.outcome === 'accepted') {
-          setDeferredPrompt(null)
           setIsPwaInstalled(true)
         }
       } catch {
+        setDeferredPrompt(null)
         setShowPwaInstallModal(true)
       }
     } else {
@@ -5208,7 +5369,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     blocked: Boolean(
       socialOpen || activeCall || callHistoryOpen || showProfileDrawer || appLockPinModalMode || showNotificationsDrawer
       || showAddFriendModal || showBroadcastComposer || showCreateGroupModal || showStatusComposer
-      || statusViewerState || showCapsuleModal || showMemoriesModal || showGhostModal
+      || statusViewerState || showCapsuleModal || showMemoriesModal || showGhostModal || showFeedbackModal
       || showNotificationSettings || showManageStorageModal || showPwaInstallModal || confirmDialog
       || showMobileListMenu || showFriendsMenu || friendQuickActionsTarget || imageSendModal || forwardMessage
       || selectedPreviewImage || showContactInfoModal || showReportModal || privacyShieldTarget
@@ -5922,6 +6083,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     || showCapsuleModal
     || showMemoriesModal
     || showGhostModal
+    || showFeedbackModal
     || showNotificationSettings
     || showManageStorageModal
     || statusViewerState
@@ -5961,6 +6123,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     || showCapsuleModal
     || showMemoriesModal
     || showGhostModal
+    || showFeedbackModal
     || showNotificationSettings
     || showManageStorageModal
     || statusViewerState
@@ -6399,6 +6562,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       showCapsuleModal,
       showMemoriesModal,
       showGhostModal,
+      showFeedbackModal,
       showStatusComposer,
       statusViewerState,
       showMoodModal,
@@ -6427,6 +6591,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       showNotificationsDrawer,
       showBroadcastComposer,
       showProfileDrawer,
+      closeProfile,
       showAddFriendModal,
       showAttachmentTray,
       showEmojiPicker,
@@ -6487,6 +6652,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
     if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
     if (s.showGhostModal) { setShowGhostModal(false); return true }
+    if (s.showFeedbackModal) { setShowFeedbackModal(false); return true }
     if (s.showMoodModal) { s.dismissMood(); return true }
     if (s.confirmDialog) { cancelConfirmDialog(); return true }
     if (s.imageSendModal?.items?.length) {
@@ -6515,7 +6681,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (s.showNotificationSettings) { setShowNotificationSettings(false); return true }
     if (s.showManageStorageModal) { setShowManageStorageModal(false); return true }
     if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return true }
-    if (s.showProfileDrawer) { setShowProfileDrawer(false); return true }
+    if (s.showProfileDrawer) { s.closeProfile(); return true }
     if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
     if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
     if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
@@ -6554,7 +6720,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       s.viewOnceMsg || s.videoSendModal || s.incomingShare
       || s.appOnlyNoticeTitle || s.privacyShieldTarget || s.statusViewerState
       || s.showStatusComposer || s.showCapsuleModal || s.showMemoriesModal
-      || s.showGhostModal || s.showMoodModal || s.confirmDialog
+      || s.showGhostModal || s.showFeedbackModal || s.showMoodModal || s.confirmDialog
       || s.imageSendModal?.items?.length || s.forwardMessage
       || s.selectedPreviewImage || s.friendQuickActionsTarget
       || s.showFriendsMenu || s.showMobileListMenu || s.showMobileChatMenu
@@ -9376,6 +9542,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   }
 
   const handleRequestPermissionFromSettings = async (alias) => {
+    if (requestingPermAlias) return
     setRequestingPermAlias(alias)
     try {
       if (alias === 'contacts') return await handleSyncContactsAction()
@@ -9570,15 +9737,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const pinnedConversationsCount = useMemo(() => {
     return visibleConversations.filter((c) => pinnedRoomIds.some((id) => sameId(id, c.id))).length
   }, [visibleConversations, pinnedRoomIds])
-
-  const hiddenUnreadConversationsCount = useMemo(() => {
-    return hiddenConversations.filter((c) => (c.unread_count || 0) > 0).length
-  }, [hiddenConversations])
-
-  const hiddenSearchMatchesCount = useMemo(() => {
-    if (!conversationFilter.trim()) return 0
-    return hiddenConversations.filter((c) => matchesConversationQuery(c)).length
-  }, [hiddenConversations, conversationFilter, matchesConversationQuery])
 
   const groupedMessages = useMemo(() => groupChatMessages(timelineItems), [timelineItems])
   groupedMessagesRef.current = groupedMessages
@@ -10461,9 +10619,14 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       typingLength: Math.min(500, length), typingSweetKind: detectSweetKeywordKind(buddyInput),
       errorTick: buddyErrorTick, celebrateTick: buddyCelebrateTick,
       canSetDefaultHome: Boolean(chatUser?.id), defaultHome,
+      hasHiddenChats: hiddenConversations.length > 0,
+      inHiddenView: conversationTabFilter === 'hidden',
+      hiddenChatsGuideUrgent: hiddenGuideUrgent,
+      hiddenUnlockCelebrateTick: buddyHiddenUnlockTick,
     }
   }, [showFirstFriendAction, buddyRoomEmpty, showStatusRings, showAttachmentTray, alertNudgeMode,
-    buddyInput, chatInteraction, mobileChatRoom, buddyErrorTick, buddyCelebrateTick, chatUser?.id, defaultHome])
+    buddyInput, chatInteraction, mobileChatRoom, buddyErrorTick, buddyCelebrateTick, chatUser?.id, defaultHome,
+    hiddenConversations.length, conversationTabFilter, hiddenGuideUrgent, buddyHiddenUnlockTick])
 
   const renderSharedMediaPanel = (activeConversation) => (
     <div
@@ -11179,6 +11342,21 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   onClick={() => {
                     triggerHaptic('light')
                     setShowMobileListMenu(false)
+                    setShowFeedbackModal(true)
+                  }}
+                  className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                  }`}
+                >
+                  <MessageSquareHeart className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                  <span>Send Feedback</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setShowMobileListMenu(false)
                     setShowProfileDrawer(true)
                   }}
                   className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
@@ -11459,16 +11637,38 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               )}
             </div>
 
-            {/* Clean minimal filter pills (All / Hidden / Unread / Pinned / Friends) */}
+            {/* Clean minimal filter pills (All / Unread / Pinned / Friends) */}
             <div className="flex flex-wrap items-center gap-1 pt-2.5 select-none">
               <button
                 type="button"
-                onClick={() => {
+                data-buddy-feature="all_chats_pill"
+                data-holding={isHoldingAllReveal ? 'true' : undefined}
+                onPointerDown={handleAllPillPointerDown}
+                onPointerMove={handleAllPillPointerMove}
+                onPointerUp={handleAllPillPointerEnd}
+                onPointerCancel={handleAllPillPointerEnd}
+                onPointerLeave={handleAllPillPointerEnd}
+                onContextMenu={(e) => {
+                  if (allHoldStartRef.current || isHoldingAllReveal) e.preventDefault()
+                }}
+                onKeyDown={(e) => {
+                  if (e.shiftKey && e.altKey && (e.key === 'H' || e.key === 'h') && hiddenConversations.length > 0) {
+                    e.preventDefault()
+                    if (conversationTabFilter === 'hidden') setConversationTabFilter('all')
+                    else openHiddenSpace()
+                  }
+                }}
+                onClick={(e) => {
+                  if (suppressAllClickRef.current) {
+                    e.preventDefault()
+                    suppressAllClickRef.current = false
+                    return
+                  }
                   triggerHaptic('light')
                   setConversationTabFilter('all')
                 }}
                 aria-pressed={conversationTabFilter === 'all'}
-                className={`flex min-h-8 grow cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 py-1 text-[11px] min-[360px]:text-xs font-semibold transition-all duration-200 ease-out active:scale-95 ${
+                className={`jdlx-all-pill relative flex min-h-8 grow cursor-pointer items-center justify-center gap-1 overflow-hidden rounded-full px-1.5 py-1 text-[11px] min-[360px]:text-xs font-semibold transition-all duration-200 ease-out active:scale-95 ${
                   conversationTabFilter === 'all'
                     ? isLight
                       ? 'bg-[#101828] text-white shadow-xs'
@@ -11478,39 +11678,12 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                       : 'bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200'
                 }`}
               >
-                <span>All</span>
-                <span className="text-[11px] font-medium tabular-nums opacity-70">
+                <span className="jdlx-all-hold-fill" aria-hidden="true" />
+                <span className="relative z-[1]">All</span>
+                <span className="relative z-[1] text-[11px] font-medium tabular-nums opacity-70">
                   {visibleConversationsCount + (teamUpdatesSummary ? 1 : 0)}
                 </span>
               </button>
-
-              {hiddenConversations.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    triggerHaptic('light')
-                    setConversationTabFilter('hidden')
-                  }}
-                  aria-pressed={conversationTabFilter === 'hidden'}
-                  className={`flex min-h-8 grow cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 py-1 text-[11px] min-[360px]:text-xs font-semibold transition-all duration-200 ease-out active:scale-95 ${
-                    conversationTabFilter === 'hidden'
-                      ? isLight
-                        ? 'bg-[#101828] text-white shadow-xs'
-                        : 'bg-amber-400/[0.15] text-[#fde047] ring-1 ring-amber-400/35'
-                      : isLight
-                        ? 'bg-slate-100/90 text-slate-600 hover:bg-slate-200/70'
-                        : 'bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200'
-                  }`}
-                >
-                  <span>Hidden</span>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium tabular-nums opacity-75">
-                    {hiddenConversations.length}
-                    {hiddenUnreadConversationsCount > 0 && (
-                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0" />
-                    )}
-                  </span>
-                </button>
-              )}
 
               <button
                 type="button"
@@ -12088,7 +12261,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                               e.stopPropagation()
                               return
                             }
-                            handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
+                            handleDirectChatStart({ id: fr.friend_id ?? fr.id, username: fr.username, name: fr.name })
                           }}
                           role="button"
                           tabIndex={0}
@@ -12096,7 +12269,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                             if (e.target !== e.currentTarget) return
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault()
-                              handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
+                              handleDirectChatStart({ id: fr.friend_id ?? fr.id, username: fr.username, name: fr.name })
                             }
                           }}
                           className={`group relative flex cursor-pointer select-none items-center gap-3 border-l-2 px-3.5 py-3 transition-colors sm:p-3.5 after:content-[''] after:absolute after:bottom-0 after:left-[72px] after:right-3.5 after:h-px ${
@@ -12244,9 +12417,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                             ? 'No unread messages'
                             : conversationTabFilter === 'pinned'
                               ? 'No pinned chats'
-                              : conversationTabFilter === 'all' && hiddenConversations.length > 0 && conversations.length === hiddenConversations.length
-                                ? 'All chats are hidden'
-                                : 'No chats yet'}
+                              : 'No chats yet'}
                   </h4>
                   <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                     {conversationsError && conversations.length === 0
@@ -12261,9 +12432,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                             ? 'You are all caught up on all your conversations!'
                             : conversationTabFilter === 'pinned'
                               ? 'Swipe left on any conversation or tap the pin icon to keep it at the top.'
-                              : conversationTabFilter === 'all' && hiddenConversations.length > 0 && conversations.length === hiddenConversations.length
-                                ? 'Your hidden chats are safe. Nothing was deleted. Tap below to view and restore them.'
-                                : 'Add a friend by @username or email, then start chatting!'}
+                              : 'Add a friend by @username or email, then start chatting!'}
                   </p>
                 </div>
                 {conversationsError && conversations.length === 0 ? (
@@ -12308,38 +12477,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                         <span>Back to all chats</span>
                       </>
                     )}
-                  </button>
-                ) : conversationTabFilter === 'all' && !conversationFilter.trim() && hiddenConversations.length > 0 && conversations.length === hiddenConversations.length ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setConversationTabFilter('hidden')
-                    }}
-                    className={`mt-2 px-4 py-2 rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-transform active:scale-95 ${
-                      isLight
-                        ? 'bg-amber-500 text-white hover:bg-amber-600'
-                        : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
-                    }`}
-                  >
-                    <EyeOff className="w-3 h-3" />
-                    <span>View hidden chats</span>
-                  </button>
-                ) : conversationTabFilter === 'all' && conversationFilter.trim() && hiddenSearchMatchesCount > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setConversationTabFilter('hidden')
-                    }}
-                    className={`mt-2 px-4 py-2 rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-transform active:scale-95 ${
-                      isLight
-                        ? 'bg-amber-500 text-white hover:bg-amber-600'
-                        : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
-                    }`}
-                  >
-                    <EyeOff className="w-3 h-3" />
-                    <span>View {hiddenSearchMatchesCount} hidden match{hiddenSearchMatchesCount === 1 ? '' : 'es'}</span>
                   </button>
                 ) : conversationTabFilter !== 'all' && !conversationFilter.trim() ? (
                   <button
@@ -12390,33 +12527,65 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                 )}
               </div>
             ) : (
-              <>
+              <div className={conversationTabFilter === 'hidden' ? 'jdlx-hidden-rows-wrap space-y-0.5' : listReturnPulse ? 'jdlx-list-return-settle space-y-0.5' : 'space-y-0.5'}>
                 {conversationTabFilter === 'hidden' && (
-                  <div className={`sticky top-0 z-10 flex items-center justify-between gap-2 border-b px-3.5 py-2.5 ${isLight ? 'bg-slate-50/90 border-slate-200/60 backdrop-blur' : 'bg-[#0f1114]/90 border-white/[0.07] backdrop-blur'}`}>
-                    <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-7 h-7 rounded-lg bg-zinc-500/15 text-zinc-400 flex items-center justify-center shrink-0">
+                  <div className={`jdlx-hidden-space-enter sticky top-0 z-10 mb-1.5 flex items-center justify-between gap-2 rounded-2xl border px-3 py-2.5 shadow-sm backdrop-blur-md ${
+                    isLight
+                      ? 'border-amber-200/80 bg-amber-50/90 text-slate-900'
+                      : 'border-amber-400/20 bg-[#14161b]/95 text-white'
+                  }`}>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${
+                        isLight
+                          ? 'border-amber-200 bg-white text-amber-600'
+                          : 'border-amber-400/25 bg-amber-400/10 text-amber-300'
+                      }`}>
                         <EyeOff className="w-4 h-4" />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-[11px] font-black uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
-                          Hidden chats ({hiddenConversations.length})
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold tracking-tight">Hidden</span>
+                          <span className={`inline-flex h-4 min-w-[18px] items-center justify-center rounded-full px-1 text-[10px] font-bold tabular-nums ${
+                            isLight
+                              ? 'bg-amber-200/80 text-amber-900'
+                              : 'bg-amber-400/20 text-amber-300'
+                          }`}>
+                            {hiddenConversations.length}
+                          </span>
                         </div>
-                        <div className={`text-[10px] truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Tap Restore on any chat to bring it back. Nothing is deleted.
+                        <div className={`text-[10.5px] truncate ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                          Hold &ldquo;All&rdquo; anytime to open
                         </div>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={unhideAllHiddenConversations}
-                      className={`rounded-xl px-3 py-1.5 text-xs font-black transition-colors active:scale-95 cursor-pointer ${
-                        isLight
-                          ? 'bg-amber-500 text-[#09090b] hover:bg-amber-600'
-                          : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
-                      }`}
-                    >
-                      Unhide all
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={unhideAllHiddenConversations}
+                        className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition-transform active:scale-95 cursor-pointer ${
+                          isLight
+                            ? 'bg-amber-500 text-white hover:bg-amber-600'
+                            : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
+                        }`}
+                      >
+                        Unhide all
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          setConversationTabFilter('all')
+                        }}
+                        aria-label="Close hidden chats"
+                        className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors active:scale-95 cursor-pointer ${
+                          isLight
+                            ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                            : 'border-white/10 bg-white/[0.06] text-zinc-200 hover:bg-white/[0.12]'
+                        }`}
+                      >
+                        Done
+                      </button>
+                    </div>
                   </div>
                 )}
                 {filteredConversations.map((conv) => {
@@ -12857,7 +13026,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   </button>
                 </div>
               )}
-            </>
+            </div>
           )}
           </div>
 
@@ -15795,7 +15964,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                           @{fr.username || fr.name}
                         </div>
                         <button type="button"
-                          onClick={() => handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })}
+                          onClick={() => handleDirectChatStart({ id: fr.friend_id ?? fr.id, username: fr.username, name: fr.name })}
                           className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-[10px] font-black cursor-pointer shadow-sm active:scale-95 transition-all"
                         >
                           Message
@@ -15879,13 +16048,14 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
       {/* ── LUXURY EDITABLE PROFILE & COMPREHENSIVE SETTINGS HUB ── */}
       <ProfileSettingsModal
+        key={chatUser?.id}
         presence={profileDrawerPresence}
         dialogRef={profileDialogRef}
         isLight={isLight}
         screenSecurity={screenSecurity}
         profileTab={profileTab}
         setProfileTab={setProfileTab}
-        onClose={() => setShowProfileDrawer(false)}
+        onClose={closeProfile}
         chatUser={chatUser}
         avatarFileInputRef={avatarFileInputRef}
         isUploadingAvatar={isUploadingAvatar}
@@ -15914,30 +16084,37 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             confirmLabel: 'Remove photo',
             destructive: true,
             onConfirm: async () => {
-              const res = await updateChatProfile({ profile_image: null })
-              if (res.success) toast.success('Profile photo removed')
-              else toast.error(res.error || 'Could not remove profile photo')
+              if (!sameId(useChatStore.getState().chatUser?.id, chatUser?.id)) return
+              setIsUploadingAvatar(true)
+              try {
+                const res = await updateChatProfile({ profile_image: null })
+                if (res.success) toast.success('Profile photo removed')
+                else toast.error(res.error || 'Could not remove profile photo')
+              } finally {
+                setIsUploadingAvatar(false)
+              }
             },
           })
         }}
-        editName={editName}
-        setEditName={setEditName}
-        editUsername={editUsername}
-        setEditUsername={setEditUsername}
+        editName={profileFields.name}
+        setEditName={(value) => changeProfileField('name', value)}
+        editUsername={profileFields.username}
+        setEditUsername={(value) => changeProfileField('username', value)}
         usernameError={usernameError}
         setUsernameError={setUsernameError}
-        editBio={editBio}
-        setEditBio={setEditBio}
-        editGender={editGender}
-        setEditGender={setEditGender}
-        editDob={editDob}
-        setEditDob={setEditDob}
-        onSaveDob={handleSaveDobOnly}
+        editBio={profileFields.bio}
+        setEditBio={(value) => changeProfileField('bio', value)}
+        editGender={profileFields.gender}
+        setEditGender={(value) => changeProfileField('gender', value)}
+        dobDraft={dobDraft}
+        setDobDraft={setDobDraft}
+        hasProfileChanges={hasProfileChanges}
         isSavingDob={isSavingDob}
         isSavingProfile={isSavingProfile}
         onSaveProfile={handleSaveProfile}
         blockedUsers={blockedUsers}
         blockedUsersLoading={blockedUsersLoading}
+        blockedUsersError={blockedUsersError}
         unblockingUserId={unblockingUserId}
         onRefreshBlockedUsers={() => fetchBlockedUsers()}
         onUnblockUser={(blocked) => {
@@ -15982,31 +16159,27 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         activeWallpaperPreset={activeWallpaperPreset}
         onOpenWallpapers={() => {
           if (activeConversation) {
-            setShowProfileDrawer(false)
-            setShowWallpaperModal(true)
+            leaveProfile(() => setShowWallpaperModal(true))
           } else {
             toast('Open any chat conversation to customize its wallpaper', { icon: '🎨' })
           }
         }}
         featureFlags={featureFlags}
         myMood={myMood}
-        onOpenMoodConnect={() => {
-          setShowProfileDrawer(false)
+        onOpenMoodConnect={() => leaveProfile(() => {
           setMoodModalTab('mine')
           setShowMoodModal(true)
-        }}
+        })}
         reconnectSettings={reconnectSettings}
         memoriesStats={memoriesStats}
-        onOpenMemories={() => {
-          setShowProfileDrawer(false)
+        onOpenMemories={() => leaveProfile(() => {
           setShowMemoriesModal(true)
-        }}
+        })}
         activeRoomId={activeRoomId}
         activeChatDisplayName={getContactDisplayName(activeConversation)}
-        onOpenCapsule={() => {
-          setShowProfileDrawer(false)
+        onOpenCapsule={() => leaveProfile(() => {
           openCapsuleModal('compose')
-        }}
+        })}
         fullScreenCallUi={fullScreenCallUi}
         onToggleFullScreenCallUi={handleToggleFullScreenCallUi}
         isNative={isCapacitorNative()}
@@ -16019,36 +16192,25 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         onToggleNotificationPreview={handleToggleNotificationPreview}
         pushUiState={pushUiState}
         onEnablePush={handleEnablePush}
-        onOpenNotificationSettings={() => {
-          setShowProfileDrawer(false)
+        onOpenNotificationSettings={() => leaveProfile(() => {
           setShowNotificationSettings(true)
-        }}
+        })}
         downloadDestination={downloadDestination}
-        onChangeDownloadDestination={(val) => {
-          const next = setDownloadDestination(val)
-          setDownloadDestinationState(next)
-          triggerHaptic('light')
-          toast(next === 'gallery' ? 'Downloads will save to Gallery' : 'Downloads will stay inside JDLX Chat', {
-            icon: next === 'gallery' ? '🖼️' : '🔒',
-            duration: 2500,
-            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
-          })
-        }}
+        onChangeDownloadDestination={handleDownloadDestination}
         storageSummary={storageSummaryText}
-        onOpenManageStorage={() => {
-          setShowProfileDrawer(false)
-          setShowManageStorageModal(true)
-        }}
+        onOpenManageStorage={() => leaveProfile(() => setShowManageStorageModal(true))}
         isPwaInstalled={isPwaInstalled}
         onTriggerPwaInstall={triggerPwaInstall}
-        onNavigateAbout={() => {
-          setShowProfileDrawer(false)
+        onNavigateAbout={() => leaveProfile(() => {
           navigate('/about')
-        }}
-        onNavigateSupport={() => {
-          setShowProfileDrawer(false)
+        })}
+        onOpenFeedback={() => leaveProfile(() => {
+          triggerHaptic('light')
+          setShowFeedbackModal(true)
+        })}
+        onNavigateSupport={() => leaveProfile(() => {
           navigate('/support')
-        }}
+        })}
         onLogout={() => {
           requestConfirm({
             title: 'Log out of this device?',
@@ -16062,19 +16224,17 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             },
           })
         }}
-        onNavigateDeleteAccount={() => {
-          setShowProfileDrawer(false)
+        onNavigateDeleteAccount={() => leaveProfile(() => {
           navigate('/delete-account')
-        }}
+        })}
         buddyPrefs={buddyPrefs}
         onUpdateBuddyPrefs={handleUpdateBuddyPrefs}
         onResetBuddyHints={handleResetBuddyHints}
         ghostSettings={ghostSettings}
-        onOpenGhostMode={() => {
+        onOpenGhostMode={() => leaveProfile(() => {
           triggerHaptic('light')
-          setShowProfileDrawer(false)
           setShowGhostModal(true)
-        }}
+        })}
         stealthMode={stealthMode}
         onToggleStealthMode={() => {
           const next = toggleStealthMode()
@@ -16097,16 +16257,34 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         identityPublicKey={identityPublicKey}
         onCopyPublicKey={handleCopyPublicKey}
         hasRecoveryPin={hasRecoveryPin}
-        onOpenRecoverySetup={() => {
-          setShowProfileDrawer(false)
+        onOpenRecoverySetup={() => leaveProfile(() => {
           openRecoverySetup()
-        }}
+        })}
         chatSessions={chatSessions}
         sessionsLoading={sessionsLoading}
+        sessionsError={sessionsError}
         sessionActionBusy={sessionActionBusy}
         onRefreshSessions={loadChatSessions}
-        onRevokeSession={revokeChatSession}
-        onRevokeOtherSessions={revokeOtherChatSessions}
+        onRevokeSession={(id) => {
+          const session = chatSessions.find((item) => item.session_id === id)
+          if (!session) return
+          requestConfirm({
+            title: session.current ? 'Sign out of this device?' : 'Revoke this device?',
+            message: session.current
+              ? 'This removes local messages and media from this device. History removed from the server cannot be restored by your Recovery PIN.'
+              : `Sign out ${session.device_label || 'this device'} from your account?`,
+            confirmLabel: session.current ? 'Sign out' : 'Revoke',
+            destructive: true,
+            onConfirm: () => revokeChatSession(id),
+          })
+        }}
+        onRevokeOtherSessions={() => requestConfirm({
+          title: 'Sign out all other devices?',
+          message: 'Only this device will stay signed in.',
+          confirmLabel: 'Sign out others',
+          destructive: true,
+          onConfirm: () => revokeChatSession(null, true),
+        })}
         onLogoutEverywhere={() => requestConfirm({
           title: 'Log out of all devices?',
           message: 'This signs you out everywhere and removes local messages and media from this device. History removed from the server cannot be restored by your Recovery PIN.',
@@ -16119,21 +16297,18 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
           },
         })}
         formatSessionTime={formatSessionTime}
-        onNavigateChangePassword={() => {
+        onNavigateChangePassword={() => leaveProfile(() => {
           triggerHaptic('light')
-          setShowProfileDrawer(false)
           navigate('/login?change-password=1')
-        }}
+        })}
         friends={friends}
-        onOpenAddFriends={() => {
-          setShowProfileDrawer(false)
+        onOpenAddFriends={() => leaveProfile(() => {
           setShowAddFriendModal(true)
           setFriendModalTab('search')
-        }}
-        onStartDirectChat={(fr) => {
-          setShowProfileDrawer(false)
-          handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
-        }}
+        })}
+        onStartDirectChat={(fr) => leaveProfile(() => {
+          handleDirectChatStart({ id: fr.friend_id ?? fr.id, username: fr.username, name: fr.name })
+        })}
       />
 
       {/* ── NOTIFICATIONS CENTER DRAWER ── */}
@@ -16201,16 +16376,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         conversations={conversations}
         getContactDisplayName={getContactDisplayName}
         downloadDestination={downloadDestination}
-        onChangeDownloadDestination={(val) => {
-          const next = setDownloadDestination(val)
-          setDownloadDestinationState(next)
-          triggerHaptic('light')
-          toast(next === 'gallery' ? 'Downloads will save to Gallery' : 'Downloads will stay inside JDLX Chat', {
-            icon: next === 'gallery' ? '🖼️' : '🔒',
-            duration: 2500,
-            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
-          })
-        }}
+        onChangeDownloadDestination={handleDownloadDestination}
         onClearChat={(chat, onCleared) => {
           openClearConversationConfirm(chat.roomId, chat.title, {
             onSuccess: () => {
@@ -20770,6 +20936,17 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         open={showGhostModal}
         onClose={() => setShowGhostModal(false)}
         onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
+        isLight={isLight}
+      />
+      <DeferredChatDialog
+        load={loadFeedbackModal}
+        label="Feedback"
+        open={showFeedbackModal}
+        onClose={() => setShowFeedbackModal(false)}
+        onOpenSupportTicket={(ticketId) => {
+          setShowFeedbackModal(false)
+          navigate(ticketId ? `/support?ticket=${ticketId}` : '/support')
+        }}
         isLight={isLight}
       />
       <DeferredChatDialog

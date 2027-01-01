@@ -20,7 +20,8 @@ export const SIGNUP_STEPS = Object.freeze([
 ])
 
 const EMAIL_PROVIDER_RE = /(gmail|yahoo|hotmail|outlook|icloud|proton|rediff)/i
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
+// Match the chat API, including Gmail aliases with an empty mailbox key.
+const EMAIL_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i
 
 export function splitFullName(fullName) {
   const clean = String(fullName || '').trim().replace(/\s+/g, ' ')
@@ -48,7 +49,7 @@ export function isReservedOrEmailProviderUsername(value) {
 
 export function getEmailValidationError(email) {
   const clean = String(email || '').trim().toLowerCase()
-  if (!clean || !EMAIL_RE.test(clean)) {
+  if (!EMAIL_RE.test(clean) || /^\.*(?:\+[^@]*)?@(?:gmail|googlemail)\.com$/.test(clean)) {
     return 'Please enter a valid email address.'
   }
   return null
@@ -592,7 +593,7 @@ export function formatIndianPhone(value) {
 export function getIdentifierType(value) {
   const clean = (value || '').trim()
   if (!clean) return null
-  if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean)) {
+  if (!getEmailValidationError(clean)) {
     return { kind: 'email', label: 'Email', color: 'text-sky-500' }
   }
   if (/^[+\d().\s-]+$/.test(clean) && stripPhonePrefix(clean).length === 10) {

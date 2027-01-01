@@ -4,6 +4,7 @@ import {
   Shield,
   Users,
   MessageCircle,
+  MessageSquareHeart,
   BarChart3,
   Lock,
   AlertTriangle,
@@ -128,6 +129,7 @@ import { isCapacitorNative, DEFAULT_SUPPORT_EMAIL, IS_PLAY_BUILD, isTrustedApkDo
 import { registerNativeBackHandler } from './nativeBackHandler'
 
 const VibeAdminSection = lazy(() => import('./vibe/VibeAdminSection'))
+const FeedbackAdminSection = lazy(() => import('./FeedbackAdminSection'))
 
 const SECTIONS = [
   { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
@@ -139,6 +141,7 @@ const SECTIONS = [
   { id: 'security', label: 'Security', icon: Shield },
   { id: 'broadcast', label: 'Broadcast', icon: Activity },
   { id: 'support', label: 'Support', icon: LifeBuoy },
+  { id: 'feedback', label: 'Feedback', icon: MessageSquareHeart },
   { id: 'flows', label: 'Flow Health', icon: Activity },
   { id: 'services', label: 'Services', icon: Globe },
   { id: 'staff', label: 'Staff', icon: ShieldCheck },
@@ -158,7 +161,7 @@ const canUseSection = (sectionId, role) => {
   if (sectionId === 'settings' || sectionId === 'system' || sectionId === 'services') return SETTINGS_ROLES.has(role)
   if (sectionId === 'broadcast') return BROADCAST_ROLES.has(role)
   if (sectionId === 'flows') return FLOWS_ROLES.has(role)
-  if (sectionId === 'support' || sectionId === 'vibe') return SUPPORT_ROLES.has(role)
+  if (sectionId === 'support' || sectionId === 'feedback' || sectionId === 'vibe') return SUPPORT_ROLES.has(role)
   if (sectionId === 'staff') return role === 'super_admin'
   return true
 }
@@ -5683,6 +5686,18 @@ export default function AdminPanel({
                 </div>
               </div>
             </>
+          )}
+
+          {/* ── User Feedback Inbox ── */}
+          {activeSection === 'feedback' && (
+            <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading Feedback…</div>}>
+              <FeedbackAdminSection
+                onNotify={(kind, msg) => {
+                  if (kind === 'error') { setError(msg); setSuccess('') }
+                  else { setSuccess(msg); setError('') }
+                }}
+              />
+            </Suspense>
           )}
 
           {/* ── JDLX Vibe (standalone workspace) ── */}

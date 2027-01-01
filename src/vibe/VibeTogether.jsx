@@ -1,52 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ChevronDown, Crown, Headphones, Music2, Pause, Play, RefreshCw, SlidersHorizontal, Volume2, VolumeX, X } from 'lucide-react'
+import { ChevronDown, Crown, Headphones, Music2, Pause, Play, RefreshCw, Volume2, VolumeX, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { musicApi } from './vibeApi'
 import { cueIndex } from './socialCore'
-import { command, deliverTogether, manualSyncRoom, muteTogether, openMusic, resumeRoom, setRoomVideoQuality, useSocial } from './socialStore'
+import { command, deliverTogether, manualSyncRoom, muteTogether, openMusic, resumeRoom, useSocial } from './socialStore'
 import { entryPlayback, pairContext, recentTogetherInvite } from './together'
-import { YT_QUALITY_LEVELS, describeYouTubeQuality, formatYouTubeQuality } from './youtubePlayerAdapter'
 import VibeArtwork from './VibeArtwork'
 
 const run = action => command(action).catch(err => toast.error(err.message))
-
-export function VideoQualityControl({ room, isAdmin, busy }) {
-  const player = useVibePlayerState()
-  const videoQuality = player.videoQuality || 'auto'
-  const roomQuality = room?.video_quality || 'auto'
-  const quality = describeYouTubeQuality(player)
-  const select = (value) => {
-    if (isAdmin && room?.mode === 'together') {
-      setRoomVideoQuality(value)
-    } else {
-      vibePlayer.setVideoQuality(value)
-    }
-  }
-  return <div className="vt-quality" role="group" aria-label="Video quality">
-    <div className="vs-row">
-      <span className="vs-label"><SlidersHorizontal size={13} aria-hidden="true" /> Video quality</span>
-      <small className="vt-quality-active">{quality.reported ? `YouTube ${quality.reported}` : 'Not reported'}</small>
-    </div>
-    <div className="vt-quality-chips">
-      {YT_QUALITY_LEVELS.map(level => (
-        <button key={level.value} type="button" className="vt-quality-chip"
-          aria-pressed={videoQuality === level.value}
-          disabled={busy}
-          onClick={() => select(level.value)}>
-          {level.label}
-        </button>
-      ))}
-    </div>
-    <small>
-      {isAdmin
-        ? 'Controls room quality preference.'
-        : `Admin set ${formatYouTubeQuality(roomQuality)} · tap to adjust locally.`}{' '}
-      {quality.hint}
-    </small>
-  </div>
-}
 
 export function EntryToggle({ roomId }) {
   const uid = useChatStore(s => s.chatUser?.id)
@@ -117,7 +80,6 @@ export function TogetherOptions({ room, uid, busy }) {
       {failed && <button type="button" className="vs-link" onClick={deliverTogether}>Retry invite</button>}
     </div> : <>
       {isYouTube ? <small>Synced lyrics aren’t available for YouTube tracks.</small> : (!hidden && <Lyrics room={room} expanded />)}
-      {isYouTube && !room.held && <VideoQualityControl room={room} isAdmin={admin} busy={busy} />}
       {player.mutedByAutoplay && !muted && (
         <button className="vs-primary" type="button" onClick={() => vibePlayer.unmuteAutoplay()}>
           <Volume2 size={16} /> Tap to unmute sound

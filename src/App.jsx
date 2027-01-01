@@ -76,6 +76,18 @@ const ChildSafety = lazy(() => import('./pages/ChildSafety'))
 const AccountDeletionPolicy = lazy(() => import('./pages/AccountDeletionPolicy'))
 const DeleteAccount = lazy(() => import('./pages/DeleteAccount'))
 const SupportCenter = lazy(() => import('./pages/SupportCenter'))
+
+function BirthdayDialogs(props) {
+  const { pathname } = useLocation()
+  if (!isWorkspaceRoute(pathname)) return null
+  return (
+    <>
+      <BirthdayWishModal {...props} />
+      <BirthdaySetupModal {...props} />
+    </>
+  )
+}
+
 // Router transitions can keep the previous route visible while a chunk loads.
 // After a redirect from "/" that would leave only an empty <Navigate />.
 // Keep /chat and /vibe under one boundary key so switching tabs never remounts
@@ -860,18 +872,9 @@ function App() {
       {isChatAuthed && termsAccepted && (
         <Suspense fallback={null}>
           <RecoveryPinModal key={chatUser.id} />
-          <BirthdayWishModal
-            key={`bday-${chatUser.id}`}
-            user={chatUser}
-            isLight={!isDark}
-            suppressed={hasAnyActiveCall}
-          />
-          <BirthdaySetupModal
-            key={`dob-setup-${chatUser.id}`}
-            user={chatUser}
-            isLight={!isDark}
-            suppressed={hasAnyActiveCall}
-          />
+          {!authHydrating && !maintenanceEnabled && (
+            <BirthdayDialogs key={chatUser.id} user={chatUser} isLight={!isDark} suppressed={hasAnyActiveCall} />
+          )}
         </Suspense>
       )}
 

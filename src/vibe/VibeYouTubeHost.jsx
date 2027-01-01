@@ -1,6 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import toast from 'react-hot-toast'
 import {
   ChevronDown,
   Expand,
@@ -16,14 +15,13 @@ import {
   Shrink,
   SkipBack,
   SkipForward,
-  SlidersHorizontal,
   Square,
   Volume2,
   X,
 } from 'lucide-react'
-import { openMusic, resumeRoom, setRoomVideoQuality, useSocial } from './socialStore'
+import { openMusic, resumeRoom, useSocial } from './socialStore'
 import { useVibeCatalogueState, useVibePlayerState, vibePlayer } from './useVibePlayerStore'
-import { YT_QUALITY_LEVELS, describeYouTubeQuality, isValidYouTubeVideoId } from './youtubePlayerAdapter'
+import { isValidYouTubeVideoId } from './youtubePlayerAdapter'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { useDesktopVibePip, useVibePictureInPicture } from './useVibePictureInPicture'
 import { DesktopPipButton, DesktopPipContent } from './VibeDesktopPip'
@@ -187,8 +185,8 @@ function VideoBar({ inSheet, onHover, children, ...props }) {
   return tools && createPortal(bar, tools)
 }
 
-// Both the status and quality rows can wrap on narrow cards. Measure them
-// only while present, including when switching between the sheet and a float.
+// Status rows can wrap on narrow cards. Measure them only while present,
+// including when switching between the sheet and a float.
 function useStripHeight() {
   const [height, setHeight] = useState(0)
   const ref = useCallback((element) => {
@@ -240,7 +238,6 @@ function VibeYouTubeHost({
     currentIndex,
     isRefreshingUrl,
     offline,
-    videoQuality = 'auto',
     mutedByAutoplay = false,
   } = player
   const roomState = useSocial((s) => s.room)
@@ -255,7 +252,6 @@ function VibeYouTubeHost({
   const bodyRef = useRef(null)
   const mountRef = useRef(null)
   const [statusBarRef, statusHeight] = useStripHeight()
-  const [qualityRowRef, qualityHeight] = useStripHeight()
   const dragStateRef = useRef(null)
   const resizeStateRef = useRef(null)
   const fsGestureRef = useRef(null)
@@ -272,7 +268,6 @@ function VibeYouTubeHost({
   const [size, setSize] = useState('compact') // compact | large (legacy/quick toggle)
   const [floatAfterSheet, setFloatAfterSheet] = useState(false)
   const [fullscreenOpen, setFullscreenOpen] = useState(false)
-  const [qualityOpen, setQualityOpen] = useState(false)
   const [nativeFsActive, setNativeFsActive] = useState(false)
   const [chromeVisible, setChromeVisible] = useState(false)
   const [fsChromeVisible, setFsChromeVisible] = useState(true)
@@ -306,17 +301,6 @@ function VibeYouTubeHost({
   const isBusy = isBuffering || isRefreshingUrl
   const hasPrev = currentIndex > 0
   const hasNext = currentIndex + 1 < (queue?.length || 0)
-  const quality = describeYouTubeQuality(player)
-  const qualityBadge = quality.reported || 'Quality'
-  const applyQuality = useCallback((value) => {
-    if (roomState?.mode === 'together') setRoomVideoQuality(value)
-    else vibePlayer.setVideoQuality(value)
-    const next = describeYouTubeQuality(vibePlayer.getState())
-    if (value !== 'auto' && next.preferred !== next.reported) {
-      toast(next.hint, { id: 'vibe-quality', duration: 5000 })
-    } else toast.dismiss('vibe-quality')
-    setQualityOpen(false)
-  }, [roomState?.mode])
 
   // Auto-exit fullscreen if playback stops, switches to B2, or suspends (call/lock).
   useEffect(() => {
@@ -376,7 +360,7 @@ function VibeYouTubeHost({
       setChromeVisible(false)
       return undefined
     }
-    if (!isPlaying || showPrompt || qualityOpen) {
+    if (!isPlaying || showPrompt) {
       setChromeVisible(true)
       return undefined
     }
@@ -389,7 +373,7 @@ function VibeYouTubeHost({
       }, AUTO_HIDE_CHROME_MS)
     }
     return undefined
-  }, [isYouTube, suspended, isPlaying, showPrompt, qualityOpen, interacting, chromeVisible])
+  }, [isYouTube, suspended, isPlaying, showPrompt, interacting, chromeVisible])
 
   // Escape and Android hardware Back exit fullscreen cinema mode before anything underneath handles it.
   useEffect(() => {
@@ -424,7 +408,7 @@ function VibeYouTubeHost({
       window.clearTimeout(fsChromeTimerRef.current)
       fsChromeTimerRef.current = 0
     }
-    if (!fullscreenOpen || qualityOpen) {
+    if (!fullscreenOpen) {
       setFsChromeVisible(true)
       return undefined
     }
@@ -435,7 +419,7 @@ function VibeYouTubeHost({
       }, AUTO_HIDE_CHROME_MS + 600)
     }
     return undefined
-  }, [fullscreenOpen, isPlaying, showPrompt, fsChromeVisible, qualityOpen])
+  }, [fullscreenOpen, isPlaying, showPrompt, fsChromeVisible])
 
   useEffect(() => () => {
     if (chromeTimerRef.current) window.clearTimeout(chromeTimerRef.current)
@@ -476,7 +460,6 @@ function VibeYouTubeHost({
 
   useLayoutEffect(() => {
     if (!isYouTube || activeSurface !== 'list') setListFloating(false)
-    if (!isYouTube) setQualityOpen(false)
   }, [isYouTube, activeSurface])
 
   // Pause active YouTube playback whenever calls, privacy shield, or locks suspend media.
@@ -641,7 +624,7 @@ function VibeYouTubeHost({
   }, [viewport, topClearancePx, bottomClearancePx, keyboardOpen])
 
   // Resolve whether external chrome bars should be expanded or collapsed to borderless pill.
-  const effectiveChromeVisible = !activeSurface || chromeVisible || qualityOpen || !isPlaying || showPrompt
+  const effectiveChromeVisible = !activeSurface || chromeVisible || !isPlaying || showPrompt
   const headerHeight = effectiveChromeVisible ? 51 : 14
 
   // Compute docked geometry when docked inside an active surface anchor.
@@ -896,7 +879,7 @@ function VibeYouTubeHost({
 
   // Compute floating & fullscreen geometries.
   const showResizeFooter = Boolean(activeSurface && mode === 'floating' && !keyboardOpen)
-  const floatingChromeHeight = headerHeight + (showResizeFooter ? 14 : 0) + qualityHeight
+  const floatingChromeHeight = headerHeight + (showResizeFooter ? 14 : 0)
   const floatingGeo = useMemo(() => {
     if (mode !== 'floating') return null
     const savedWidth = dragWidth ?? (size === 'large'
@@ -929,8 +912,7 @@ function VibeYouTubeHost({
       leftSafe: fsSafeInsets.left,
       rightSafe: fsSafeInsets.right,
     })
-    const menuHeight = (viewport.vw > 740 ? 76 : 132) + fsSafeInsets.top
-    if (natural.hasVerticalBands && (!qualityOpen || natural.topBand >= menuHeight)) {
+    if (natural.hasVerticalBands) {
       return { ...natural, flow: 'bands', safe: fsSafeInsets }
     }
     // On landscape phones / desktop where vertical letterbox bands are too thin
@@ -950,7 +932,7 @@ function VibeYouTubeHost({
       hudReserveY,
     })
     return { ...stacked, flow: 'stacked', safe: fsSafeInsets }
-  }, [mode, viewport.vw, viewport.vh, fsSafeInsets, showPrompt, qualityOpen])
+  }, [mode, viewport.vw, viewport.vh, fsSafeInsets, showPrompt])
 
   const toggleFullscreen = useCallback((nextValue) => {
     setFullscreenOpen((prev) => {
@@ -1197,7 +1179,7 @@ function VibeYouTubeHost({
   const handleFullscreenPointerDown = useCallback((event) => {
     if (mode !== 'fullscreen') return
     if (event.button != null && event.button !== 0) return
-    if (event.target?.closest?.('button, .jdlx-yt-quality-row, .jdlx-yt-frame-wrap')) return
+    if (event.target?.closest?.('button, .jdlx-yt-frame-wrap')) return
 
     const startX = event.clientX
     const startY = event.clientY
@@ -1421,15 +1403,6 @@ function VibeYouTubeHost({
   const canDockOnSurface = Boolean(activeAnchorEl)
   const isSplitLayout = Boolean(isDockedInSlot && dockGeometry?.layout === 'split')
   const compactFloat = mode === 'floating' && floatingGeo.width < 275
-  const qualityOptions = qualityOpen && <>
-    <small className="jdlx-yt-quality-status" role="status">{quality.summary}</small>
-    {YT_QUALITY_LEVELS.map(level => (
-      <button key={level.value} type="button" className="jdlx-yt-quality-chip"
-        aria-pressed={videoQuality === level.value} onClick={() => applyQuality(level.value)}>
-        {level.label}
-      </button>
-    ))}
-  </>
   const pipButton = soloVideo && !offline && (isPlaying || showPaused || desktopPip) && <DesktopPipButton />
 
   // Compute GPU-composited transform positioning & exact iframe dimensions (zero CSS guesswork).
@@ -1543,7 +1516,7 @@ function VibeYouTubeHost({
     >
       {/* Fullscreen borderless top safe-area HUD (lives strictly outside iframe) */}
       {mode === 'fullscreen' && (
-        <div className="jdlx-yt-fs-top" data-quality-open={qualityOpen || undefined}>
+        <div className="jdlx-yt-fs-top">
           <button
             type="button"
             className="jdlx-yt-fs-icon-btn"
@@ -1553,29 +1526,14 @@ function VibeYouTubeHost({
           >
             <ChevronDown size={20} aria-hidden="true" />
           </button>
-          {qualityOpen ? (
-            <div className="jdlx-yt-quality-row jdlx-yt-quality-row-fs" role="group" aria-label="Video quality">
-              {qualityOptions}
-            </div>
-          ) : <div className="jdlx-yt-fs-top-meta">
+          <div className="jdlx-yt-fs-top-meta">
             <span className="jdlx-yt-fs-title" dir="auto">{currentTrack.title}</span>
             <span className="jdlx-yt-fs-artist" dir="auto">
               {currentTrack.artist_name || 'YouTube'} · {statusLabel(status)}
             </span>
-          </div>}
+          </div>
           <div className="jdlx-yt-fs-actions">
             {pipButton}
-            <button
-              type="button"
-              className="jdlx-yt-quality-btn"
-              aria-label={`Video quality. ${quality.summary}`}
-              aria-expanded={qualityOpen}
-              title={quality.summary}
-              onClick={() => setQualityOpen((v) => !v)}
-            >
-              <SlidersHorizontal size={13} aria-hidden="true" />
-              <span>{qualityBadge}</span>
-            </button>
             <button
               type="button"
               className="jdlx-yt-fs-icon-btn"
@@ -1629,18 +1587,9 @@ function VibeYouTubeHost({
                     dir="auto" aria-label={`Open player for ${currentTrack.title}`} onClick={openQueue}>{currentTrack.title}</button>
                 )}
 
-                <button
-                  type="button"
-                  className="jdlx-yt-quality-btn"
-                  aria-label={`Video quality. ${quality.summary}`}
-                  aria-expanded={qualityOpen}
-                  title={quality.summary}
-                  onClick={() => setQualityOpen((v) => !v)}
-                >
-                  {mode === 'sheet' && <span>{offline ? 'Offline' : 'YouTube'}</span>}
-                  <SlidersHorizontal size={12} aria-hidden="true" />
-                  {!compactFloat && <span>{qualityBadge}</span>}
-                </button>
+                {mode === 'sheet' && (
+                  <span className="jdlx-yt-badge">{offline ? 'Offline' : 'YouTube'}</span>
+                )}
 
                 {canDockOnSurface && mode === 'floating' && (
                   <button
@@ -1709,12 +1658,6 @@ function VibeYouTubeHost({
                   {mode === 'sheet' ? <Square size={14} fill="currentColor" aria-hidden="true" /> : <X size={15} aria-hidden="true" />}
                 </button>
               </div>
-              {qualityOpen && (
-                <div ref={mode === 'floating' ? qualityRowRef : undefined}
-                  className="jdlx-yt-quality-row" role="group" aria-label="Video quality">
-                  {qualityOptions}
-                </div>
-              )}
             </div>
           </div>
         </VideoBar>
@@ -1755,17 +1698,6 @@ function VibeYouTubeHost({
               </div>
               <div className="jdlx-yt-side-modes">
                 {pipButton}
-                <button
-                  type="button"
-                  className="jdlx-yt-quality-btn"
-                  aria-label={`Video quality. ${quality.summary}`}
-                  aria-expanded={qualityOpen}
-                  title={quality.summary}
-                  onClick={() => setQualityOpen((v) => !v)}
-                >
-                  <SlidersHorizontal size={12} aria-hidden="true" />
-                  <span>{qualityBadge}</span>
-                </button>
                 <button
                   type="button"
                   className="jdlx-yt-btn"
@@ -1850,12 +1782,6 @@ function VibeYouTubeHost({
                 </button>
               )}
             </div>
-
-            {qualityOpen && (
-              <div className="jdlx-yt-quality-row" role="group" aria-label="Video quality">
-                {qualityOptions}
-              </div>
-            )}
 
             {mutedByAutoplay && (
               <div className="jdlx-yt-side-status" role="status">

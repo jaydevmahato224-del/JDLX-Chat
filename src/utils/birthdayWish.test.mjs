@@ -77,6 +77,9 @@ test('birthday detection handles exact matches, leap days, and once-per-year sto
     isBirthday: true,
     isLeapDayFallback: false,
   })
+  const feb28 = new Date(2026, 1, 28)
+  assert.equal(shouldShowBirthdayWish({ user: { id: 15, date_of_birth: '2004-02-29' }, today: feb28 }).age, 22)
+  assert.equal(validateSignupDob('2008-02-29', feb28).requiresParentPermission, true)
 
   const mem = new Map()
   const storage = {
@@ -90,7 +93,29 @@ test('birthday detection handles exact matches, leap days, and once-per-year sto
   assert.equal(first.firstName, 'Jaydev')
   markBirthdayWished(user.id, first.year, storage)
   assert.equal(shouldShowBirthdayWish({ user, today: new Date(2026, 11, 31), storage }).show, false)
+  assert.equal(shouldShowBirthdayWish({ user, today: new Date(2026, 11, 31), storage, replay: true }).show, true)
+  assert.equal(shouldShowBirthdayWish({ user, today: new Date(2026, 11, 30), storage, replay: true }).show, false)
   assert.equal(shouldShowBirthdayWish({ user, today: new Date(2027, 11, 31), storage }).show, true)
+})
+
+test('setup waits for an explicit empty DOB and remembers dismissals when storage is blocked', () => {
+  const storage = {
+    getItem() { throw new Error('blocked') },
+    setItem() { throw new Error('blocked') },
+    removeItem() { throw new Error('blocked') },
+  }
+  const user = { id: 25 }
+  const nowMs = 1_700_000_000_000
+  const visible = () => shouldShowDobSetupPrompt({ user, storage, nowMs })
+  assert.equal(visible(), false)
+  user.date_of_birth = null
+  assert.equal(visible(), true)
+  snoozeDobSetupPrompt(user.id, nowMs, storage)
+  assert.equal(visible(), false)
+  assert.equal(shouldShowDobSetupPrompt({ user: { id: 26, date_of_birth: null }, storage, nowMs }), true)
+  assert.equal(shouldShowDobSetupPrompt({ user, storage, nowMs: nowMs + DOB_PROMPT_SNOOZE_MS }), true)
+  clearDobSetupPromptSnooze(user.id, storage)
+  assert.equal(visible(), true)
 })
 
 test('formatOrdinal and physics particle steppers behave cleanly', () => {

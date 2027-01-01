@@ -7,13 +7,12 @@ import GuardianHelp from './GuardianHelp'
 import { useBuddyPrefs } from '../buddy/useBuddyPrefs'
 import { resolveEffectiveMotion } from '../buddy/buddyEngine'
 import { useChatStore } from '../store/useChatStore'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { triggerHaptic } from '../utils/haptics'
 import {
-  clearDobSetupPromptSnooze,
   formatBirthdayCountdown,
   getDaysUntilNextBirthday,
-  isBirthdayToday,
   shouldShowDobSetupPrompt,
   snoozeDobSetupPrompt,
   validateSignupDob,
@@ -49,6 +48,8 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
   })
 
   const closeTimerRef = useRef(null)
+  const userId = user?.id
+  const savedDob = user?.date_of_birth
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
@@ -64,18 +65,18 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
 
   // Show politely after mount when user has no DOB, not snoozed, and no other modal is open.
   useEffect(() => {
-    if (suppressed || !user?.id || user?.date_of_birth) {
+    if (suppressed || !userId || (savedDob && !saving && !savedBurst)) {
       setOpen(false)
       return undefined
     }
-    const storage = typeof localStorage !== 'undefined' ? localStorage : null
-    if (!shouldShowDobSetupPrompt({ user, storage })) return undefined
+    const profile = { id: userId, date_of_birth: savedDob }
+    if (open || !shouldShowDobSetupPrompt({ user: profile })) return undefined
 
     let attempts = 0
     let timer = null
     const tryOpen = () => {
-      if (suppressed || !shouldShowDobSetupPrompt({ user, storage })) return
-      const otherDialogOpen = typeof document !== 'undefined' && Boolean(document.querySelector('[role="dialog"]'))
+      if (!shouldShowDobSetupPrompt({ user: profile })) return
+      const otherDialogOpen = document.querySelector('[role="dialog"], [role="alertdialog"]')
       if (otherDialogOpen) {
         attempts += 1
         if (attempts < 6) {
@@ -93,46 +94,40 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
     return () => {
       if (timer) clearTimeout(timer)
     }
-  }, [suppressed, user])
+  }, [suppressed, userId, savedDob, open, saving, savedBurst])
 
-  const closeSmooth = useCallback((afterFn) => {
+  const closeSmooth = useCallback(() => {
     setClosing(true)
     if (closeTimerRef.current) clearTimeout(closeTimerRef.current)
     closeTimerRef.current = setTimeout(() => {
       setOpen(false)
       setClosing(false)
       closeTimerRef.current = null
-      afterFn?.()
     }, 210)
   }, [])
 
   const handleSnooze = useCallback(() => {
-    if (saving) return
-    if (user?.id) {
-      snoozeDobSetupPrompt(
-        user.id,
-        Date.now(),
-        typeof localStorage !== 'undefined' ? localStorage : null
-      )
-    }
+    if (saving || savedBurst || closing) return
+    snoozeDobSetupPrompt(userId)
     closeSmooth()
-  }, [saving, user?.id, closeSmooth])
+  }, [saving, savedBurst, closing, userId, closeSmooth])
 
+  // BirthdayWishModal observes the saved profile. No second replay event is
+  // needed, and a delayed callback must never follow an account switch.
+  useEffect(() => {
+    if (!savedBurst) return undefined
+    const timer = setTimeout(closeSmooth, 720)
+    return () => clearTimeout(timer)
+  }, [savedBurst, closeSmooth])
+
+  const dialogRef = useDialogA11y(open, handleSnooze)
   useEffect(() => {
     if (!open) return undefined
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape' && !saving) handleSnooze()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    const unregisterBack = registerNativeBackHandler(() => {
-      if (!saving) handleSnooze()
+    return registerNativeBackHandler(() => {
+      handleSnooze()
       return true
     })
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      unregisterBack()
-    }
-  }, [open, saving, handleSnooze])
+  }, [open, handleSnooze])
 
   const dobStatus = useMemo(() => (dob ? validateSignupDob(dob) : null), [dob])
   const countdownDays = useMemo(
@@ -188,7 +183,7 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
 
   const handleSave = async (e) => {
     e.preventDefault()
-    if (saving) return
+    if (saving || savedBurst || closing) return
     setErrorMsg('')
     const check = validateSignupDob(dob)
     if (!check.valid) {
@@ -202,26 +197,17 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
 
     setSaving(true)
     try {
-      const res = await updateChatProfile({ date_of_birth: check.iso })
+      const res = await updateChatProfile({
+        date_of_birth: check.iso,
+        ...(check.requiresParentPermission ? { parental_permission: parentPermission } : {}),
+      })
       if (!res?.success) {
         setErrorMsg(res?.error || 'Could not save your birthday. Please try again.')
         return
       }
-      clearDobSetupPromptSnooze(
-        user?.id,
-        typeof localStorage !== 'undefined' ? localStorage : null
-      )
       triggerHaptic('medium')
       setSavedBurst(true)
       toast.success('Birthday saved! Buddy will wish you on your special day.')
-      const bdayToday = isBirthdayToday(check.iso).isBirthday
-      setTimeout(() => {
-        closeSmooth(() => {
-          if (bdayToday) {
-            window.dispatchEvent(new CustomEvent('jdlx:replay-birthday-wish'))
-          }
-        })
-      }, 720)
     } catch {
       setErrorMsg('Could not save your birthday. Please try again.')
     } finally {
@@ -231,14 +217,16 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
 
   if (!open || !user?.id) return null
 
+  const busy = saving || savedBurst || closing
   const saveDisabled =
-    saving ||
-    savedBurst ||
+    busy ||
     !dobStatus?.valid ||
     (dobStatus?.requiresParentPermission && !parentPermission)
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby="dob-setup-title"
@@ -249,7 +237,7 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
     >
       <div
         data-closing={closing ? 'true' : 'false'}
-        className={`jdlx-dob-card relative w-full max-w-[408px] rounded-[28px] border p-5 sm:p-6 ${
+        className={`jdlx-dob-card relative max-h-full w-full max-w-[408px] overflow-y-auto overscroll-contain rounded-[28px] border p-5 sm:p-6 ${
           isLight
             ? 'border-amber-200/90 bg-white/97 text-slate-900 shadow-[0_28px_70px_-18px_rgba(15,23,42,0.32)]'
             : 'border-amber-400/25 bg-[#12141a]/97 text-white shadow-[0_32px_80px_-18px_rgba(0,0,0,0.88)]'
@@ -259,7 +247,7 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
         <button
           type="button"
           onClick={handleSnooze}
-          disabled={saving}
+          disabled={busy}
           aria-label="Remind me later"
           className={`absolute right-4 top-4 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border transition-colors ${
             isLight
@@ -330,7 +318,7 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
           Update it anytime from Profile Settings.
         </p>
 
-        <form onSubmit={handleSave} className="mt-4 space-y-3.5">
+        <form onSubmit={handleSave} aria-busy={saving} inert={busy} className="mt-4 space-y-3.5">
           <DateOfBirthFields
             idPrefix="setup-dob"
             value={dob}
@@ -338,9 +326,7 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
             onChange={(iso) => {
               setErrorMsg('')
               setDob(iso)
-              if (!iso || !validateSignupDob(iso).requiresParentPermission) {
-                setParentPermission(false)
-              }
+              setParentPermission(false)
             }}
           />
 
@@ -424,6 +410,9 @@ const BirthdaySetupModal = memo(function BirthdaySetupModal({
             </div>
           )}
 
+          {dobStatus && !dobStatus.valid && !dobStatus.blockedUnder13 && (
+            <p role="alert" className="text-xs font-semibold text-rose-500">{dobStatus.error}</p>
+          )}
           {errorMsg && (
             <p role="alert" className="text-xs font-semibold text-rose-500">
               {errorMsg}

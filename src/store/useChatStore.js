@@ -30,10 +30,12 @@ import {
 import {
   AUTH_REQUEST_TIMEOUT_MS,
   authFailureMessage,
+  describeSendFailure,
   executeAuthSubmission,
   extractAuthErrorMessage,
 } from '../utils/authSessionHelpers'
 import { sameId } from '../utils/ids'
+import { clearDobSetupPromptSnooze } from '../utils/birthdayWish'
 import { isOwnChatMessage, sameChatSender } from '../utils/messageSender'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
 import { BACKEND_ORIGIN, getChatPhotoCandidates, resolveMediaUrl, SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
@@ -199,7 +201,7 @@ async function performStoreAuth(
   } catch (err) {
     const error = authFailureMessage(err, fallbackError)
     set({ loading: false, error })
-    return { success: false, error }
+    return { success: false, error, status: err?.status }
   }
 }
 
@@ -1562,16 +1564,21 @@ let conversationsRefreshQueued = false
 let conversationsQueuedPromise = null
 let conversationsDebounceTimer = null
 let conversationsStateEpoch = 0
+let blockedListVersion = 0
+const blockEdits = new Set()
 let syncProfileInFlight = null
 let lastProfileSyncAt = 0
 
-// Token rotation may finish after a photo upload. The profile endpoint syncs
-// changes from other devices, while a refresh only needs to renew the session.
+// A rotation may finish after a profile save. Accept a newly discovered DOB
+// but let /auth/session reconcile edits to an already known birthday.
 function userFromTokenRefresh(current, refreshed) {
   if (!refreshed) return current
   if (!sameId(current?.id, refreshed.id)) return refreshed
   const merged = { ...current, ...refreshed }
-  if (Object.hasOwn(current, 'profile_image')) merged.profile_image = current.profile_image
+  if (current.date_of_birth) merged.date_of_birth = current.date_of_birth
+  for (const field of ['name', 'username', 'profile_image', 'gender', 'bio']) {
+    if (Object.hasOwn(current, field)) merged[field] = current[field]
+  }
   return merged
 }
 const CHAT_PROFILE_SYNC_COOLDOWN_MS = 25000
@@ -1998,6 +2005,7 @@ export const useChatStore = create((set, get) => ({
   friends: INITIAL_FRIENDS,
   blockedUsers: [],
   blockedUsersLoading: false,
+  blockedUsersError: false,
   incomingRequests: [],
   outgoingRequests: [],
   pendingRequestsCount: 0,
@@ -2462,7 +2470,10 @@ export const useChatStore = create((set, get) => ({
         if (latestUser !== currentUser) return latestUser
         lastProfileSyncAt = Date.now()
         const profileFields = ['profile_image', 'name', 'username', 'bio', 'gender', 'email', 'phone', 'role', 'has_key_backup']
-        const changed = profileFields.some(
+        // Undefined is a partial profile. Null is a confirmed missing birthday.
+        const dobChanged = freshUser.date_of_birth !== undefined &&
+          latestUser.date_of_birth !== freshUser.date_of_birth
+        const changed = dobChanged || profileFields.some(
           (field) => (latestUser[field] ?? null) !== (freshUser[field] ?? null)
         )
         const hasBackup = Boolean(freshUser.has_key_backup)
@@ -2501,6 +2512,10 @@ export const useChatStore = create((set, get) => ({
 
     const previousUserId = get().chatUser?.id
     const userChanged = Boolean(user?.id && previousUserId && !sameId(user.id, previousUserId))
+    if (userChanged) {
+      syncProfileInFlight = null
+      lastProfileSyncAt = 0
+    }
 
     const uid = user?.id || null
     const cachedConvs = uid ? getCachedConversations(uid) : []
@@ -2587,6 +2602,8 @@ export const useChatStore = create((set, get) => ({
     set({
       chatToken: token || null,
       chatUser: user || null,
+      ...(userChanged ? { blockedUsers: [], blockedUsersLoading: false, blockedUsersError: false } : {}),
+      loading: false,
       offlineSession: false,
       authHydrating: false,
       sessionReconnectPending: false,
@@ -2778,6 +2795,7 @@ export const useChatStore = create((set, get) => ({
     set({
       chatToken: null,
       chatUser: null,
+      loading: false,
       offlineSession: false,
       authHydrating: false,
       sessionReconnectPending: false,
@@ -2791,6 +2809,7 @@ export const useChatStore = create((set, get) => ({
       friends: [],
       blockedUsers: [],
       blockedUsersLoading: false,
+      blockedUsersError: false,
       // Never leave a post-call summary or the history sheet on the login
       // screen of the next account.
       callEndedInfo: null,
@@ -3428,9 +3447,10 @@ export const useChatStore = create((set, get) => ({
     ),
 
   // Update Profile details (name, username, bio, gender, date_of_birth, profile_image)
-  updateChatProfile: async ({ name, username, bio, gender, date_of_birth, profile_image }) => {
+  updateChatProfile: async ({ name, username, bio, gender, date_of_birth, parental_permission, profile_image }) => {
     const token = get().chatToken
     const userId = get().chatUser?.id
+    const epoch = getChatSessionEpoch()
     const fields = { name, username, bio, gender, date_of_birth, profile_image }
     set({ loading: true })
     if (!token) {
@@ -3441,7 +3461,7 @@ export const useChatStore = create((set, get) => ({
       const res = await apiFetch('/chat/profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(fields),
+        body: JSON.stringify({ ...fields, parental_permission }),
         timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
       })
       const json = await res.json().catch(() => null)
@@ -3450,8 +3470,30 @@ export const useChatStore = create((set, get) => ({
       }
       const saved = json.data?.user || json.data
       const currentUser = get().chatUser
-      if (!sameId(currentUser?.id, userId) || !sameId(saved?.id, userId)) {
+      console.log('[DOB Debug] Full response:', { 
+        success: json.success, 
+        savedUser: saved, 
+        savedDob: saved?.date_of_birth,
+        sentDob: date_of_birth 
+      })
+      if (epoch !== getChatSessionEpoch() || !sameId(currentUser?.id, userId) || !sameId(saved?.id, userId)) {
         return { success: false, error: 'Session changed' }
+      }
+      if (date_of_birth !== undefined) {
+        const sentDob = String(date_of_birth || '').trim()
+        const savedDob = String(saved.date_of_birth || '').trim()
+        console.warn('[DOB Save Check] Sent:', sentDob, 'Received:', savedDob, 'Match:', savedDob === sentDob, 'Types:', typeof saved.date_of_birth, typeof date_of_birth)
+        if (!sentDob || savedDob !== sentDob) {
+          return { success: false, error: 'Could not confirm your birthday was saved. Please try again.' }
+        }
+      }
+      if (Object.keys(fields).some((field) => fields[field] !== undefined && saved[field] === undefined)
+        || (name !== undefined && saved.name !== name.trim())
+        || (bio !== undefined && (saved.bio ?? '') !== bio.trim())
+        || (gender !== undefined && saved.gender !== gender)
+        || (username !== undefined && !saved.username)
+        || (profile_image !== undefined && Boolean(profile_image) !== Boolean(saved.profile_image))) {
+        return { success: false, error: 'Could not confirm your profile changes. Please try again.' }
       }
       // Concurrent edits each return a full snapshot. Apply only this edit.
       const updatedUser = { ...currentUser }
@@ -3460,14 +3502,16 @@ export const useChatStore = create((set, get) => ({
       }
 
       lastProfileSyncAt = Date.now()
+      if (date_of_birth) clearDobSetupPromptSnooze(userId)
       // Update only chatUser instead of calling setChatAuth(), which re-applies stale
       // localStorage conversation/friend caches and re-runs auth bootstrap hooks.
+      setCachedUser(updatedUser)
       set({ chatUser: updatedUser, error: null })
       return { success: true, user: updatedUser }
     } catch (err) {
       return { success: false, error: err.message }
     } finally {
-      if (sameId(get().chatUser?.id, userId)) set({ loading: false })
+      if (epoch === getChatSessionEpoch() && sameId(get().chatUser?.id, userId)) set({ loading: false })
     }
   },
 
@@ -3511,6 +3555,7 @@ export const useChatStore = create((set, get) => ({
 
   // Upload Profile Avatar
   uploadProfileAvatar: async (file) => {
+    const epoch = getChatSessionEpoch()
     const token = get().chatToken
     const userId = get().chatUser?.id
     if (!token) return { success: false, error: 'Not authenticated' }
@@ -3530,7 +3575,9 @@ export const useChatStore = create((set, get) => ({
       }
       const mediaUrl = json.data?.url
       if (!mediaUrl) throw new Error('No media URL returned')
-      if (!sameId(get().chatUser?.id, userId)) return { success: false, error: 'Session changed' }
+      if (epoch !== getChatSessionEpoch() || !sameId(get().chatUser?.id, userId)) {
+        return { success: false, error: 'Session changed' }
+      }
 
       return await get().updateChatProfile({ profile_image: mediaUrl })
     } catch (err) {
@@ -5477,141 +5524,92 @@ export const useChatStore = create((set, get) => ({
 
   // 3d. Safety controls: block/unblock + report
   fetchBlockedUsers: async () => {
-    const token = get().chatToken
-    if (!token) return []
     const accountId = get().chatUser?.id
-    set({ blockedUsersLoading: true })
+    if (!get().chatToken || !accountId) return []
+    const epoch = getChatSessionEpoch()
+    const version = ++blockedListVersion
+    const current = () => version === blockedListVersion && epoch === getChatSessionEpoch()
+      && sameId(get().chatUser?.id, accountId)
+    set({ blockedUsersLoading: true, blockedUsersError: false })
     try {
-      const res = await apiFetch('/chat/blocks', {
-        headers: { Authorization: `Bearer ${token}` }
-      })
+      const res = await apiFetch('/chat/blocks')
       const json = await res.json().catch(() => null)
-      if (!sameId(get().chatUser?.id, accountId)) return []
+      if (!current()) return []
       if (res.ok && json?.success && Array.isArray(json.data)) {
         const list = json.data.filter((entry) => entry && !isTeamSystemIdentity(entry))
         set({ blockedUsers: list, blockedUsersLoading: false })
         return list
       }
-      set({ blockedUsersLoading: false })
-      return get().blockedUsers
-    } catch (e) {
-      if (sameId(get().chatUser?.id, accountId)) {
-        set({ blockedUsersLoading: false })
-      }
-      console.warn('Fetch blocked users error:', e)
-      return get().blockedUsers
+    } catch {
+      if (!current()) return []
     }
+    set({ blockedUsersLoading: false, blockedUsersError: true })
+    return get().blockedUsers
   },
 
-  blockUser: async (userId) => {
-    const token = get().chatToken
-    if (!token || !userId || userId === 'jdlx-team') return false
-    const matchedFriend = (get().friends || []).find((f) => sameId(f.friend_id ?? f.id, userId))
-    if (matchedFriend && isTeamSystemIdentity(matchedFriend)) return false
+  blockUser: (userId) => get().setUserBlocked(userId, true),
+  unblockUser: (userId) => get().setUserBlocked(userId, false),
 
-    // Optimistic instant UI update (0ms)
-    const prevActive = get().activeConversation
-    const prevConversations = get().conversations
-    const prevBlockedUsers = get().blockedUsers
-    const knownTarget =
-      (prevActive && sameId(prevActive.other_user?.id, userId) ? prevActive.other_user : null) ||
-      prevConversations.find((c) => sameId(c.other_user?.id, userId))?.other_user ||
-      matchedFriend ||
-      null
-    const alreadyInBlocked = prevBlockedUsers.some((u) => sameId(u?.id, userId))
-    const nextBlockedUsers = alreadyInBlocked
-      ? prevBlockedUsers
-      : [
-          {
-            id: knownTarget?.friend_id ?? knownTarget?.id ?? userId,
-            name: knownTarget?.name || knownTarget?.username || 'Blocked user',
-            username: knownTarget?.username || '',
-            profile_image: knownTarget?.profile_image || null,
-            created_at: new Date().toISOString(),
-          },
-          ...prevBlockedUsers,
-        ]
-    set({
-      activeConversation: prevActive && sameId(prevActive.other_user?.id, userId)
-        ? { ...prevActive, blocked_by_me: true }
-        : prevActive,
-      conversations: prevConversations.map((c) =>
-        sameId(c.other_user?.id, userId) ? { ...c, blocked_by_me: true } : c
-      ),
-      blockedUsers: nextBlockedUsers,
-    })
-
-    try {
-      const res = await apiFetch(`/chat/users/${userId}/block`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
-      })
-      if (!res.ok) {
-        set({
-          activeConversation: prevActive,
-          conversations: prevConversations,
-          blockedUsers: prevBlockedUsers,
-        })
-        return false
-      }
-      get().fetchBlockedUsers().catch(() => {})
-      return true
-    } catch (e) {
-      set({
-        activeConversation: prevActive,
-        conversations: prevConversations,
-        blockedUsers: prevBlockedUsers,
-      })
-      console.warn('Block user error:', e)
-      return false
+  setUserBlocked: async (userId, blocked) => {
+    const accountId = get().chatUser?.id
+    if (!get().chatToken || !accountId || !userId || userId === 'jdlx-team') return false
+    const epoch = getChatSessionEpoch()
+    const editKey = `${epoch}:${accountId}:${userId}`
+    if (blockEdits.has(editKey)) return false
+    const matches = (conv) => sameId(conv?.other_user?.id, userId)
+    const { activeConversation, conversations, blockedUsers, friends } = get()
+    const friend = friends.find((f) => sameId(f.friend_id ?? f.id, userId))
+    const target = (matches(activeConversation) && activeConversation.other_user)
+      || conversations.find(matches)?.other_user || friend
+    if ((friend && isTeamSystemIdentity(friend)) || (target && isTeamSystemIdentity(target))) return false
+    const index = blockedUsers.findIndex((u) => sameId(u?.id, userId))
+    const entry = blockedUsers[index] || {
+      id: userId,
+      name: target?.name || target?.username || 'Blocked user',
+      username: target?.username || '',
+      profile_image: target?.profile_image || null,
+      created_at: new Date().toISOString(),
     }
-  },
-
-  unblockUser: async (userId) => {
-    const token = get().chatToken
-    if (!token || !userId || userId === 'jdlx-team') return false
-    const matchedFriend = (get().friends || []).find((f) => sameId(f.friend_id ?? f.id, userId))
-    if (matchedFriend && isTeamSystemIdentity(matchedFriend)) return false
-
-    // Optimistic instant UI update (0ms)
-    const prevActive = get().activeConversation
-    const prevConversations = get().conversations
-    const prevBlockedUsers = get().blockedUsers
-    set({
-      activeConversation: prevActive && sameId(prevActive.other_user?.id, userId)
-        ? { ...prevActive, blocked_by_me: false }
-        : prevActive,
-      conversations: prevConversations.map((c) =>
-        sameId(c.other_user?.id, userId) ? { ...c, blocked_by_me: false } : c
-      ),
-      blockedUsers: (Array.isArray(prevBlockedUsers) ? prevBlockedUsers : []).filter(
-        (u) => !sameId(u?.id, userId)
-      ),
-    })
-
-    try {
-      const res = await apiFetch(`/chat/users/${userId}/block`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
+    // Only touch this contact, even during rollback. Other chats may have
+    // received messages or become active while the request was pending.
+    const apply = (value, rollback = false) => {
+      blockedListVersion++
+      set((state) => {
+        const list = state.blockedUsers.filter((u) => !sameId(u?.id, userId))
+        if (value) list.splice(Math.max(0, index), 0, entry)
+        const patch = (conv) => {
+          if (!matches(conv)) return conv
+          const previous = activeConversation?.id === conv.id
+            ? activeConversation : conversations.find((c) => c.id === conv.id)
+          return { ...conv, blocked_by_me: rollback ? previous?.blocked_by_me ?? value : value }
+        }
+        return {
+          blockedUsers: list,
+          blockedUsersLoading: false,
+          activeConversation: patch(state.activeConversation),
+          conversations: state.conversations.map(patch),
+        }
       })
-      if (!res.ok) {
-        set({
-          activeConversation: prevActive,
-          conversations: prevConversations,
-          blockedUsers: prevBlockedUsers,
-        })
-        return false
-      }
-      return true
-    } catch (e) {
-      set({
-        activeConversation: prevActive,
-        conversations: prevConversations,
-        blockedUsers: prevBlockedUsers,
-      })
-      console.warn('Unblock user error:', e)
-      return false
     }
+    blockEdits.add(editKey)
+    apply(blocked)
+    let ok = false
+    try {
+      const res = await apiFetch(`/chat/users/${userId}/block`, { method: blocked ? 'POST' : 'DELETE' })
+      const json = await res.json().catch(() => null)
+      ok = res.ok && json?.success === true
+    } catch {
+      // Restore this contact below.
+    } finally {
+      blockEdits.delete(editKey)
+    }
+    if (epoch !== getChatSessionEpoch() || !sameId(get().chatUser?.id, accountId)) return false
+    if (!ok) apply(index >= 0, true)
+    else {
+      apply(blocked)
+      if (blocked) get().fetchBlockedUsers().catch(() => {})
+    }
+    return ok
   },
 
   reportUser: async ({ userId, roomId = null, messageId = null, reason = 'other', details = '' }) => {
@@ -6390,10 +6388,12 @@ export const useChatStore = create((set, get) => ({
       clearTimeout(timeoutId)
       if (!stillSender()) return accountChanged
       const isTimeout = controller.signal.aborted || err?.name === 'AbortError' || err?.isTimeout
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false
       if (isTimeout) noteChatTimeout()
       const failReason = isTimeout
         ? `Timed out after ${Math.round(sendTimeoutMs / 1000)}s`
         : (err?.httpStatus ? `HTTP ${err.httpStatus}: ${err.message}` : (err?.message || 'Network error'))
+      const userError = describeSendFailure(err, { isTimeout, isOffline })
       console.warn('[chat] message send failed', {
         roomId: targetRoomId,
         reason: failReason,
@@ -6436,11 +6436,11 @@ export const useChatStore = create((set, get) => ({
         )
       }
 
-      markFailed(tempId, failReason)
+      markFailed(tempId, userError.bubble)
       // Audible failure cue: the bubble shows a retry icon, but a send that
       // fails while the user looks elsewhere needs a sound too.
       playSound('error')
-      return { success: false, tempId, error: isTimeout ? 'Message sending timed out. Please check connection and try again.' : (err?.message || 'Failed to send message') }
+      return { success: false, tempId, error: userError.toast }
     } finally {
       clearTimeout(timeoutId)
       if (ownsSendKey) inFlightSendKeys.delete(sendKey)
@@ -7320,7 +7320,8 @@ export const useChatStore = create((set, get) => ({
       }
     } catch (err) {
       set({ sending: false })
-      return { success: false, error: err.message }
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+      return { success: false, error: describeSendFailure(err, { isOffline }).toast }
     }
   },
 
@@ -10727,9 +10728,11 @@ export const useChatStore = create((set, get) => ({
     if (!token) return { success: false, error: 'Not authenticated' }
     if (get().ghostLoading) return { success: false, error: 'Privacy settings are being saved' }
     const prev = get().ghostSettings || {}
-    const optimistic = {
-      ...prev,
-      ...partial,
+    // Hide immediately. Keep previously private signals hidden until the
+    // server confirms a request to reveal them, including on tab resume.
+    const optimistic = { ...prev, ...partial }
+    for (const key of ['hide_online_status', 'hide_last_seen', 'hide_typing_indicator', 'hide_read_receipts']) {
+      if (prev[key]) optimistic[key] = true
     }
     const immediatePatch = { ghostSettings: optimistic, ghostLoading: true }
     if (optimistic.hide_online_status) {
@@ -10747,13 +10750,13 @@ export const useChatStore = create((set, get) => ({
     }
     set(immediatePatch)
 
-    const ch = get().supabaseRoomChannel
-    const myId = get().chatUser?.id
-    if (ch && myId) {
-      if (optimistic.hide_online_status) {
-        ch.untrack().catch(() => {})
-      } else if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        ch.track({ user_id: myId, online_at: Date.now() }).catch(() => {})
+    if (optimistic.hide_online_status && !prev.hide_online_status) {
+      get().supabaseRoomChannel?.untrack().catch(() => {})
+    }
+    const finish = (settings) => {
+      set({ ghostSettings: settings, ghostLoading: false })
+      if (Boolean(optimistic.hide_online_status) !== Boolean(settings.hide_online_status)) {
+        get()._presenceVisibilityHandler?.()
       }
     }
     if (optimistic.hide_typing_indicator && get().activeRoomId) {
@@ -10776,16 +10779,16 @@ export const useChatStore = create((set, get) => ({
       const json = await res.json().catch(() => null)
       if (get().ghostSettings !== optimistic) return { success: false, error: 'Session changed' }
       if (res.ok && json?.success && json.data?.settings) {
-        set({ ghostSettings: json.data.settings, ghostLoading: false })
+        finish(json.data.settings)
         get().fetchConversations().catch(() => {})
         if (get().activeRoomId) get().fetchRoomMessages(get().activeRoomId).catch(() => {})
         return { success: true, settings: json.data.settings }
       }
-      set({ ghostSettings: prev, ghostLoading: false })
+      finish(prev)
       return { success: false, error: json?.message || 'Could not update Ghost Mode' }
     } catch (e) {
       if (get().ghostSettings !== optimistic) return { success: false, error: 'Session changed' }
-      set({ ghostSettings: prev, ghostLoading: false })
+      finish(prev)
       return { success: false, error: e?.message || 'Could not update Ghost Mode' }
     }
   },

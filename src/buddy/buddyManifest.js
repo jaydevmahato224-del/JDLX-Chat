@@ -210,6 +210,20 @@ export const BUDDY_HINTS = Object.freeze([
     when: (ctx) => Boolean(ctx.isVibeRoute && (ctx.vibeStatus === 'error' || ctx.vibeSlowBuffering)),
   },
   {
+    id: 'hidden_chats_access',
+    priority: 96,
+    title: 'Chat chhup gayi! 🤫',
+    body: 'Hidden chats kholne ke liye “All” button ko thodi der press & hold karo.',
+    ctaLabel: 'Samajh gaya',
+    oneTime: true,
+    when: (ctx) => Boolean(
+      ctx.signals?.hasHiddenChats &&
+      !ctx.signals?.inHiddenView &&
+      !ctx.signals?.mobileChatRoom &&
+      !ctx.isVibeRoute
+    ),
+  },
+  {
     id: 'login_welcome',
     priority: 95,
     title: 'Hiii! 👋 Welcome to JDLX Chat',
@@ -496,6 +510,11 @@ export const BUDDY_REACTIONS = Object.freeze({
   guide_point: [
     'Idhar dekho! Ye raha option! 👉',
     'Main yahin bata raha hoon! ✨',
+  ],
+  hidden_unlocked: [
+    'Shhh! Mil gaya! ✨',
+    'Perfect! Bas aise hi kholna hai! 🤫',
+    'Nice! Done daba ke wapas chhupa do!',
   ],
   profile_emerge: [
     'Hii! Main photo ke pichhe chhupa tha! 👋',

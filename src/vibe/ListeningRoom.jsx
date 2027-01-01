@@ -7,7 +7,7 @@ import { command, manualSyncRoom, openMusic, resumeRoom, useSocial } from './soc
 import { roomPosition } from './socialCore'
 import { vibePlayer } from './useVibePlayerStore'
 import { formatSeconds } from './vibeHelpers'
-import { TogetherOptions, VideoQualityControl } from './VibeTogether'
+import { TogetherOptions } from './VibeTogether'
 import VibeArtwork from './VibeArtwork'
 
 const subscribePlayer = fn => vibePlayer.subscribe(fn)
@@ -98,9 +98,6 @@ export default function ListeningRoom({ room, uid, busy }) {
       </small>
     )}
     {connection === 'Tap to resume' && <button className="vs-primary" type="button" onClick={resumeRoom}>Tap to resume audio</button>}
-    {!pair && room.track?.playback_provider === 'youtube' && !room.held && (
-      <VideoQualityControl room={room} isAdmin={host} busy={busy} />
-    )}
     {controls && <div className="vs-row vs-transport">
       <button className="vs-link" type="button" onClick={() => panel('change')}>Change song</button>
       <button className="vs-play" type="button" disabled={busy || !room.track} aria-label={room.playing ? 'Pause room' : 'Play room'}

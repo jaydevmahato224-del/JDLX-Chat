@@ -135,6 +135,11 @@ test('buildUsernameCandidates generates valid unique handles derived from name',
 
 test('email/username validation and error-to-step routing stay aligned with backend', () => {
   assert.equal(getEmailValidationError('user@example.com'), null)
+  assert.equal(getEmailValidationError('First.Last+tag@Gmail.com'), null)
+  for (const email of ['.+tag@gmail.com', '...@googlemail.com', 'user@example.12', 'u@bad_domain.com']) {
+    assert.ok(getEmailValidationError(email))
+    assert.equal(getIdentifierType(email), null)
+  }
   assert.ok(getEmailValidationError('not-an-email'))
   assert.equal(getUsernameValidationError('jdlx_team'), 'This username is reserved for JDLX Chat Team.')
   assert.ok(getUsernameValidationError('my_gmail_acc'))
