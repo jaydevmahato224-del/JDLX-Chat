@@ -69,11 +69,17 @@ export default function FeedbackAdminSection({ onNotify }) {
   const [selectedId, setSelectedId] = useState(null)
   const [detail, setDetail] = useState(null)
   const [detailLoading, setDetailLoading] = useState(false)
-  const [replyText, setReplyText] = useState('')
+  // Never carry a pending reply over to a different recipient.
+  const [drafts, setDrafts] = useState({})
+  const replyText = drafts[selectedId] || ''
+  const setReplyText = (text) => setDrafts(prev => ({ ...prev, [selectedId]: text }))
   const [saving, setSaving] = useState(false)
   const detailReqRef = useRef(0)
 
+  const listRequest = useRef(0)
+  const refreshList = useRef(null)
   const loadFeedback = useCallback(async () => {
+    const requestId = ++listRequest.current
     setLoading(true)
     setError('')
     try {
@@ -82,6 +88,7 @@ export default function FeedbackAdminSection({ onNotify }) {
         q: FEEDBACK_QUERY_PREFIX,
         limit: 100,
       })
+      if (requestId !== listRequest.current) return
       if (!res.success) {
         setError(res.error || 'Could not load feedback.')
         return
@@ -89,14 +96,17 @@ export default function FeedbackAdminSection({ onNotify }) {
       const list = Array.isArray(res.data?.tickets) ? res.data.tickets : []
       setRawTickets(list.filter(isFeedbackTicket))
     } catch (err) {
+      if (requestId !== listRequest.current) return
       setError(err?.message || 'Could not load feedback.')
     } finally {
-      setLoading(false)
+      if (requestId === listRequest.current) setLoading(false)
     }
   }, [statusFilter])
 
   useEffect(() => {
+    refreshList.current = loadFeedback
     loadFeedback()
+    return () => { listRequest.current += 1; refreshList.current = null }
   }, [loadFeedback])
 
   const parsedTickets = useMemo(
@@ -131,7 +141,6 @@ export default function FeedbackAdminSection({ onNotify }) {
     setSelectedId(ticketId)
     setDetail((prev) => (prev?.id === ticketId ? prev : null))
     setDetailLoading(true)
-    setReplyText('')
     try {
       const res = await getAdminSupportTicket(ticketId)
       if (reqId !== detailReqRef.current) return
@@ -163,7 +172,7 @@ export default function FeedbackAdminSection({ onNotify }) {
       setReplyText('')
       onNotify?.('success', 'Reply sent to user')
       await openDetail(detail.id)
-      loadFeedback()
+      refreshList.current?.()
     } catch (err) {
       onNotify?.('error', err?.message || 'Could not send reply')
     } finally {
@@ -182,7 +191,7 @@ export default function FeedbackAdminSection({ onNotify }) {
       }
       onNotify?.('success', `Marked as ${nextStatus.replace('_', ' ')}`)
       await openDetail(detail.id)
-      loadFeedback()
+      refreshList.current?.()
     } catch (err) {
       onNotify?.('error', err?.message || 'Could not update status')
     } finally {
@@ -345,6 +354,7 @@ export default function FeedbackAdminSection({ onNotify }) {
                   <button
                     key={item.id}
                     type="button"
+                    disabled={saving}
                     onClick={() => openDetail(item.id)}
                     className={`w-full p-3.5 text-left transition cursor-pointer hover:bg-white/[0.04] ${
                       selected ? 'bg-amber-400/[0.08] border-l-2 border-amber-400' : ''
@@ -467,7 +477,7 @@ export default function FeedbackAdminSection({ onNotify }) {
               </div>
 
               <div className="rounded-2xl border border-white/[0.08] bg-[#0a0c0f] p-4">
-                <p className="text-sm text-slate-100 whitespace-pre-wrap leading-relaxed">
+                <p className="text-sm text-slate-100 whitespace-pre-wrap break-words leading-relaxed">
                   {detail.feedback.message}
                 </p>
                 <p className="text-[10.5px] text-slate-500 mt-2">{formatDate(detail.created_at)}</p>
@@ -494,7 +504,7 @@ export default function FeedbackAdminSection({ onNotify }) {
                             : 'border-white/10 bg-white/[0.04] text-slate-200 mr-6'
                         }`}
                       >
-                        <p className="whitespace-pre-wrap leading-relaxed">{m.message}</p>
+                        <p className="whitespace-pre-wrap break-words leading-relaxed">{m.message}</p>
                         <p className="text-[10px] opacity-60 mt-1">
                           {isTeam ? 'Team' : (m.sender_name || 'User')} · {formatDate(m.created_at)}
                         </p>
@@ -522,10 +532,10 @@ export default function FeedbackAdminSection({ onNotify }) {
                   <textarea
                     rows={2}
                     maxLength={4000}
-                    value={replyText}
+                    disabled={saving} value={replyText}
                     onChange={(e) => setReplyText(e.target.value)}
                     placeholder="Write a thank-you or reply (notifies user in-app)…"
-                    className="flex-1 resize-none rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                    className="min-w-0 flex-1 resize-none rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
                   />
                   <button
                     type="submit"

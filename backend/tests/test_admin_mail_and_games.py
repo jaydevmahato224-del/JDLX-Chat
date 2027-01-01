@@ -4,6 +4,7 @@ import uuid
 
 import pytest
 import chat_routes
+import database
 from chat_routes import issue_chat_token
 
 
@@ -198,6 +199,14 @@ def test_admin_mail_crud_reply_and_role_guard(client, db, make_user, mint_token,
     assert starred.status_code == 200
     assert len(starred.get_json()["data"]["messages"]) == 1
 
+    with monkeypatch.context() as patch:
+        patch.setattr(chat_routes, "_send_outbound_email", lambda *args, **kwargs: ("failed", "Rejected"))
+        failed = client.post(f"/api/chat/admin/mail/messages/{mail_id}/reply", headers=ah,
+                             json={"body_text": "This delivery fails."}).get_json()["data"]
+        assert failed["delivery_status"] == "failed"
+        assert failed["thread"][0]["status"] != "replied"
+        assert failed["thread"][-1]["delivery_status"] == "failed"
+
     # Reply honestly reports logged_only when SMTP/Resend unset
     rep = client.post(
         f"/api/chat/admin/mail/messages/{mail_id}/reply",
@@ -207,8 +216,9 @@ def test_admin_mail_crud_reply_and_role_guard(client, db, make_user, mint_token,
     assert rep.status_code == 200
     rep_data = rep.get_json()["data"]
     assert rep_data["delivery_status"] == "logged_only"
-    assert len(rep_data["thread"]) == 2
-    assert rep_data["thread"][1]["direction"] == "outbound"
+    assert len(rep_data["thread"]) == 3
+    assert rep_data["thread"][-1]["direction"] == "outbound"
+    assert rep_data["thread"][-1]["delivery_status"] == "logged_only"
 
     # Compose outbound without SMTP/Resend logs honestly AND shows under status=sent
     comp = client.post(
@@ -279,7 +289,10 @@ def test_admin_games_list_force_close_and_feature_flag_gate(client, db, make_use
 
     # Force close DM match broadcasts ended: true and logs audit
     _quiet_broadcasts.clear()
-    fc = client.delete(f"/api/chat/admin/ludo/matches/{droom}", headers=ah)
+    url = f"/api/chat/admin/ludo/matches/{droom}"
+    match_id = next(m['match_id'] for m in data['matches'] if m['room_id'] == droom)
+    assert client.delete(url + "?match_id=old", headers=ah).status_code == 409
+    fc = client.delete(url, query_string={"match_id": match_id}, headers=ah)
     assert fc.status_code == 200
     assert any(
         isinstance(ev, tuple) and len(ev) >= 3 and ev[1] == "ludo_updated" and ev[2].get("ended") is True
@@ -303,3 +316,37 @@ def test_admin_games_list_force_close_and_feature_flag_gate(client, db, make_use
         headers=_chat_headers(users[0]),
         json={"expected_version": "not-a-number"},
     ).status_code == 400
+
+
+def test_ludo_mail_upgrade_avoids_full_boot_and_repairs_partial_install(db, monkeypatch):
+    def unexpected_init():
+        pytest.fail("A Ludo/mail upgrade should not replay the complete database setup")
+
+    monkeypatch.setattr(database, 'init_db', unexpected_init)
+    for table in database._LUDO_MAIL_TABLES:
+        db.execute(f"DROP TABLE {table}")
+    db.commit()
+    assert not database.chat_schema_is_current()
+    database.ensure_chat_schema()
+    assert database.chat_schema_is_current()
+
+    # Simulate a restart after the tables were created but before all indexes.
+    db.execute("""INSERT INTO official_chat_ludo_matches
+                  (room_id, match_id, creator_id, state_json, updated_at, created_at)
+                  VALUES (123, 'preserve-me', 2, '{}', 100, 100)""")
+    db.execute('DROP INDEX idx_chat_mail_ext')
+    db.commit()
+    assert not database.chat_schema_is_current()
+    database.ensure_chat_schema()
+    database.ensure_chat_schema()
+    assert database.chat_schema_is_current()
+    assert db.execute('SELECT match_id FROM official_chat_ludo_matches').fetchone()[0] == 'preserve-me'
+
+
+def test_mail_setup_needs_sender_as_well_as_provider(monkeypatch):
+    monkeypatch.setenv('RESEND_API_KEY', 'local-test-only')
+    monkeypatch.delenv('MAIL_FROM_EMAIL', raising=False)
+    monkeypatch.delenv('SMTP_USER', raising=False)
+    assert not chat_routes._get_mail_setup_status()['outbound_configured']
+    monkeypatch.setenv('MAIL_FROM_EMAIL', 'sender@example.com')
+    assert chat_routes._get_mail_setup_status()['outbound_provider'] == 'resend'

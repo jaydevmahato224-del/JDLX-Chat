@@ -14,7 +14,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react'
-import JdlxBuddySvg from '../../components/buddy/JdlxBuddySvg'
+import JdlxBuddySvg from '../../../src/components/buddy/JdlxBuddySvg'
 import LudoBoard from './LudoBoard'
 import LudoDice from './LudoDice'
 import {
@@ -38,6 +38,7 @@ import {
   unlockLudoAudio,
   writeLudoPrefs,
 } from './ludoSounds'
+import { readPractice, savePractice } from './ludoRecovery'
 import { LUDO_PROTOCOL_EVENTS, createLocalLudoTransport } from './ludoTransport'
 import './ludo.css'
 
@@ -83,6 +84,7 @@ function waitMs(ms) {
  */
 export default function LudoGame({
   onBack = null,
+  saveKey = 'jdlx:ludo:lab:v1',
   transportFactory = createLocalLudoTransport,
   initialScreen = 'lobby',
 }) {
@@ -101,6 +103,9 @@ export default function LudoGame({
   // Match runtime state
   const transportRef = useRef(null)
   const [gameState, setGameState] = useState(null)
+  const [saved, setSaved] = useState(() => readPractice(saveKey))
+  const [confirmReplace, setConfirmReplace] = useState(false)
+  const [saveFailed, setSaveFailed] = useState(false)
   const [diceDisplay, setDiceDisplay] = useState(6)
   const [rolling, setRolling] = useState(false)
   const [animating, setAnimating] = useState(false)
@@ -159,11 +164,18 @@ export default function LudoGame({
     }, 1450)
   }, [])
 
-  const ensureTransport = useCallback((config) => {
+  // Persist the committed turn before animations. Closing during a hop cannot replay it.
+  const checkpoint = useCallback((state) => {
+    setSaved(state.phase === 'finished' ? null : state)
+    setSaveFailed(!savePractice(saveKey, state))
+  }, [saveKey])
+
+  const ensureTransport = useCallback((config, restored) => {
     transportRef.current?.destroy?.()
-    const t = transportFactory(config)
+    const t = transportFactory(config, restored)
     t.subscribe((evt) => {
       if (!mountedRef.current) return
+      if (evt.state) checkpoint(evt.state)
       if (evt.type === LUDO_PROTOCOL_EVENTS.REACTION) {
         showFloatingReaction(evt.reaction)
         playLudoSound('reaction', soundOnRef.current)
@@ -172,22 +184,28 @@ export default function LudoGame({
     })
     transportRef.current = t
     return t
-  }, [transportFactory, showFloatingReaction, reactBuddy])
+  }, [transportFactory, checkpoint, showFloatingReaction, reactBuddy])
 
-  const startMatch = useCallback((overrideConfig = null) => {
+  const startMatch = useCallback((restored = null) => {
     unlockLudoAudio()
     runIdRef.current += 1
     moveLockRef.current = false
-    const cleanSeats = sanitizeSeats(lobbySeats)
+    setConfirmReplace(false)
+    const cleanSeats = sanitizeSeats(restored?.players || lobbySeats)
+    if (restored) {
+      setPlayerCount(restored.players.length)
+      setRules(restored.rules)
+    }
     setLobbySeats(cleanSeats)
-    const config = overrideConfig || {
+    const config = {
       roomId: `ludo-${Date.now()}`,
       playerCount,
       players: cleanSeats,
       rules,
     }
-    const t = ensureTransport(config)
+    const t = ensureTransport(config, restored)
     const initial = t.getState()
+    checkpoint(initial)
     const starter = getActivePlayer(initial)
     setGameState(initial)
     setVisualSteps(null)
@@ -196,14 +214,14 @@ export default function LudoGame({
     setRolling(false)
     setAnimating(false)
     setShaking(false)
-    setDiceDisplay(6)
+    setDiceDisplay(initial.dice ?? 6)
     setReactionsByPlayer({})
-    setTimerLeft(rules.turnTimerSec > 0 ? rules.turnTimerSec : null)
+    setTimerLeft(initial.rules.turnTimerSec || null)
     setScreen('play')
     playLudoSound('start', soundOnRef.current)
     ludoHaptic('medium')
-    reactBuddy(starter?.isBot ? 'turn_bot' : 'turn_human', { name: starter?.name })
-  }, [playerCount, lobbySeats, rules, ensureTransport, reactBuddy])
+    reactBuddy(starter?.isBot ? 'turn_bot' : initial.phase === 'await_move' ? 'await_move' : 'turn_human', { name: starter?.name })
+  }, [playerCount, lobbySeats, rules, ensureTransport, checkpoint, reactBuddy])
 
   const handlePlayerCountChange = useCallback((nextCount) => {
     unlockLudoAudio()
@@ -689,9 +707,17 @@ export default function LudoGame({
           </div>
         </header>
 
+        {saveFailed && <p role="alert" style={{ fontSize: 12, textAlign: 'center' }}>Storage unavailable. Progress may be lost if you close the app.</p>}
+
         {/* Lobby Screen */}
         {screen === 'lobby' && (
           <main className="ludo-lobby">
+            {saved && (
+              <button type="button" className="ludo-primary-btn" onClick={() => startMatch(saved)}>
+                <Play size={16} fill="currentColor" />
+                Resume Practice · Turn {saved.turnSeq}
+              </button>
+            )}
             <div className="ludo-buddy-bar" style={{ maxWidth: '100%' }}>
               <button
                 type="button"
@@ -826,10 +852,17 @@ export default function LudoGame({
             </div>
 
             <div className="ludo-lobby-cta">
-              <button type="button" className="ludo-primary-btn" onClick={() => startMatch()}>
-                <Play size={16} fill="currentColor" />
-                <span>Start Game</span>
-              </button>
+              {confirmReplace ? (
+                <>
+                  <button type="button" className="ludo-secondary-btn" onClick={() => setConfirmReplace(false)}>Cancel</button>
+                  <button type="button" className="ludo-primary-btn" onClick={() => startMatch()}>Replace saved game</button>
+                </>
+              ) : (
+                <button type="button" className="ludo-primary-btn" onClick={() => saved ? setConfirmReplace(true) : startMatch()}>
+                  <Play size={16} fill="currentColor" />
+                  <span>{saved ? 'Start New Game' : 'Start Game'}</span>
+                </button>
+              )}
             </div>
           </main>
         )}

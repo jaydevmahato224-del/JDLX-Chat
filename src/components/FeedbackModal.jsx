@@ -40,6 +40,7 @@ import {
   FEEDBACK_TOPICS,
   appendQuickChipText,
   buildFeedbackTicketPayload,
+  confirmedFeedbackTicket,
   createFeedbackBurst,
   formatFeedbackError,
   getFeedbackMoodById,
@@ -79,6 +80,7 @@ const FeedbackModal = memo(function FeedbackModal({
   open = false,
   onClose,
   onOpenSupportTicket,
+  sendingRef,
   isLight = false,
 }) {
   const chatUserId = useChatStore((s) => s.chatUser?.id)
@@ -122,7 +124,8 @@ const FeedbackModal = memo(function FeedbackModal({
   const lastFacingRef = useRef('right')
   const reachedMinRef = useRef(false)
   const typingTimerRef = useRef(null)
-  const submitGuardRef = useRef(false)
+  const localGuardRef = useRef(false)
+  const submitGuardRef = sendingRef ?? localGuardRef
   const lastDraftUserIdRef = useRef(chatUserId)
   const activeUserIdRef = useRef(chatUserId)
   activeUserIdRef.current = chatUserId
@@ -616,8 +619,7 @@ const FeedbackModal = memo(function FeedbackModal({
         )
         throw Object.assign(new Error(msg), { httpStatus: res.status })
       }
-      const ticket = json?.data || null
-      setSubmittedTicket(ticket || { ticket_number: 'Submitted' })
+      setSubmittedTicket(confirmedFeedbackTicket(json))
       setBuddyPose('celebrate')
       speakFromPool('sent')
       triggerHaptic('medium')
@@ -646,7 +648,7 @@ const FeedbackModal = memo(function FeedbackModal({
       submitGuardRef.current = false
       if (mountedRef.current) setSubmitting(false)
     }
-  }, [submitting, moodId, topicId, message, motionEnabled, emitBurst, speak, speakFromPool, startLoop])
+  }, [submitting, submitGuardRef, moodId, topicId, message, motionEnabled, emitBurst, speak, speakFromPool, startLoop])
 
   const handleCopyTicket = useCallback(async () => {
     const num = submittedTicket?.ticket_number
@@ -851,7 +853,7 @@ const FeedbackModal = memo(function FeedbackModal({
               </div>
             </div>
           ) : (
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form onSubmit={handleSubmit} aria-busy={submitting} className="space-y-4">
               {/* Step 1: Cute Mood Picker */}
               <div className="space-y-2">
                 <span className={`block text-[11px] font-bold uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
@@ -863,6 +865,7 @@ const FeedbackModal = memo(function FeedbackModal({
                     return (
                       <button
                         key={mood.id}
+                        disabled={submitting}
                         type="button"
                         aria-pressed={active}
                         onClick={() => handleSelectMood(mood)}
@@ -899,6 +902,7 @@ const FeedbackModal = memo(function FeedbackModal({
                     return (
                       <button
                         key={t.id}
+                        disabled={submitting}
                         type="button"
                         aria-pressed={active}
                         onClick={() => {
@@ -945,6 +949,7 @@ const FeedbackModal = memo(function FeedbackModal({
                     {quickChips.map((chip) => (
                       <button
                         key={chip}
+                        disabled={submitting}
                         type="button"
                         onClick={() => handleQuickChip(chip)}
                         className={`inline-flex cursor-pointer items-center gap-1 rounded-full border border-dashed px-2.5 py-1 text-[10.5px] font-semibold transition-colors active:scale-95 ${
@@ -963,6 +968,7 @@ const FeedbackModal = memo(function FeedbackModal({
                 <textarea
                   ref={textareaRef}
                   id="jdlx-feedback-note"
+                  disabled={submitting}
                   rows={3}
                   value={message}
                   maxLength={FEEDBACK_MAX_MESSAGE_LEN}

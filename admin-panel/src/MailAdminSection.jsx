@@ -103,7 +103,10 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
   const [selectedId, setSelectedId] = useState(null)
   const [detail, setDetail] = useState(null)
   const [detailLoading, setDetailLoading] = useState(false)
-  const [replyText, setReplyText] = useState('')
+  // Never carry a pending reply over to a different recipient.
+  const [drafts, setDrafts] = useState({})
+  const replyText = drafts[selectedId] || ''
+  const setReplyText = (text) => setDrafts(prev => ({ ...prev, [selectedId]: text }))
   const [saving, setSaving] = useState(false)
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
   const detailReqRef = useRef(0)
@@ -111,6 +114,10 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
   useEffect(() => {
     onCountsChangeRef.current = onCountsChange
   }, [onCountsChange])
+
+  useEffect(() => {
+    onCountsChangeRef.current?.(counts)
+  }, [counts])
 
   const [composeOpen, setComposeOpen] = useState(false)
   const [composeMode, setComposeMode] = useState('outbound') // 'outbound' | 'inbound'
@@ -123,7 +130,10 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
   const webhookUrl = `${BACKEND_ORIGIN.replace(/\/+$/, '')}${setup?.webhook_path || '/api/chat/mail/inbound'}`
   const supportEmail = setup?.support_email || DEFAULT_SUPPORT_EMAIL
 
+  const listRequest = useRef(0)
+  const refreshList = useRef(null)
   const loadMessages = useCallback(async () => {
+    const requestId = ++listRequest.current
     setLoading(true)
     setError('')
     try {
@@ -133,6 +143,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
         q: appliedSearch,
         limit: 100,
       })
+      if (requestId !== listRequest.current) return
       if (!res.success) {
         setError(res.error || 'Could not load mail inbox.')
         return
@@ -142,26 +153,29 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
       setMessages(nextMessages)
       setCounts(nextCounts)
       setSetup(res.data?.setup || null)
-      onCountsChangeRef.current?.(nextCounts)
     } catch (err) {
+      if (requestId !== listRequest.current) return
       setError(err?.message || 'Could not load mail inbox.')
     } finally {
-      setLoading(false)
+      if (requestId === listRequest.current) setLoading(false)
     }
   }, [statusFilter, categoryFilter, appliedSearch])
 
   useEffect(() => {
+    refreshList.current = loadMessages
     loadMessages()
+    return () => { listRequest.current += 1; refreshList.current = null }
   }, [loadMessages])
 
   useEffect(() => {
     if (!composeOpen) return undefined
-    const onKey = (e) => { if (e.key === 'Escape') setComposeOpen(false) }
+    const onKey = (e) => { if (!saving && e.key === 'Escape') setComposeOpen(false) }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [composeOpen])
+  }, [composeOpen, saving])
 
   const openDetail = useCallback(async (mailId, { peek = false } = {}) => {
+    if (saving) return
     const reqId = ++detailReqRef.current
     setSelectedId(mailId)
     setConfirmDeleteId(null)
@@ -179,11 +193,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
       setDetail(res.data || null)
       if (!peek && wasUnread && res.data?.status === 'read') {
         setMessages((prev) => prev.map((m) => (m.id === mailId ? { ...m, status: 'read' } : m)))
-        setCounts((prev) => {
-          const next = { ...prev, unread: Math.max(0, (prev.unread || 0) - 1) }
-          onCountsChangeRef.current?.(next)
-          return next
-        })
+        setCounts(prev => ({ ...prev, unread: Math.max(0, (prev.unread || 0) - 1) }))
       }
     } catch (err) {
       if (reqId !== detailReqRef.current) return
@@ -192,20 +202,27 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
     } finally {
       if (reqId === detailReqRef.current) setDetailLoading(false)
     }
-  }, [messages, onNotify])
+  }, [messages, onNotify, saving])
 
   const handleToggleStar = async (item, e) => {
     e?.stopPropagation?.()
     if (!item?.id || saving) return
     const nextStarred = !item.starred
-    const res = await updateAdminMailMessage(item.id, { starred: nextStarred })
-    if (!res.success) {
-      onNotify?.('error', res.error || 'Could not update star')
-      return
+    setSaving(true)
+    try {
+      const res = await updateAdminMailMessage(item.id, { starred: nextStarred })
+      if (!res.success) {
+        onNotify?.('error', res.error || 'Could not update star')
+        return
+      }
+      setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, starred: nextStarred } : m)))
+      if (detail?.id === item.id) setDetail((prev) => (prev ? { ...prev, starred: nextStarred } : prev))
+      refreshList.current?.()
+    } catch {
+      onNotify?.('error', 'Could not confirm this action. Refresh the inbox before retrying.')
+    } finally {
+      setSaving(false)
     }
-    setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, starred: nextStarred } : m)))
-    if (detail?.id === item.id) setDetail((prev) => (prev ? { ...prev, starred: nextStarred } : prev))
-    loadMessages()
   }
 
   const handleUpdateMail = async (payload, toast) => {
@@ -219,7 +236,9 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
       }
       setDetail((prev) => (prev ? { ...prev, ...res.data } : prev))
       onNotify?.('success', toast || 'Email updated')
-      loadMessages()
+      refreshList.current?.()
+    } catch {
+      onNotify?.('error', 'Could not confirm this action. Refresh the inbox before retrying.')
     } finally {
       setSaving(false)
     }
@@ -238,7 +257,9 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
       setSelectedId(null)
       setDetail(null)
       onNotify?.('success', 'Email deleted from inbox')
-      loadMessages()
+      refreshList.current?.()
+    } catch {
+      onNotify?.('error', 'Could not confirm this action. Refresh the inbox before retrying.')
     } finally {
       setSaving(false)
     }
@@ -254,11 +275,18 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
         onNotify?.('error', res.error || 'Could not send reply')
         return
       }
-      setReplyText('')
+      if (!['sent', 'logged_only', 'failed'].includes(res.data?.delivery_status)) {
+        onNotify?.('error', 'Delivery unconfirmed. Check the thread before retrying.')
+        return
+      }
+      const failed = res.data.delivery_status === 'failed'
+      if (!failed) setReplyText('')
       const nextThread = Array.isArray(res.data?.thread) ? res.data.thread : detail.thread
-      setDetail((prev) => (prev ? { ...prev, status: 'replied', thread: nextThread } : prev))
-      onNotify?.('success', res.data?.delivery_note || 'Reply saved')
-      loadMessages()
+      setDetail((prev) => (prev ? { ...prev, status: failed ? prev.status : 'replied', thread: nextThread } : prev))
+      onNotify?.(failed ? 'error' : 'success', res.data?.delivery_note || (failed ? 'Delivery failed' : 'Reply saved'))
+      refreshList.current?.()
+    } catch {
+      onNotify?.('error', 'Could not confirm this action. Refresh the inbox before retrying.')
     } finally {
       setSaving(false)
     }
@@ -297,13 +325,24 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
         onNotify?.('error', res.error || 'Could not save mail')
         return
       }
+      if (!res.data?.message?.id || !['sent', 'received', 'logged_only', 'failed'].includes(res.data.message.delivery_status)) {
+        onNotify?.('error', 'Could not confirm the message. Check your inbox before retrying.')
+        return
+      }
+      if (res.data.message.delivery_status === 'failed') {
+        onNotify?.('error', res.data.delivery_note || 'Delivery failed. Your draft is still here.')
+        refreshList.current?.()
+        return
+      }
       onNotify?.('success', res.data?.delivery_note || 'Saved to Mail Inbox')
       setComposeOpen(false)
       setComposeEmail('')
       setComposeName('')
       setComposeSubject('')
       setComposeBody('')
-      loadMessages()
+      refreshList.current?.()
+    } catch {
+      onNotify?.('error', 'Could not confirm this action. Refresh the inbox before retrying.')
     } finally {
       setSaving(false)
     }
@@ -311,7 +350,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
 
   const copyWebhook = async () => {
     try {
-      await navigator.clipboard?.writeText(webhookUrl)
+      await navigator.clipboard.writeText(webhookUrl)
       setCopiedWebhook(true)
       setTimeout(() => setCopiedWebhook(false), 1800)
     } catch {
@@ -344,7 +383,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setComposeOpen(true)}
+            disabled={saving} onClick={() => setComposeOpen(true)}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-black transition cursor-pointer"
           >
             <MailPlus className="w-3.5 h-3.5" />
@@ -532,10 +571,11 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
                   <div
                     key={item.id}
                     role="button"
-                    tabIndex={0}
+                    tabIndex={saving ? -1 : 0}
+                    aria-disabled={saving}
                     onClick={() => openDetail(item.id)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                         e.preventDefault()
                         openDetail(item.id)
                       }
@@ -719,7 +759,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
                           <span className="text-slate-500">{formatUnix(m.created_at)}</span>
                         </div>
                       </div>
-                      <p className="whitespace-pre-wrap leading-relaxed break-words">{m.body_text}</p>
+                      <p className="whitespace-pre-wrap break-words leading-relaxed break-words">{m.body_text}</p>
                     </div>
                   )
                 })}
@@ -728,7 +768,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
               {/* Reply box */}
               <form onSubmit={handleReply} className="space-y-2 pt-3 border-t border-white/10">
                 <textarea
-                  value={replyText}
+                  maxLength={20000} disabled={saving} value={replyText}
                   onChange={(e) => setReplyText(e.target.value)}
                   rows={3}
                   placeholder={
@@ -763,7 +803,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
       {composeOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
-          onClick={() => setComposeOpen(false)}
+          onClick={() => !saving && setComposeOpen(false)}
         >
           <div
             className="w-full max-w-lg rounded-2xl border border-white/10 bg-[#0f1114] p-5 shadow-2xl space-y-4 max-h-[92dvh] overflow-y-auto"
@@ -773,7 +813,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
               <h3 className="text-base font-black text-white">Compose or Log Email</h3>
               <button
                 type="button"
-                onClick={() => setComposeOpen(false)}
+                onClick={() => !saving && setComposeOpen(false)}
                 aria-label="Close modal"
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
               >
@@ -784,7 +824,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => setComposeMode('outbound')}
+                disabled={saving} onClick={() => setComposeMode('outbound')}
                 className={`py-2 rounded-xl border text-xs font-bold cursor-pointer ${
                   composeMode === 'outbound'
                     ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
@@ -795,7 +835,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
               </button>
               <button
                 type="button"
-                onClick={() => setComposeMode('inbound')}
+                disabled={saving} onClick={() => setComposeMode('inbound')}
                 className={`py-2 rounded-xl border text-xs font-bold cursor-pointer ${
                   composeMode === 'inbound'
                     ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
@@ -815,7 +855,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
                   <input
                     type="email"
                     required
-                    value={composeEmail}
+                    disabled={saving} maxLength={254} value={composeEmail}
                     onChange={(e) => setComposeEmail(e.target.value)}
                     placeholder="user@example.com"
                     className="w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
@@ -826,7 +866,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
                     <label className="block text-[11px] font-bold text-slate-400 mb-1">Sender name (optional)</label>
                     <input
                       type="text"
-                      value={composeName}
+                      disabled={saving} maxLength={120} value={composeName}
                       onChange={(e) => setComposeName(e.target.value)}
                       placeholder="Full name"
                       className="w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
@@ -836,7 +876,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
                   <div>
                     <label className="block text-[11px] font-bold text-slate-400 mb-1">Category</label>
                     <select
-                      value={composeCategory}
+                      disabled={saving} value={composeCategory}
                       onChange={(e) => setComposeCategory(e.target.value)}
                       className="w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
                     >
@@ -852,7 +892,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
                 <div>
                   <label className="block text-[11px] font-bold text-slate-400 mb-1">Category</label>
                   <select
-                    value={composeCategory}
+                    disabled={saving} value={composeCategory}
                     onChange={(e) => setComposeCategory(e.target.value)}
                     className="w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
                   >
@@ -868,7 +908,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
                 <input
                   type="text"
                   required
-                  value={composeSubject}
+                  disabled={saving} maxLength={200} value={composeSubject}
                   onChange={(e) => setComposeSubject(e.target.value)}
                   placeholder="Email subject"
                   className="w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
@@ -880,7 +920,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
                 <textarea
                   required
                   rows={5}
-                  value={composeBody}
+                  disabled={saving} maxLength={20000} value={composeBody}
                   onChange={(e) => setComposeBody(e.target.value)}
                   placeholder="Paste or type email content…"
                   className="w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none resize-none"
@@ -890,7 +930,7 @@ export default function MailAdminSection({ onNotify, onCountsChange }) {
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setComposeOpen(false)}
+                  onClick={() => !saving && setComposeOpen(false)}
                   className="px-3.5 py-2 rounded-xl border border-white/10 text-xs font-bold text-slate-300 hover:bg-white/5 cursor-pointer"
                 >
                   Cancel

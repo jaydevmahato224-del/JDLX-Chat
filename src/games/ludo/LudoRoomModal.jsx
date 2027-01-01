@@ -21,6 +21,8 @@ import { describeSendFailure } from '../../utils/authSessionHelpers'
 import LudoBoard from './LudoBoard'
 import LudoDice from './LudoDice'
 import LudoGame from './LudoGame'
+import { practiceKey, readPractice } from './ludoRecovery'
+import { rememberGame } from './ludoResume'
 import { HOME_STEP, PLAYER_COLORS, boardModeForCount, getTokenCenter } from './ludoBoard'
 import { getLudoBuddyReaction } from './ludoBuddy'
 import { DEFAULT_LUDO_RULES, QUICK_REACTIONS } from './ludoEngine'
@@ -73,6 +75,7 @@ function waitMs(ms) {
  */
 const LudoRoomModal = memo(function LudoRoomModal({
   open = false,
+  onlineAvailable = true,
   roomId,
   roomType = 'direct',
   peerName = 'Friend',
@@ -86,6 +89,11 @@ const LudoRoomModal = memo(function LudoRoomModal({
   const initialPrefs = useMemo(() => readLudoPrefs(), [])
   const [soundOn, setSoundOn] = useState(initialPrefs.soundOn)
   const [practiceMode, setPracticeMode] = useState(false)
+  const [missingApi, setMissingApi] = useState(false)
+  const offlineOnly = !onlineAvailable || missingApi
+  const [confirmEnd, setConfirmEnd] = useState(false)
+  const saveKey = practiceKey(myUserId, roomId)
+  const savedPractice = useMemo(() => !practiceMode && readPractice(saveKey), [practiceMode, saveKey])
 
   const [match, setMatch] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -112,18 +120,22 @@ const LudoRoomModal = memo(function LudoRoomModal({
   const lastMatchIdRef = useRef(null)
   const lastVersionRef = useRef(0)
   const lastTurnSeqRef = useRef(0)
-  const botStepVerRef = useRef(0)
+  const pendingLoad = useRef(null)
+  const clockSkew = useRef(0)
+  const [botRetry, setBotRetry] = useState(0)
   const skipSentForVerRef = useRef(0)
   const prevStateRef = useRef(null)
   const runIdRef = useRef(0)
   const lastBuddyLineRef = useRef('')
 
   const safeClose = useCallback(() => {
-    setPracticeMode(false)
-    onClose?.()
-  }, [onClose])
+    if (confirmEnd) setConfirmEnd(false)
+    else onClose?.()
+  }, [onClose, confirmEnd])
 
   const dialogRef = useDialogA11y(open && !practiceMode, safeClose, 'h1')
+  const practiceRef = useDialogA11y(open && practiceMode, () => setPracticeMode(false))
+  const endDialogRef = useDialogA11y(open && confirmEnd && Boolean(match), () => setConfirmEnd(false))
 
   useEffect(() => {
     mountedRef.current = true
@@ -225,6 +237,7 @@ const LudoRoomModal = memo(function LudoRoomModal({
       triggerBurst(safeCenter.x, safeCenter.y, '#facc15', 'spark', 12)
     }
 
+    if (!mountedRef.current || runId !== runIdRef.current) return
     if (move.matchFinished) {
       playLudoSound('win', soundOnRef.current)
       ludoHaptic('heavy')
@@ -237,7 +250,20 @@ const LudoRoomModal = memo(function LudoRoomModal({
   }, [myUserId, triggerBurst, reactBuddy])
 
   const applyServerMatch = useCallback((nextMatch, { skipAnim = false } = {}) => {
+    pendingLoad.current = null
+    if (!nextMatch || nextMatch.match_id !== lastMatchIdRef.current) {
+      runIdRef.current += 1
+      setConfirmEnd(false)
+      setShaking(false)
+      setSlidingKey(null)
+      setHoppingKey(null)
+      setVisualSteps(null)
+      setAnimating(false)
+      setRolling(false)
+      setDiceDisplay(6)
+    }
     if (!nextMatch) {
+      rememberGame(myUserId, roomId, null)
       setMatch(null)
       prevStateRef.current = null
       lastMatchIdRef.current = null
@@ -251,30 +277,37 @@ const LudoRoomModal = memo(function LudoRoomModal({
     const st = nextMatch.state
     const prevSt = prevStateRef.current
     const isNewMatch = lastMatchIdRef.current !== nextMatch.match_id
+    if (nextMatch.server_time) clockSkew.current = nextMatch.server_time - Math.floor(Date.now() / 1000)
     // Ignore stale out-of-order poll responses so UI state never rolls backward.
-    if (!isNewMatch && Number(nextMatch.version || 0) < lastVersionRef.current) return
+    if (!isNewMatch && Number(nextMatch.version || 0) <= lastVersionRef.current) return
     lastVersionRef.current = Number(nextMatch.version || 0)
 
     if (isNewMatch) {
       lastMatchIdRef.current = nextMatch.match_id
       lastMoveSeqRef.current = st?.lastMove?.moveSeq || 0
       lastTurnSeqRef.current = st?.turnSeq || 0
-      botStepVerRef.current = 0
       skipSentForVerRef.current = 0
-      setVisualSteps(null)
-      setAnimating(false)
-      setRolling(false)
     }
 
     if (st?.dice) setDiceDisplay(st.dice)
+    rememberGame(myUserId, roomId, nextMatch)
+    setBotRetry(0)
     setMatch(nextMatch)
     prevStateRef.current = st
 
-    if (skipAnim || isNewMatch || !st) return
+    if (skipAnim || isNewMatch || !st) {
+      const active = st?.players?.[st.currentTurnIndex]
+      if (active && (st.phase === 'playing' || st.phase === 'await_move')) {
+        const action = active.isBot ? 'turn_bot' : st.phase === 'await_move' ? 'await_move' : 'turn_human'
+        reactBuddy(action, { name: active.name })
+      }
+      return
+    }
 
     const move = st.lastMove
     if (move && move.moveSeq > lastMoveSeqRef.current) {
       lastMoveSeqRef.current = move.moveSeq
+      lastTurnSeqRef.current = st.turnSeq
       animateMove(prevSt?.players, nextMatch, move)
     } else if (st.turnSeq > lastTurnSeqRef.current) {
       lastTurnSeqRef.current = st.turnSeq
@@ -296,30 +329,35 @@ const LudoRoomModal = memo(function LudoRoomModal({
       playLudoSound('six', soundOnRef.current)
       reactBuddy('six')
     }
-  }, [animateMove, reactBuddy])
+  }, [animateMove, reactBuddy, roomId, myUserId])
 
   const loadMatch = useCallback(async ({ silent = false } = {}) => {
-    if (!roomId || !open) return
+    if (!roomId || !open || (silent && pendingLoad.current)) return
+    const request = {}
+    pendingLoad.current = request
     if (!silent) setLoading(true)
     try {
       const data = await fetchRoomLudo(roomId)
-      if (!mountedRef.current) return
+      if (!mountedRef.current || request !== pendingLoad.current) return
       setLoadError('')
       applyServerMatch(data?.match || null, { skipAnim: !silent })
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || request !== pendingLoad.current) return
+      if (err?.status === 404) setMissingApi(true)
+      if ([403, 404].includes(err?.status)) applyServerMatch(null)
       if (!silent) {
         const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false
         setLoadError(describeSendFailure(err, { isOffline }).toast)
       }
     } finally {
+      if (request === pendingLoad.current) pendingLoad.current = null
       if (mountedRef.current && !silent) setLoading(false)
     }
   }, [roomId, open, applyServerMatch])
 
   // Initial fetch, live Supabase broadcast listener & smart fallback polling
   useEffect(() => {
-    if (!open || !roomId || practiceMode) return undefined
+    if (!open || !roomId || practiceMode || offlineOnly) return undefined
     loadMatch()
 
     const onUpdate = (ev) => {
@@ -336,6 +374,9 @@ const LudoRoomModal = memo(function LudoRoomModal({
     window.addEventListener('jdlx:ludo-updated', onUpdate)
     window.addEventListener('jdlx:ludo-reaction', onReaction)
 
+    const resume = () => { if (!document.hidden) loadMatch({ silent: true }) }
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('online', resume)
     const poll = setInterval(() => {
       if (document.visibilityState === 'visible') {
         loadMatch({ silent: true })
@@ -345,37 +386,41 @@ const LudoRoomModal = memo(function LudoRoomModal({
     return () => {
       window.removeEventListener('jdlx:ludo-updated', onUpdate)
       window.removeEventListener('jdlx:ludo-reaction', onReaction)
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('online', resume)
+      pendingLoad.current = null
       clearInterval(poll)
     }
-  }, [open, roomId, practiceMode, loadMatch, showFloatingReaction, reactBuddy])
+  }, [open, roomId, practiceMode, offlineOnly, loadMatch, showFloatingReaction, reactBuddy])
 
   // Host / participants smoothly advance bot turns (guarded by optimistic version)
   useEffect(() => {
-    if (!open || practiceMode || !match?.state || rolling || animating) return undefined
+    if (!open || offlineOnly || practiceMode || !match?.state || rolling || animating) return undefined
     const st = match.state
     if (st.phase !== 'playing' && st.phase !== 'await_move') return undefined
     const active = st.players?.[st.currentTurnIndex]
     if (!active?.isBot) return undefined
-    if (botStepVerRef.current === match.version) return undefined
-    botStepVerRef.current = match.version
-
+    let cancelled = false
     const timer = setTimeout(async () => {
       try {
-        const data = await stepRoomLudoBot(roomId, match.version)
-        if (!mountedRef.current) return
-        if (data?.match && !data.stale) {
-          applyServerMatch(data.match)
-        }
+        const data = await stepRoomLudoBot(roomId, match)
+        if (!cancelled && mountedRef.current) applyServerMatch(data.match)
       } catch {
-        botStepVerRef.current = 0
+        if (!cancelled && mountedRef.current) {
+          loadMatch({ silent: true })
+          setBotRetry((n) => n + 1)
+        }
       }
-    }, st.phase === 'playing' ? 750 : 620)
-    return () => clearTimeout(timer)
-  }, [open, practiceMode, match, roomId, rolling, animating, applyServerMatch])
+    }, botRetry ? 1800 : (st.phase === 'playing' ? 750 : 620))
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [open, offlineOnly, practiceMode, match, roomId, rolling, animating, applyServerMatch, loadMatch, botRetry])
 
   // Synced countdown display (server checks real timeout on skip)
   useEffect(() => {
-    if (!open || practiceMode || !match?.state) {
+    if (!open || offlineOnly || practiceMode || !match?.state) {
       setTimerLeft(null)
       return undefined
     }
@@ -387,9 +432,8 @@ const LudoRoomModal = memo(function LudoRoomModal({
       return undefined
     }
 
-    const skew = (match.server_time ? match.server_time : Math.floor(Date.now() / 1000)) - Math.floor(Date.now() / 1000)
     const update = () => {
-      const serverNow = Math.floor(Date.now() / 1000) + skew
+      const serverNow = Math.floor(Date.now() / 1000) + clockSkew.current
       const remain = Math.max(0, limit - (serverNow - Number(st.turnStartedAt || serverNow)))
       setTimerLeft(remain)
       if (remain > 0 && remain <= 5) {
@@ -397,15 +441,17 @@ const LudoRoomModal = memo(function LudoRoomModal({
         if (remain === 5) reactBuddy('timer_low', { sec: 5 })
       } else if (remain === 0 && !rolling && !animating && skipSentForVerRef.current !== match.version) {
         skipSentForVerRef.current = match.version
-        skipRoomLudoTurn(roomId)
-          .then((d) => d?.match && mountedRef.current && applyServerMatch(d.match))
+        skipRoomLudoTurn(roomId, match)
+          .then((d) => {
+            if (d?.match && mountedRef.current && lastMatchIdRef.current === match.match_id) applyServerMatch(d.match)
+          })
           .catch(() => { skipSentForVerRef.current = 0 })
       }
     }
     update()
     const iv = setInterval(update, 1000)
     return () => clearInterval(iv)
-  }, [open, practiceMode, match?.version, match?.state, match?.server_time, roomId, rolling, animating, applyServerMatch, reactBuddy])
+  }, [open, offlineOnly, practiceMode, match, roomId, rolling, animating, applyServerMatch, reactBuddy])
 
   const handleAction = async (fn, fallbackMsg) => {
     if (busy) return
@@ -414,10 +460,13 @@ const LudoRoomModal = memo(function LudoRoomModal({
     try {
       const data = await fn()
       if (!mountedRef.current) return
-      if (data?.match !== undefined) applyServerMatch(data.match)
+      if (match && match.match_id !== lastMatchIdRef.current) return
+      if (data?.ended) applyServerMatch(null)
+      else if (data?.match !== undefined) applyServerMatch(data.match)
     } catch (err) {
       if (!mountedRef.current) return
       const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+      if (err?.status === 409) loadMatch({ silent: true })
       toast.error(err?.message && !/failed to fetch/i.test(err.message) ? err.message : (describeSendFailure(err, { isOffline }).toast || fallbackMsg))
     } finally {
       if (mountedRef.current) setBusy(false)
@@ -438,9 +487,10 @@ const LudoRoomModal = memo(function LudoRoomModal({
       await waitMs(52)
     }
     try {
-      const data = await rollRoomLudoDice(roomId, match.match_id)
+      const data = await rollRoomLudoDice(roomId, match)
       if (!mountedRef.current) return
       setRolling(false)
+      if (match.match_id !== lastMatchIdRef.current) return
       if (data?.dice) setDiceDisplay(data.dice)
       if (data?.match) applyServerMatch(data.match)
       if (data?.outcome === 'await_move' && data?.dice !== 6) {
@@ -450,6 +500,7 @@ const LudoRoomModal = memo(function LudoRoomModal({
       if (!mountedRef.current) return
       setRolling(false)
       const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+      if (err?.status === 409) loadMatch({ silent: true })
       toast.error(err?.message && !/failed to fetch/i.test(err.message) ? err.message : describeSendFailure(err, { isOffline }).toast)
     }
   }
@@ -459,12 +510,13 @@ const LudoRoomModal = memo(function LudoRoomModal({
     unlockLudoAudio()
     setBusy(true)
     try {
-      const data = await moveRoomLudoToken(roomId, match.match_id, tokenIndex)
+      const data = await moveRoomLudoToken(roomId, match, tokenIndex)
       if (!mountedRef.current) return
-      if (data?.match) applyServerMatch(data.match)
+      if (data?.match && lastMatchIdRef.current === match.match_id) applyServerMatch(data.match)
     } catch (err) {
       if (!mountedRef.current) return
       const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+      if (err?.status === 409) loadMatch({ silent: true })
       toast.error(err?.message && !/failed to fetch/i.test(err.message) ? err.message : describeSendFailure(err, { isOffline }).toast)
     } finally {
       if (mountedRef.current) setBusy(false)
@@ -498,8 +550,8 @@ const LudoRoomModal = memo(function LudoRoomModal({
 
   if (practiceMode) {
     return (
-      <div className="fixed inset-0 z-[145] overflow-y-auto bg-[#090b10]">
-        <LudoGame onBack={() => setPracticeMode(false)} />
+      <div ref={practiceRef} role="dialog" aria-modal="true" aria-label="Offline Ludo practice" tabIndex={-1} className="fixed inset-0 z-[145] overflow-y-auto bg-[#090b10]">
+        <LudoGame saveKey={saveKey} onBack={() => setPracticeMode(false)} />
       </div>
     )
   }
@@ -587,7 +639,7 @@ const LudoRoomModal = memo(function LudoRoomModal({
       aria-modal="true"
       aria-labelledby="jdlx-ludo-room-title"
       tabIndex={-1}
-      className="ludo-page fixed inset-0 z-[145] overflow-hidden"
+      className="ludo-page fixed inset-0 z-[145] overflow-y-auto overscroll-contain"
       data-theme={isLight ? 'light' : 'dark'}
       data-screen={st?.phase === 'playing' || st?.phase === 'await_move' || st?.phase === 'finished' ? 'play' : 'lobby'}
     >
@@ -611,13 +663,20 @@ const LudoRoomModal = memo(function LudoRoomModal({
             >
               {soundOn ? <Volume2 size={15} /> : <VolumeX size={15} />}
             </button>
+            {match && savedPractice && (
+              <button type="button" className="ludo-icon-btn" aria-label="Resume Offline Practice"
+                title="Resume Offline Practice" onClick={() => setPracticeMode(true)}>
+                <Bot size={15} />
+              </button>
+            )}
             {match && (isHost || st?.phase === 'finished') && (
               <button
                 type="button"
                 className="ludo-icon-btn"
                 aria-label="Close match"
+                disabled={busy || rolling || animating}
                 title="Close match"
-                onClick={() => handleAction(() => endRoomLudo(roomId), 'Could not close the match')}
+                onClick={() => setConfirmEnd(true)}
               >
                 <Trash2 size={14} />
               </button>
@@ -633,7 +692,31 @@ const LudoRoomModal = memo(function LudoRoomModal({
           </div>
         </header>
 
-        {loading && !match ? (
+        {confirmEnd && match && (
+          <div ref={endDialogRef} tabIndex={-1} className="ludo-overlay" role="alertdialog" aria-modal="true" aria-labelledby="ludo-end-title">
+            <div className="ludo-modal">
+              <h2 id="ludo-end-title">End this match for everyone?</h2>
+              <p>Minimize to return to chat and resume later.</p>
+              <button type="button" className="ludo-primary-btn" onClick={() => setConfirmEnd(false)}>Keep playing</button>
+              <button type="button" className="ludo-secondary-btn" disabled={busy}
+                onClick={() => handleAction(() => endRoomLudo(roomId, match), 'Could not close the match')}>
+                End match
+              </button>
+            </div>
+          </div>
+        )}
+
+        {offlineOnly ? (
+          <main className="ludo-lobby">
+            <div className="ludo-hero">
+              <h2>Offline practice</h2>
+              <p>Online matches are unavailable right now. You can still play on this device.</p>
+            </div>
+            <button type="button" className="ludo-primary-btn" onClick={() => setPracticeMode(true)}>
+              {savedPractice ? 'Resume Offline Practice' : 'Offline Practice Mode'}
+            </button>
+          </main>
+        ) : loading && !match ? (
           <div className="flex flex-1 items-center justify-center gap-2 text-xs opacity-70">
             <Loader2 className="h-4 w-4 animate-spin" /> Loading Ludo room…
           </div>
@@ -696,7 +779,7 @@ const LudoRoomModal = memo(function LudoRoomModal({
 
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || Boolean(loadError)}
               className="ludo-primary-btn"
               onClick={() => handleAction(() => createRoomLudo(roomId, { rules: draftRules }), 'Could not create lobby')}
             >
@@ -706,7 +789,7 @@ const LudoRoomModal = memo(function LudoRoomModal({
 
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || Boolean(loadError)}
               className="ludo-secondary-btn"
               onClick={() => handleAction(() => createRoomLudo(roomId, { withBot: true, rules: draftRules }), 'Could not start bot game')}
             >
@@ -719,7 +802,7 @@ const LudoRoomModal = memo(function LudoRoomModal({
               className="ludo-secondary-btn"
               onClick={() => setPracticeMode(true)}
             >
-              Offline Practice Mode
+              {savedPractice ? 'Resume Offline Practice' : 'Offline Practice Mode'}
             </button>
           </main>
         ) : st?.phase === 'lobby' ? (
@@ -750,22 +833,24 @@ const LudoRoomModal = memo(function LudoRoomModal({
               })}
             </div>
 
-            {isHost && players.length < maxPlayers && (
+            {isHost && (players.length < maxPlayers || players.some((p) => p.isBot)) && (
               <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  type="button"
-                  disabled={busy}
-                  className="ludo-secondary-btn"
-                  onClick={() => handleAction(() => updateRoomLudoBot(roomId, 'add'), 'Could not add bot')}
-                >
-                  <Plus size={14} style={{ display: 'inline', marginRight: 4 }} /> Add Bot
-                </button>
+                {players.length < maxPlayers && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="ludo-secondary-btn"
+                    onClick={() => handleAction(() => updateRoomLudoBot(roomId, match, 'add'), 'Could not add bot')}
+                  >
+                    <Plus size={14} style={{ display: 'inline', marginRight: 4 }} /> Add Bot
+                  </button>
+                )}
                 {players.some((p) => p.isBot) && (
                   <button
                     type="button"
                     disabled={busy}
                     className="ludo-secondary-btn"
-                    onClick={() => handleAction(() => updateRoomLudoBot(roomId, 'remove'), 'Could not remove bot')}
+                    onClick={() => handleAction(() => updateRoomLudoBot(roomId, match, 'remove'), 'Could not remove bot')}
                   >
                     Remove Bot
                   </button>
@@ -773,12 +858,12 @@ const LudoRoomModal = memo(function LudoRoomModal({
               </div>
             )}
 
-            {!isJoined && (
+            {!isJoined && players.length < maxPlayers && (
               <button
                 type="button"
                 disabled={busy}
                 className="ludo-primary-btn"
-                onClick={() => handleAction(() => joinRoomLudo(roomId), 'Could not join match')}
+                onClick={() => handleAction(() => joinRoomLudo(roomId, match), 'Could not join match')}
               >
                 Join Match
               </button>
@@ -789,7 +874,7 @@ const LudoRoomModal = memo(function LudoRoomModal({
                 type="button"
                 disabled={busy || players.length < 2}
                 className="ludo-primary-btn"
-                onClick={() => handleAction(() => startRoomLudo(roomId, draftRules), 'Could not start match')}
+                onClick={() => handleAction(() => startRoomLudo(roomId, match), 'Could not start match')}
               >
                 <Play size={16} fill="currentColor" />
                 <span>{players.length < 2 ? 'Need 1 more player or bot' : 'Start Game'}</span>
@@ -850,7 +935,9 @@ const LudoRoomModal = memo(function LudoRoomModal({
                       </span>
                     )}
                   </div>
-                  <p key={`rm-${buddy.tick}`} className="ludo-status-text">{buddy.text || st.lastEvent?.text}</p>
+                  <p key={`rm-${buddy.tick}`} className="ludo-status-text">
+                    {!isMyTurn ? st.lastEvent?.text : st.phase === 'await_move' ? 'Tap a glowing token to move.' : buddy.text || st.lastEvent?.text}
+                  </p>
                 </div>
 
                 <LudoDice
@@ -921,6 +1008,7 @@ const LudoRoomModal = memo(function LudoRoomModal({
                   () => createRoomLudo(roomId, {
                     withBot: players.length === 2 && players.some((p) => p.isBot),
                     rules: st.rules,
+                    previous: match,
                   }),
                   'Could not start rematch'
                 )}

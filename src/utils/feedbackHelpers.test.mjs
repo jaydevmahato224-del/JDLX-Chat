@@ -9,6 +9,7 @@ import {
   FEEDBACK_TOPICS,
   appendQuickChipText,
   buildFeedbackTicketPayload,
+  confirmedFeedbackTicket,
   createFeedbackBurst,
   formatFeedbackError,
   pickDefaultTopicForMood,
@@ -16,6 +17,15 @@ import {
   stepFeedbackParticles,
   validateFeedbackDraft,
 } from './feedbackHelpers.js'
+
+test('feedback requires a confirmed ticket before clearing the note or opening Support', () => {
+  const data = { id: 42, ticket_number: 'T-42' }
+  assert.equal(confirmedFeedbackTicket({ success: true, data }), data)
+  for (const reply of [null, {}, { success: false, data }, { success: true, data: { id: 42 } },
+    { success: true, data: { ...data, id: 0 } }, { success: true, data: { ...data, ticket_number: ' ' } }]) {
+    assert.throws(() => confirmedFeedbackTicket(reply), error => /Check Help & Support/.test(formatFeedbackError(error)))
+  }
+})
 
 const VALID_BACKEND_CATEGORIES = new Set([
   'account', 'security', 'harassment', 'messaging', 'calls', 'bug', 'other',

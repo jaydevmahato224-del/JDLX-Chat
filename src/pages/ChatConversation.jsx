@@ -2,6 +2,8 @@ import { ChartNoAxesColumn } from 'lucide-react'
 import { GroupBar, GroupTools, MemberOptions, GroupPersonSearch } from '../components/GroupTools'
 import { DirectPollBar, DirectPollSection } from '../components/DirectPoll'
 import LudoLiveBar from '../components/LudoLiveBar'
+import LudoResumeButton from '../components/LudoResumeButton'
+import GifPickerPanel from '../components/GifPickerPanel'
 import PollSheet from '../components/PollSheet'
 import PageLoader, { CircularSpinner } from '../components/CircularLoader'
 import { ViewOnceIcon, ViewOnceViewer, VideoSendPreviewSheet } from '../components/ViewOnce'
@@ -630,6 +632,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     identityHasBackup,
     identityNeedsPassphrase,
     featureFlags,
+    featureFlagStatus,
     myMood,
     friendMoods,
     reconnectSuggestions,
@@ -903,7 +906,11 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const [showMemoriesModal, setShowMemoriesModal] = useState(false)
   const [showGhostModal, setShowGhostModal] = useState(false)
   const [showFeedbackModal, setShowFeedbackModal] = useState(false)
+  const feedbackSendingRef = useRef(false)
   const [showLudoModal, setShowLudoModal] = useState(false)
+  // A successful flags response from a pre-Ludo backend has no room API.
+  const onlineLudoAvailable = featureFlagStatus !== 'ready' || typeof featureFlags.chat_ludo === 'boolean'
+  const resumeLudoRoom = useRef(null)
   const [showStatusComposer, setShowStatusComposer] = useState(false)
   const [showViewedStatuses, setShowViewedStatuses] = useState(false)
   const {
@@ -3563,7 +3570,11 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   useEffect(() => {
     const prev = prevTabFilterRef.current
     prevTabFilterRef.current = conversationTabFilter
-    if (prev === 'hidden' && conversationTabFilter === 'all') {
+    if (conversationTabFilter !== 'all') {
+      setListReturnPulse(false)
+      return undefined
+    }
+    if (prev === 'hidden') {
       setListReturnPulse(true)
       const t = setTimeout(() => setListReturnPulse(false), 260)
       return () => clearTimeout(t)
@@ -3574,9 +3585,10 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   // Auto-close Hidden Space whenever the app goes to background or locks
   useEffect(() => {
     const closeIfHidden = () => {
-      if (document.visibilityState === 'hidden' && conversationTabFilterRef.current === 'hidden') {
+      if (document.visibilityState === 'hidden') {
         clearAllHoldTimers()
-        setConversationTabFilter('all')
+        suppressAllClickRef.current = false
+        if (conversationTabFilterRef.current === 'hidden') setConversationTabFilter('all')
       }
     }
     document.addEventListener('visibilitychange', closeIfHidden)
@@ -3584,9 +3596,10 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   }, [clearAllHoldTimers])
 
   useEffect(() => {
-    if (appLockEnabled && !appLockUnlocked && conversationTabFilter === 'hidden') {
+    if (appLockEnabled && !appLockUnlocked) {
       clearAllHoldTimers()
-      setConversationTabFilter('all')
+      suppressAllClickRef.current = false
+      if (conversationTabFilter === 'hidden') setConversationTabFilter('all')
     }
   }, [appLockEnabled, appLockUnlocked, conversationTabFilter, clearAllHoldTimers])
 
@@ -3660,9 +3673,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   const handleAllPillPointerDown = useCallback((e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    suppressAllClickRef.current = false
     if (conversationTabFilterRef.current === 'hidden' || hiddenConversations.length === 0) return
     clearAllHoldTimers()
-    suppressAllClickRef.current = false
     allHoldStartRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId }
     // Quiet 140ms deadzone so normal taps never show any visual hint or flicker.
     allHoldDelayTimerRef.current = setTimeout(() => {
@@ -3786,7 +3799,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   useEffect(() => {
     setShowPollSheet(false)
-    setShowLudoModal(false)
+    setShowLudoModal(Boolean(resumeLudoRoom.current && activeRoomId && sameId(resumeLudoRoom.current, activeRoomId)))
+    resumeLudoRoom.current = null
     setViewOnceMsg(null)
     setVideoSendModal(null)
   }, [activeRoomId])
@@ -4512,6 +4526,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     })
   }, [isActiveChatLocked])
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
+  const [pickerTab, setPickerTab] = useState('emoji')
   const [incomingShare, setIncomingShare] = useState(null)
   const [pendingShareDispatch, setPendingShareDispatch] = useState(null)
   const [showMobileListMenu, setShowMobileListMenu] = useState(false)
@@ -5373,7 +5388,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     blocked: Boolean(
       socialOpen || activeCall || callHistoryOpen || showProfileDrawer || appLockPinModalMode || showNotificationsDrawer
       || showAddFriendModal || showBroadcastComposer || showCreateGroupModal || showStatusComposer
-      || statusViewerState || showCapsuleModal || showMemoriesModal || showGhostModal || showFeedbackModal
+      || statusViewerState || showCapsuleModal || showMemoriesModal || showGhostModal || showFeedbackModal || showLudoModal
       || showNotificationSettings || showManageStorageModal || showPwaInstallModal || confirmDialog
       || showMobileListMenu || showFriendsMenu || friendQuickActionsTarget || imageSendModal || forwardMessage
       || selectedPreviewImage || showContactInfoModal || showReportModal || privacyShieldTarget
@@ -6659,7 +6674,10 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
     if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
     if (s.showGhostModal) { setShowGhostModal(false); return true }
-    if (s.showFeedbackModal) { setShowFeedbackModal(false); return true }
+    if (s.showFeedbackModal) {
+      if (!feedbackSendingRef.current) setShowFeedbackModal(false)
+      return true
+    }
     if (s.showLudoModal) { setShowLudoModal(false); return true }
     if (s.showMoodModal) { s.dismissMood(); return true }
     if (s.confirmDialog) { cancelConfirmDialog(); return true }
@@ -12596,6 +12614,21 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     </div>
                   </div>
                 )}
+                {onlineLudoAvailable && !showLudoModal && conversationTabFilter === 'all' && !conversationFilter.trim()
+                  && (!activeRoomId || (!isWideViewport && mobileView !== 'chat')) && (
+                  <LudoResumeButton
+                    key={chatUser?.id}
+                    userId={chatUser?.id}
+                    conversations={visibleConversations}
+                    lockedRoomIds={lockedRoomIds}
+                    light={isLight}
+                    onResume={(room) => {
+                      if (sameId(activeRoomId, room.id)) setShowLudoModal(true)
+                      else resumeLudoRoom.current = room.id
+                      handleSelectConversation(room)
+                    }}
+                  />
+                )}
                 {filteredConversations.map((conv) => {
                   if (conv.room_type === 'team_updates') {
                     const isTeamSelected = Boolean(teamUpdatesOpen && !activeRoomId)
@@ -13716,8 +13749,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               {!groupDetails && !isSearchingChat && activeConversation?.room_type === 'direct' && (
                 <DirectPollBar roomId={activeRoomId} onPoll={() => openDirectPollSheet('view')} light={isLight} />
               )}
-              {!isSearchingChat && activeRoomId && !isTeamSystemIdentity(activeConversation) && (
+              {onlineLudoAvailable && !isSearchingChat && activeRoomId && !isActiveChatLocked && !isBlockedConversation && !isTeamSystemIdentity(activeConversation) && (
                 <LudoLiveBar
+                  key={`ludo-bar:${chatUser?.id}:${activeRoomId}`}
                   roomId={activeRoomId}
                   myUserId={chatUser?.id}
                   onOpen={() => {
@@ -14239,66 +14273,126 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     )}
                   </button>
                 )}
-                {/* ── EMOJI PICKER DRAWER / POPOVER ── */}
+                {/* ── EMOJI & GIF PICKER DRAWER / POPOVER ── */}
                 {emojiPickerPresence.mounted && (
                   <>
                     <div
                       className={`fixed inset-0 z-30 ${emojiPickerPresence.isClosing ? 'pointer-events-none' : ''}`}
                       onClick={() => setShowEmojiPicker(false)}
                     />
-                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[360px] max-h-[min(440px,55dvh)] overflow-y-auto custom-scrollbar mb-3 p-3 rounded-3xl border shadow-2xl z-40 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(emojiPickerPresence.isClosing)} ${
+                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[360px] max-h-[min(460px,62dvh)] overflow-y-auto custom-scrollbar mb-3 p-3 rounded-3xl border shadow-2xl z-40 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(emojiPickerPresence.isClosing)} ${
                       isLight
                         ? 'bg-white/95 border-slate-200 shadow-slate-300/70'
                         : 'bg-[#18181b]/95 border-white/10 shadow-black/80'
                     }`}>
-                      {/* Emoji Header with Category Tabs */}
-                      <div className={`flex items-center justify-between pb-2 mb-2 border-b gap-1.5 overflow-x-auto custom-scrollbar touch-scroll ${
+                      {/* Top Mode Toggle: Emoji | GIF */}
+                      <div className={`flex items-center justify-between gap-2 pb-2 mb-2 border-b ${
                         isLight ? 'border-slate-200/80' : 'border-white/10'
                       }`}>
-                        <div className="flex items-center gap-1">
-                          {QUICK_EMOJI_CATEGORIES.map((cat, idx) => (
-                            <button
-                              key={cat.name}
-                              type="button"
-                              aria-pressed={activeEmojiCategory === idx}
-                              onClick={() => setActiveEmojiCategory(idx)}
-                              className={`min-h-[30px] px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1 select-none shrink-0 ${
-                                activeEmojiCategory === idx
-                                  ? 'bg-[#facc15] text-[#09090b] shadow-xs'
-                                  : isLight
-                                    ? 'text-slate-600 hover:bg-slate-100'
-                                    : 'text-zinc-400 hover:bg-white/5'
-                              }`}
-                            >
-                              <span>{cat.icon}</span>
-                              <span className="hidden sm:inline">{cat.name}</span>
-                            </button>
-                          ))}
+                        <div className={`inline-flex items-center gap-1 rounded-xl p-0.5 ${
+                          isLight ? 'bg-slate-100' : 'bg-white/[0.06]'
+                        }`}>
+                          <button
+                            type="button"
+                            aria-pressed={pickerTab === 'emoji'}
+                            onClick={() => setPickerTab('emoji')}
+                            className={`px-3 py-1 rounded-lg text-xs font-black transition cursor-pointer ${
+                              pickerTab === 'emoji'
+                                ? 'bg-[#facc15] text-[#09090b] shadow-xs'
+                                : isLight
+                                  ? 'text-slate-600 hover:text-slate-900'
+                                  : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            Emoji
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={pickerTab === 'gif'}
+                            onClick={() => setPickerTab('gif')}
+                            className={`px-3 py-1 rounded-lg text-xs font-black tracking-wide transition cursor-pointer ${
+                              pickerTab === 'gif'
+                                ? 'bg-[#facc15] text-[#09090b] shadow-xs'
+                                : isLight
+                                  ? 'text-slate-600 hover:text-slate-900'
+                                  : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            GIF
+                          </button>
                         </div>
                         <button
                           type="button"
                           onClick={() => setShowEmojiPicker(false)}
                           className={`ui-icon-btn h-7 w-7 shrink-0 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}
                           title="Close"
-                          aria-label="Close emoji picker"
+                          aria-label="Close emoji and GIF picker"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
                       </div>
 
-                      {/* Active Category Emoji Grid */}
-                      <div className="grid grid-cols-8 gap-1 max-h-48 overflow-y-auto pr-0.5 select-none custom-scrollbar">
-                        {QUICK_EMOJI_CATEGORIES[activeEmojiCategory]?.emojis.map((em, idx) => (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => handleInsertEmoji(em)}
-                            className="h-9 w-full flex items-center justify-center text-lg rounded-xl hover:bg-amber-500/15 hover:scale-115 active:scale-90 transition-all cursor-pointer"
-                          >
-                            {em}
-                          </button>
-                        ))}
-                      </div>
+                      {pickerTab === 'gif' ? (
+                        <GifPickerPanel
+                          chatToken={chatToken}
+                          userId={chatUser?.id}
+                          isLight={isLight}
+                          disabled={uploadingImage || isRecording || Boolean(voiceReview) || isComposerSendDisabled || Boolean(editingId)}
+                          onSendGifFile={async (gifFile) => {
+                            if (!activeRoomId) {
+                              toast.error('Please select a conversation first')
+                              return
+                            }
+                            const ok = uploadChatMedia(gifFile, 'image', '', activeRoomId)
+                            if (ok) {
+                              triggerHaptic('light')
+                              setShowEmojiPicker(false)
+                            }
+                          }}
+                          onPickDeviceGif={(gifFile) => {
+                            setShowEmojiPicker(false)
+                            openImageSendPreview([gifFile])
+                          }}
+                        />
+                      ) : (
+                        <>
+                          {/* Emoji Category Tabs */}
+                          <div className="flex items-center gap-1 pb-2 mb-2 overflow-x-auto custom-scrollbar touch-scroll">
+                            {QUICK_EMOJI_CATEGORIES.map((cat, idx) => (
+                              <button
+                                key={cat.name}
+                                type="button"
+                                aria-pressed={activeEmojiCategory === idx}
+                                onClick={() => setActiveEmojiCategory(idx)}
+                                className={`min-h-[30px] px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1 select-none shrink-0 ${
+                                  activeEmojiCategory === idx
+                                    ? 'bg-[#facc15] text-[#09090b] shadow-xs'
+                                    : isLight
+                                      ? 'text-slate-600 hover:bg-slate-100'
+                                      : 'text-zinc-400 hover:bg-white/5'
+                                }`}
+                              >
+                                <span>{cat.icon}</span>
+                                <span className="hidden sm:inline">{cat.name}</span>
+                              </button>
+                            ))}
+                          </div>
+
+                          {/* Active Category Emoji Grid */}
+                          <div className="grid grid-cols-8 gap-1 max-h-48 overflow-y-auto pr-0.5 select-none custom-scrollbar">
+                            {QUICK_EMOJI_CATEGORIES[activeEmojiCategory]?.emojis.map((em, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => handleInsertEmoji(em)}
+                                className="h-9 w-full flex items-center justify-center text-lg rounded-xl hover:bg-amber-500/15 hover:scale-115 active:scale-90 transition-all cursor-pointer"
+                              >
+                                {em}
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      )}
                     </div>
                   </>
                 )}
@@ -14622,14 +14716,19 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                       <button
                         type="button"
                         onClick={() => {
-                          setShowEmojiPicker((prev) => !prev)
-                          setShowAttachmentTray(false)
+                          if (showEmojiPicker && pickerTab === 'emoji') {
+                            setShowEmojiPicker(false)
+                          } else {
+                            setPickerTab('emoji')
+                            setShowEmojiPicker(true)
+                            setShowAttachmentTray(false)
+                          }
                         }}
-                        aria-expanded={showEmojiPicker}
+                        aria-expanded={showEmojiPicker && pickerTab === 'emoji'}
                         aria-label="Choose emoji"
                         title="Choose emoji"
                         className={`mb-0.5 flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center self-end rounded-full transition-colors active:scale-95 ${
-                          showEmojiPicker
+                          showEmojiPicker && pickerTab === 'emoji'
                             ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
                             : isLight
                               ? 'text-slate-500 hover:bg-slate-200/70 hover:text-amber-600'
@@ -14728,6 +14827,37 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                           aria-label="Clear message text"
                         >
                           <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+
+                      {/* GIF Button Inside Input Pill */}
+                      {!editingId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            if (showEmojiPicker && pickerTab === 'gif') {
+                              setShowEmojiPicker(false)
+                            } else {
+                              if (isKeyboardOpen) textareaRef.current?.blur()
+                              setPickerTab('gif')
+                              setShowEmojiPicker(true)
+                              setShowAttachmentTray(false)
+                            }
+                          }}
+                          disabled={uploadingImage || isRecording || Boolean(voiceReview) || isComposerSendDisabled}
+                          aria-expanded={showEmojiPicker && pickerTab === 'gif'}
+                          aria-label="Send animated GIF"
+                          title="Send animated GIF"
+                          className={`mb-1.5 mr-0.5 flex h-7 shrink-0 cursor-pointer items-center justify-center self-end rounded-lg border px-1.5 text-[10px] font-black tracking-wide transition-colors active:scale-95 disabled:opacity-40 ${
+                            showEmojiPicker && pickerTab === 'gif'
+                              ? 'border-amber-400/50 bg-amber-400/20 text-amber-500 dark:text-amber-300'
+                              : isLight
+                                ? 'border-slate-300/90 text-slate-500 hover:border-amber-500/50 hover:bg-amber-50 hover:text-amber-700'
+                                : 'border-white/15 text-zinc-400 hover:border-amber-400/40 hover:bg-white/5 hover:text-amber-300'
+                          }`}
+                        >
+                          GIF
                         </button>
                       )}
 
@@ -20978,6 +21108,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       />
       <DeferredChatDialog
         load={loadFeedbackModal}
+        sendingRef={feedbackSendingRef}
         label="Feedback"
         open={showFeedbackModal}
         onClose={() => setShowFeedbackModal(false)}
@@ -20988,11 +21119,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         isLight={isLight}
       />
       <DeferredChatDialog
+        key={`ludo:${chatUser?.id}:${activeRoomId}:${showLudoModal}`}
         load={loadLudoRoomModal}
         label="Ludo"
-        open={showLudoModal && Boolean(activeRoomId)}
+        onlineAvailable={onlineLudoAvailable}
+        open={showLudoModal && Boolean(activeRoomId) && !isActiveChatLocked && !isBlockedConversation}
         roomId={activeRoomId}
-        roomType={groupDetails ? 'group' : 'direct'}
+        roomType={groupDetails || activeConversation?.room_type === 'group' ? 'group' : 'direct'}
         peerName={activeConversation ? getContactDisplayName(activeConversation) : 'Friend'}
         myUserId={chatUser?.id}
         isLight={isLight}

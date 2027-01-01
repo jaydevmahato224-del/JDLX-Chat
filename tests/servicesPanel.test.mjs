@@ -30,9 +30,10 @@ test('backend registers the services-status route behind admin auth', () => {
 
 test('Admin Panel has a role-gated Services section with live refresh', () => {
   const panel = read('admin-panel/src/AdminPanel.jsx')
-  assert.match(panel, /\{ id: 'services', label: 'Services', icon: Globe \}/)
-  assert.match(panel, /sectionId === 'services'/)
-  assert.match(panel, /SETTINGS_ROLES\.has\(role\)/)
+  const nav = read('admin-panel/src/navConfig.js')
+  assert.match(nav, /\{ id: 'services', label: 'Services', icon: Globe[, ]/)
+  assert.match(nav, /sectionId === 'services'\) return SETTINGS_ROLES\.has\(role\)/)
+  assert.match(panel, /canUseSection\('services', adminRole\)/)
   assert.match(panel, /getServicesStatus/)
   assert.match(panel, /activeSection === 'services'/)
   assert.match(panel, /setInterval\(loadServices, 60000\)/)

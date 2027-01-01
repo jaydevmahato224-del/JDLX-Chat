@@ -1,5 +1,6 @@
 """Server-authoritative on-chat Ludo multiplayer tests (direct & group rooms)."""
 
+import json
 import uuid
 
 import pytest
@@ -98,6 +99,13 @@ def test_direct_room_ludo_lifecycle_and_turn_enforcement(client, db, monkeypatch
     assert rr.get_json()["data"]["dice"] == 4
     assert rr.get_json()["data"]["outcome"] == "await_move"
 
+    # A reopened client must see the original pending roll, not roll a second die.
+    restored = client.get(f"/api/chat/rooms/{room}/ludo", headers=_headers(a)).get_json()["data"]["match"]
+    assert restored["state"] == rr.get_json()["data"]["match"]["state"]
+    assert restored["state"]["movableTokenIndices"] == [0]
+    snapshot = {"match_id": restored["match_id"], "expected_version": restored["version"]}
+    assert client.post(f"/api/chat/rooms/{room}/ludo/roll", headers=_headers(a), json=snapshot).status_code == 409
+
     # Diya cannot move Aarav's token
     assert client.post(
         f"/api/chat/rooms/{room}/ludo/move", headers=_headers(b), json={"token_index": 0}
@@ -105,9 +113,11 @@ def test_direct_room_ludo_lifecycle_and_turn_enforcement(client, db, monkeypatch
 
     # Aarav moves token 0 -> advances to step 4, turn passes to Diya
     rm = client.post(
-        f"/api/chat/rooms/{room}/ludo/move", headers=_headers(a), json={"token_index": 0}
+        f"/api/chat/rooms/{room}/ludo/move", headers=_headers(a), json={**snapshot, "token_index": 0}
     )
     assert rm.status_code == 200
+    replay = client.post(f"/api/chat/rooms/{room}/ludo/move", headers=_headers(a), json={**snapshot, "token_index": 0})
+    assert replay.status_code == 409
     data = rm.get_json()["data"]
     assert data["move"]["fromStep"] == 0
     assert data["move"]["toStep"] == 4
@@ -224,3 +234,38 @@ def test_direct_room_strictly_1v1_and_group_room_supports_6_players_hex6(client,
     rm = client.post(f"/api/chat/rooms/{groom}/ludo/move", headers=_headers(users[0]), json={"token_index": 0})
     assert rm.status_code == 200
     assert rm.get_json()["data"]["move"]["toStep"] == 3
+
+
+def test_late_commands_cannot_change_a_new_match_or_expired_turn(client, db):
+    a, b = _user(db, "One"), _user(db, "Two")
+    room = _direct_room(db, a, b)
+    url = f"/api/chat/rooms/{room}/ludo"
+    headers = _headers(a)
+
+    def post(action, **payload):
+        return client.post(f"{url}/{action}", headers=headers, json=payload)
+
+    first = post('create', match_id=None).get_json()['data']['match']
+    assert post('create', match_id=None).status_code == 409
+    assert post('end', match_id=first['match_id']).status_code == 200
+    second = post('create', match_id=None, rules={"turnTimerSec": 15}).get_json()['data']['match']
+    assert first['version'] == second['version']
+    for action in ('create', 'bot', 'join', 'start', 'end', 'skip', 'bot-step'):
+        assert post(action, match_id=first['match_id']).status_code == 409
+    assert post('start', match_id=second['match_id']).status_code == 200
+    assert post('roll', expected_version=1).status_code == 409
+
+    # A delayed timer tick must not overwrite a move already saved by a peer.
+    row = db.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room,)).fetchone()
+    state = json.loads(row['state_json'])
+    assert state['rules']['turnTimerSec'] == 15
+    state['turnStartedAt'] = 1
+    db.execute("UPDATE official_chat_ludo_matches SET state_json = ?, version = 3 WHERE room_id = ?",
+               (json.dumps(state), room))
+    db.commit()
+    fresh, _, changed = chat_routes._ludo_maybe_auto_skip(db.cursor(), row, state, 50)
+    assert not changed and fresh['version'] == 3
+    db.rollback()
+    assert post('roll', expected_version=3).status_code == 409
+    after = client.get(url, headers=headers).get_json()['data']['match']
+    assert after['version'] == 4 and after['state']['currentTurnIndex'] == 1

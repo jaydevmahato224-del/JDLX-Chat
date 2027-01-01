@@ -25,8 +25,8 @@ export const LUDO_BUDDY_LINES = Object.freeze({
     'Pick a token to move forward!',
   ]),
   six: Object.freeze([
-    'Nice! You rolled a 6 — roll again!',
-    'Awesome! A 6 gives you a bonus roll!',
+    'Nice six! Move a token first.',
+    'Pick a glowing token for your six!',
   ]),
   unlock: Object.freeze([
     'Your token is out! Let the race begin!',

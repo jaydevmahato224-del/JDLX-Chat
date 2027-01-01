@@ -247,7 +247,17 @@ export function buildFeedbackTicketPayload({
   }
 }
 
+export function confirmedFeedbackTicket(response) {
+  const ticket = response?.data
+  if (response?.success !== true || !Number.isSafeInteger(ticket?.id) || ticket.id < 1
+    || typeof ticket.ticket_number !== 'string' || !ticket.ticket_number.trim()) {
+    throw Object.assign(new Error('Missing support ticket confirmation'), { unconfirmed: true })
+  }
+  return ticket
+}
+
 export function formatFeedbackError(err, { status = 0, isOffline = false, isTimeout = false } = {}) {
+  if (err?.unconfirmed) return 'Could not confirm delivery. Check Help & Support before sending again.'
   const code = Number(status || err?.httpStatus || err?.status || 0)
   if (code === 429) {
     return 'You’ve sent a few feedback notes already. Please try again in a little while.'

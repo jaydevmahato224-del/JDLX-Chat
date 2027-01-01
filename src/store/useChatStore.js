@@ -3470,19 +3470,12 @@ export const useChatStore = create((set, get) => ({
       }
       const saved = json.data?.user || json.data
       const currentUser = get().chatUser
-      console.log('[DOB Debug] Full response:', { 
-        success: json.success, 
-        savedUser: saved, 
-        savedDob: saved?.date_of_birth,
-        sentDob: date_of_birth 
-      })
       if (epoch !== getChatSessionEpoch() || !sameId(currentUser?.id, userId) || !sameId(saved?.id, userId)) {
         return { success: false, error: 'Session changed' }
       }
       if (date_of_birth !== undefined) {
         const sentDob = String(date_of_birth || '').trim()
         const savedDob = String(saved.date_of_birth || '').trim()
-        console.warn('[DOB Save Check] Sent:', sentDob, 'Received:', savedDob, 'Match:', savedDob === sentDob, 'Types:', typeof saved.date_of_birth, typeof date_of_birth)
         if (!sentDob || savedDob !== sentDob) {
           return { success: false, error: 'Could not confirm your birthday was saved. Please try again.' }
         }

@@ -229,6 +229,8 @@
 
 /* Lobby Card */
 .ludo-lobby {
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
   max-width: 500px;
   width: 100%;
   margin: 4px auto 0;
@@ -325,10 +327,12 @@
 
 .ludo-seat-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
 }
 
 .ludo-seat-row {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -999,6 +1003,8 @@
 }
 
 .ludo-modal {
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
   width: min(100%, 380px);
   border-radius: 24px;
   padding: 20px;
@@ -1091,6 +1097,38 @@
   .ludo-board-wrap {
     width: min(calc(100vw - 16px), calc(100dvh - 252px));
   }
+}
+
+/* Give the board its actual remaining square instead of guessing header height. */
+@supports (width: 1cqh) {
+  .ludo-board-slot { container-type: size; }
+  .ludo-shell .ludo-board-wrap,
+  .ludo-shell[data-embed="chat"] .ludo-board-wrap {
+    width: min(100cqw, 100cqh, 520px);
+  }
+}
+
+@media (orientation: landscape) and (max-height: 530px) and (min-width: 520px) {
+  .ludo-page[data-screen="play"] .ludo-shell { max-width: 940px; }
+  .ludo-play-stage {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(250px, 43%);
+    grid-template-rows: 1fr 1fr auto;
+  }
+  .ludo-board-slot {
+    grid-column: 1;
+    grid-row: 1 / -1;
+    height: 100%;
+  }
+  .ludo-play-stage > .ludo-players-band,
+  .ludo-play-stage > .ludo-dock { grid-column: 2; min-width: 0; }
+  .ludo-play-stage .ludo-reaction-label { display: none; }
+}
+
+@media (max-width: 380px) {
+  .ludo-topbar .ludo-brand-badge { display: none; }
+  .ludo-top-actions { gap: 3px; }
+  .ludo-lobby { padding: 12px; }
 }
 
 /* Keyframes */

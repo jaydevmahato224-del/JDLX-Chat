@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowLeft,
@@ -113,13 +113,15 @@ export default function DbBrowserSection({
   onExecuteSql,
   onNotify,
 }) {
+  const tableRequest = useRef(0)
+  useEffect(() => () => { tableRequest.current += 1 }, [])
   const [tableLoading, setTableLoading] = useState(false)
-  const [searchInput, setSearchInput] = useState('')
-  const [appliedSearch, setAppliedSearch] = useState('')
-  const [searchCol, setSearchCol] = useState('')
-  const [sortCol, setSortCol] = useState('rowid')
-  const [sortDir, setSortDir] = useState('desc')
-  const [pageSize, setPageSize] = useState(50)
+  const [searchInput, setSearchInput] = useState(dbRowsData?.q ?? '')
+  const [appliedSearch, setAppliedSearch] = useState(dbRowsData?.q ?? '')
+  const [searchCol, setSearchCol] = useState(dbRowsData?.search_col ?? '')
+  const [sortCol, setSortCol] = useState(dbRowsData?.sort_col ?? 'rowid')
+  const [sortDir, setSortDir] = useState(dbRowsData?.sort_dir ?? 'desc')
+  const [pageSize, setPageSize] = useState(dbRowsData?.limit ?? 50)
 
   const [inspectRow, setInspectRow] = useState(null)
   const [copiedKey, setCopiedKey] = useState('')
@@ -168,6 +170,8 @@ export default function DbBrowserSection({
     const nextSortCol = opts.sortCol ?? sortCol
     const nextSortDir = opts.sortDir ?? sortDir
 
+    const request = ++tableRequest.current
+    if (tableName !== dbRowsData?.table) setDbRowsData(null)
     setDbSelectedTable(tableName)
     setDbOffset(offset)
     setTableLoading(true)
@@ -180,17 +184,27 @@ export default function DbBrowserSection({
         sortCol: nextSortCol,
         sortDir: nextSortDir,
       })
-      if (result.success) {
-        setDbRowsData(result.data)
-      } else {
-        onNotify?.('error', result.error || 'Failed to load table rows')
+      if (request !== tableRequest.current) return
+      if (!result.success || result.data?.table !== tableName) {
+        throw new Error(result.error || 'Failed to load table rows')
       }
+      setDbRowsData(result.data)
     } catch (err) {
+      if (request !== tableRequest.current) return
+      if (dbRowsData?.table === tableName) {
+        setDbOffset(dbRowsData.offset)
+        setPageSize(dbRowsData.limit)
+        setSearchInput(dbRowsData.q)
+        setAppliedSearch(dbRowsData.q)
+        setSearchCol(dbRowsData.search_col)
+        setSortCol(dbRowsData.sort_col)
+        setSortDir(dbRowsData.sort_dir)
+      }
       onNotify?.('error', err?.message || 'Failed to load table rows')
     } finally {
-      setTableLoading(false)
+      if (request === tableRequest.current) setTableLoading(false)
     }
-  }, [pageSize, appliedSearch, searchCol, sortCol, sortDir, setDbSelectedTable, setDbOffset, setDbRowsData, onNotify])
+  }, [dbRowsData, pageSize, appliedSearch, searchCol, sortCol, sortDir, setDbSelectedTable, setDbOffset, setDbRowsData, onNotify])
 
   const selectTable = (name) => {
     setSearchInput('')
@@ -250,7 +264,7 @@ export default function DbBrowserSection({
   }
 
   const handleDownloadExport = async () => {
-    if (exporting || !dbSelectedTable) return
+    if (exporting || tableLoading || !dbSelectedTable || dbRowsData?.table !== dbSelectedTable) return
     if (selectedCols.length === 0) {
       onNotify?.('error', 'Please select at least one column to export.')
       return
@@ -430,6 +444,7 @@ export default function DbBrowserSection({
                     </button>
                     <button
                       type="button"
+                      disabled={tableLoading}
                       onClick={() => openExportStudio()}
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-black rounded-xl bg-amber-500 hover:bg-amber-400 text-black transition cursor-pointer"
                     >

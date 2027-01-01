@@ -8000,7 +8000,6 @@ def chat_user_profile():
 
         # 4b. Date of Birth (private to owner; enforces 13+ policy whenever updated)
         date_of_birth, dob_err = _submitted_chat_dob(data, current=current_user.get('date_of_birth'))
-        print(f"[DOB Backend Debug] date_of_birth={date_of_birth!r}, current={current_user.get('date_of_birth')!r}, in_data={'date_of_birth' in data}")
         if dob_err:
             return error_response(dob_err, 400)
 
@@ -8027,7 +8026,6 @@ def chat_user_profile():
         updates = {column: value for column, value in validated.items() if column in data}
         if date_of_birth and date_of_birth != current_user.get('date_of_birth'):
             updates['date_of_birth'] = date_of_birth
-        print(f"[DOB Backend Update] updates={updates}, date_of_birth={date_of_birth!r}")
         if updates:
             assignments = ', '.join(f"{column} = ?" for column in updates)
             cursor.execute(f"UPDATE chat_users SET {assignments} WHERE id = ?",
@@ -15815,24 +15813,42 @@ def _ludo_serialize(row, state, now_ts):
     }
 
 
-def _ludo_maybe_auto_skip(cursor, row, state, now_ts):
+def _ludo_stale(row, data):
+    # Older clients omit these fields. An explicit null means the client saw an empty room.
+    if 'match_id' in data and data['match_id'] != (row['match_id'] if row else None):
+        return True
+    return ('expected_version' in data and
+            (not row or str(data['expected_version']) != str(row['version'])))
+
+
+def _ludo_write(cursor, row, state, now_ts):
+    # Versions restart at 1 on every rematch, so both identifiers are necessary.
+    cursor.execute(
+        """UPDATE official_chat_ludo_matches
+           SET status = ?, state_json = ?, version = version + 1, updated_at = ?
+           WHERE room_id = ? AND match_id = ? AND version = ?""",
+        (state['phase'], json.dumps(state), now_ts, row['room_id'], row['match_id'], row['version']),
+    )
+    return cursor.rowcount == 1
+
+
+def _ludo_expired(state, now_ts):
     timer = int((state.get('rules') or {}).get('turnTimerSec') or 0)
     if timer <= 0 or state.get('phase') not in ('playing', 'await_move'):
-        return row, state, False
-    active_player = state['players'][int(state['currentTurnIndex'])]
-    if active_player.get('isBot'):
-        return row, state, False
-    started_at = int(state.get('turnStartedAt') or now_ts)
-    if now_ts < started_at + timer:
+        return False
+    active = state['players'][int(state['currentTurnIndex'])]
+    return not active.get('isBot') and now_ts >= int(state.get('turnStartedAt') or now_ts) + timer
+
+
+def _ludo_maybe_auto_skip(cursor, row, state, now_ts):
+    if not _ludo_expired(state, now_ts):
         return row, state, False
     next_state = _ludo.skip_turn(state, reason='timeout', now_ts=now_ts)
     next_ver = int(row['version']) + 1
-    cursor.execute(
-        """UPDATE official_chat_ludo_matches
-           SET status = ?, state_json = ?, version = ?, updated_at = ?
-           WHERE room_id = ?""",
-        (next_state['phase'], json.dumps(next_state), next_ver, now_ts, row['room_id']),
-    )
+    if not _ludo_write(cursor, row, next_state, now_ts):
+        cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (row['room_id'],))
+        fresh = cursor.fetchone()
+        return fresh, json.loads(fresh['state_json']) if fresh else None, False
     updated_row = {**dict(row), 'status': next_state['phase'], 'version': next_ver, 'updated_at': now_ts}
     return updated_row, next_state, True
 
@@ -15854,6 +15870,8 @@ def chat_ludo_get(room_id):
         state = json.loads(row['state_json'])
         now_ts = int(time.time())
         row, state, changed = _ludo_maybe_auto_skip(cursor, row, state, now_ts)
+        if not row:
+            return success_response({'match': None}, "Match ended")
         if changed:
             conn.commit()
             _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': row['version']})
@@ -15892,6 +15910,8 @@ def chat_ludo_create(room_id):
             return err
         cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
         existing = cursor.fetchone()
+        if _ludo_stale(existing, data):
+            return error_response("Match changed — please refresh", 409)
         if existing and existing['status'] in ('lobby', 'playing', 'await_move') and int(existing['creator_id']) != int(my_id):
             return error_response("A Ludo match is already active in this chat.", 409)
         my_name = _ludo_display_name(cursor, my_id, 'You')
@@ -15916,16 +15936,24 @@ def chat_ludo_create(room_id):
             rules=rules,
             now_ts=now_ts,
         )
-        cursor.execute(
-            """INSERT INTO official_chat_ludo_matches
-               (room_id, match_id, creator_id, status, state_json, version, updated_at, created_at)
-               VALUES (?, ?, ?, 'lobby', ?, 1, ?, ?)
-               ON CONFLICT(room_id) DO UPDATE SET
-               match_id = excluded.match_id, creator_id = excluded.creator_id,
-               status = 'lobby', state_json = excluded.state_json,
-               version = 1, updated_at = excluded.updated_at, created_at = excluded.created_at""",
-            (room_id, match_id, my_id, json.dumps(state), now_ts, now_ts),
-        )
+        if existing:
+            cursor.execute(
+                """UPDATE official_chat_ludo_matches SET match_id = ?, creator_id = ?,
+                   status = 'lobby', state_json = ?, version = 1, updated_at = ?, created_at = ?
+                   WHERE room_id = ? AND match_id = ? AND version = ?""",
+                (match_id, my_id, json.dumps(state), now_ts, now_ts, room_id,
+                 existing['match_id'], existing['version']),
+            )
+        else:
+            cursor.execute(
+                """INSERT INTO official_chat_ludo_matches
+                   (room_id, match_id, creator_id, status, state_json, version, updated_at, created_at)
+                   VALUES (?, ?, ?, 'lobby', ?, 1, ?, ?) ON CONFLICT(room_id) DO NOTHING""",
+                (room_id, match_id, my_id, json.dumps(state), now_ts, now_ts),
+            )
+        if not cursor.rowcount:
+            conn.rollback()
+            return error_response("Match changed — please refresh", 409)
         cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
         row = cursor.fetchone()
         conn.commit()
@@ -15960,6 +15988,8 @@ def chat_ludo_join(room_id):
         row = cursor.fetchone()
         if not row:
             return error_response("No active Ludo lobby in this chat", 404)
+        if _ludo_stale(row, json_dict_body(request)):
+            return error_response("Match changed — please refresh", 409)
         state = json.loads(row['state_json'])
         my_name = _ludo_display_name(cursor, my_id, 'Player')
         now_ts = int(time.time())
@@ -15967,10 +15997,9 @@ def chat_ludo_join(room_id):
         if j_err:
             return error_response(j_err, 409)
         next_ver = int(row['version']) + 1
-        cursor.execute(
-            "UPDATE official_chat_ludo_matches SET state_json = ?, version = ?, updated_at = ? WHERE room_id = ?",
-            (json.dumps(next_state), next_ver, now_ts, room_id),
-        )
+        if not _ludo_write(cursor, row, next_state, now_ts):
+            conn.rollback()
+            return error_response("Match updated — please try again", 409)
         conn.commit()
         updated_row = {**dict(row), 'version': next_ver, 'updated_at': now_ts}
         _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver})
@@ -15995,6 +16024,8 @@ def chat_ludo_bot(room_id):
         row = cursor.fetchone()
         if not row:
             return error_response("No active Ludo lobby", 404)
+        if _ludo_stale(row, data):
+            return error_response("Match changed — please refresh", 409)
         if int(row['creator_id']) != int(my_id):
             return error_response("Only the host can change bot seats", 403)
         state = json.loads(row['state_json'])
@@ -16003,10 +16034,9 @@ def chat_ludo_bot(room_id):
         if b_err:
             return error_response(b_err, 409)
         next_ver = int(row['version']) + 1
-        cursor.execute(
-            "UPDATE official_chat_ludo_matches SET state_json = ?, version = ?, updated_at = ? WHERE room_id = ?",
-            (json.dumps(next_state), next_ver, now_ts, room_id),
-        )
+        if not _ludo_write(cursor, row, next_state, now_ts):
+            conn.rollback()
+            return error_response("Match updated — please try again", 409)
         conn.commit()
         updated_row = {**dict(row), 'version': next_ver, 'updated_at': now_ts}
         _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver})
@@ -16031,6 +16061,8 @@ def chat_ludo_start(room_id):
         row = cursor.fetchone()
         if not row:
             return error_response("No Ludo lobby found", 404)
+        if _ludo_stale(row, data):
+            return error_response("Match changed — please refresh", 409)
         state = json.loads(row['state_json'])
         if int(row['creator_id']) != int(my_id):
             return error_response("Only the host can start the match", 403)
@@ -16039,10 +16071,9 @@ def chat_ludo_start(room_id):
         if s_err:
             return error_response(s_err, 409)
         next_ver = int(row['version']) + 1
-        cursor.execute(
-            "UPDATE official_chat_ludo_matches SET status = 'playing', state_json = ?, version = ?, updated_at = ? WHERE room_id = ?",
-            (json.dumps(next_state), next_ver, now_ts, room_id),
-        )
+        if not _ludo_write(cursor, row, next_state, now_ts):
+            conn.rollback()
+            return error_response("Match updated — please try again", 409)
         conn.commit()
         updated_row = {**dict(row), 'status': 'playing', 'version': next_ver, 'updated_at': now_ts}
         _ludo_broadcast(room_id, 'ludo_updated', {'match_id': row['match_id'], 'version': next_ver})
@@ -16068,7 +16099,7 @@ def chat_ludo_roll(room_id):
         row = cursor.fetchone()
         if not row:
             return error_response("No active Ludo match", 404)
-        if data.get('match_id') and str(data['match_id']) != row['match_id']:
+        if _ludo_stale(row, data):
             return error_response("Match changed — please refresh", 409)
         state = json.loads(row['state_json'])
         if state.get('phase') != 'playing':
@@ -16077,13 +16108,11 @@ def chat_ludo_roll(room_id):
         if active.get('isBot') or active.get('userId') != int(my_id):
             return error_response("It is not your turn", 403)
         now_ts = int(time.time())
+        if _ludo_expired(state, now_ts):
+            return error_response("Your turn has expired — refresh the match", 409)
         next_state, outcome, dice = _ludo.roll_dice(state, now_ts=now_ts)
         next_ver = int(row['version']) + 1
-        cursor.execute(
-            "UPDATE official_chat_ludo_matches SET status = ?, state_json = ?, version = ?, updated_at = ? WHERE room_id = ? AND version = ?",
-            (next_state['phase'], json.dumps(next_state), next_ver, now_ts, room_id, int(row['version'])),
-        )
-        if not cursor.rowcount:
+        if not _ludo_write(cursor, row, next_state, now_ts):
             conn.rollback()
             return error_response("Match updated — please try again", 409)
         conn.commit()
@@ -16118,7 +16147,7 @@ def chat_ludo_move(room_id):
         row = cursor.fetchone()
         if not row:
             return error_response("No active Ludo match", 404)
-        if data.get('match_id') and str(data['match_id']) != row['match_id']:
+        if _ludo_stale(row, data):
             return error_response("Match changed — please refresh", 409)
         state = json.loads(row['state_json'])
         if state.get('phase') != 'await_move':
@@ -16127,15 +16156,13 @@ def chat_ludo_move(room_id):
         if active.get('isBot') or active.get('userId') != int(my_id):
             return error_response("It is not your turn", 403)
         now_ts = int(time.time())
+        if _ludo_expired(state, now_ts):
+            return error_response("Your turn has expired — refresh the match", 409)
         next_state, move = _ludo.apply_move(state, token_index, now_ts=now_ts)
         if not move:
             return error_response("That token cannot move with this roll", 409)
         next_ver = int(row['version']) + 1
-        cursor.execute(
-            "UPDATE official_chat_ludo_matches SET status = ?, state_json = ?, version = ?, updated_at = ? WHERE room_id = ? AND version = ?",
-            (next_state['phase'], json.dumps(next_state), next_ver, now_ts, room_id, int(row['version'])),
-        )
-        if not cursor.rowcount:
+        if not _ludo_write(cursor, row, next_state, now_ts):
             conn.rollback()
             return error_response("Match updated — please try again", 409)
         conn.commit()
@@ -16169,6 +16196,8 @@ def chat_ludo_bot_step(room_id):
         row = cursor.fetchone()
         if not row:
             return error_response("No active Ludo match", 404)
+        if 'match_id' in data and data['match_id'] != row['match_id']:
+            return error_response("Match changed — please refresh", 409)
         if parsed_expected_ver is not None and parsed_expected_ver != int(row['version']):
             state = json.loads(row['state_json'])
             return success_response({'match': _ludo_serialize(row, state, int(time.time())), 'stale': True}, "Already advanced")
@@ -16191,11 +16220,7 @@ def chat_ludo_bot_step(room_id):
             else:
                 next_state, move = _ludo.apply_move(state, choice, now_ts=now_ts)
         next_ver = int(row['version']) + 1
-        cursor.execute(
-            "UPDATE official_chat_ludo_matches SET status = ?, state_json = ?, version = ?, updated_at = ? WHERE room_id = ? AND version = ?",
-            (next_state['phase'], json.dumps(next_state), next_ver, now_ts, room_id, int(row['version'])),
-        )
-        if not cursor.rowcount:
+        if not _ludo_write(cursor, row, next_state, now_ts):
             conn.rollback()
             cursor.execute("SELECT * FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
             fresh = cursor.fetchone()
@@ -16227,6 +16252,8 @@ def chat_ludo_skip(room_id):
         row = cursor.fetchone()
         if not row:
             return error_response("No active Ludo match", 404)
+        if _ludo_stale(row, json_dict_body(request)):
+            return error_response("Match changed — please refresh", 409)
         state = json.loads(row['state_json'])
         now_ts = int(time.time())
         row, state, changed = _ludo_maybe_auto_skip(cursor, row, state, now_ts)
@@ -16281,9 +16308,17 @@ def chat_ludo_end(room_id):
         row = cursor.fetchone()
         if not row:
             return success_response({'ended': True}, "No active match")
+        if _ludo_stale(row, json_dict_body(request)):
+            return error_response("Match changed — please refresh", 409)
         if int(row['creator_id']) != int(my_id) and row['status'] != 'finished':
             return error_response("Only the host can close an active match", 403)
-        cursor.execute("DELETE FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        cursor.execute(
+            "DELETE FROM official_chat_ludo_matches WHERE room_id = ? AND match_id = ?",
+            (room_id, row['match_id']),
+        )
+        if not cursor.rowcount:
+            conn.rollback()
+            return error_response("Match changed — please refresh", 409)
         conn.commit()
         _ludo_broadcast(room_id, 'ludo_updated', {'match_id': None, 'ended': True})
         return success_response({'ended': True}, "Ludo match closed")
@@ -16375,7 +16410,15 @@ def admin_force_close_ludo_match(room_id):
         row = cursor.fetchone()
         if not row:
             return error_response("No active Ludo match in that room", 404)
-        cursor.execute("DELETE FROM official_chat_ludo_matches WHERE room_id = ?", (room_id,))
+        if 'match_id' in request.args and request.args['match_id'] != row['match_id']:
+            return error_response("Match changed — please refresh", 409)
+        cursor.execute(
+            "DELETE FROM official_chat_ludo_matches WHERE room_id = ? AND match_id = ?",
+            (room_id, row['match_id']),
+        )
+        if not cursor.rowcount:
+            conn.rollback()
+            return error_response("Match changed — please refresh", 409)
         _log_chat_admin_audit(
             conn, 'LUDO_MATCH_FORCE_CLOSED', 'chat_ludo_match', room_id,
             f"Force-closed Ludo match {row['match_id']} in room {room_id}",
@@ -16431,7 +16474,10 @@ def _get_mail_setup_status(cursor=None):
         except Exception:
             pass
     webhook_configured = bool((os.environ.get('MAIL_INBOUND_WEBHOOK_SECRET') or '').strip())
-    resend_configured = bool((os.environ.get('RESEND_API_KEY') or '').strip())
+    resend_configured = bool(
+        (os.environ.get('RESEND_API_KEY') or '').strip()
+        and (os.environ.get('MAIL_FROM_EMAIL') or os.environ.get('SMTP_USER') or '').strip()
+    )
     smtp_configured = bool(
         (os.environ.get('SMTP_HOST') or '').strip()
         and (os.environ.get('SMTP_USER') or '').strip()
@@ -16475,7 +16521,7 @@ def _send_outbound_email(to_email, subject, body_text, *, reply_to=None):
             )
             with urllib.request.urlopen(req, timeout=12) as resp:
                 if 200 <= resp.status < 300:
-                    return 'sent', 'Email delivered via Resend'
+                    return 'sent', 'Email accepted by Resend'
             return 'failed', 'Resend rejected the email'
         except Exception as err:
             logger.warning("Resend outbound email failed: %s", err)
@@ -16500,7 +16546,7 @@ def _send_outbound_email(to_email, subject, body_text, *, reply_to=None):
                 srv.starttls()
                 srv.login(smtp_user, smtp_pass)
                 srv.send_message(msg)
-            return 'sent', 'Email delivered via SMTP'
+            return 'sent', 'Email accepted by SMTP server'
         except Exception as err:
             logger.warning("SMTP outbound email failed: %s", err)
             return 'failed', 'Could not send via SMTP'
@@ -16647,7 +16693,7 @@ def admin_list_mail_messages():
         messages = [_serialize_mail_row(r) for r in cursor.fetchall()]
         cursor.execute(
             """SELECT
-                 SUM(CASE WHEN direction = 'inbound' THEN 1 ELSE 0 END) AS total,
+                 SUM(CASE WHEN direction = 'inbound' AND status != 'archived' THEN 1 ELSE 0 END) AS total,
                  SUM(CASE WHEN direction = 'inbound' AND status = 'unread' THEN 1 ELSE 0 END) AS unread,
                  SUM(CASE WHEN direction = 'inbound' AND starred = 1 THEN 1 ELSE 0 END) AS starred,
                  SUM(CASE WHEN direction = 'inbound' AND status = 'replied' THEN 1 ELSE 0 END) AS replied,
@@ -16856,13 +16902,17 @@ def admin_reply_mail_message(mail_id):
             """INSERT INTO official_chat_mail_messages
                (thread_id, direction, from_email, from_name, to_email, subject, body_text,
                 category, source, status, starred, delivery_status, created_at, updated_at)
-               VALUES (?, 'outbound', ?, 'JDLX Support Team', ?, ?, ?, ?, 'reply', 'replied', 0, ?, ?, ?)""",
-            (orig['thread_id'], setup['support_email'], to_email, subj[:200], body_text, orig['category'], delivery_status, now_ts, now_ts),
+               VALUES (?, 'outbound', ?, 'JDLX Support Team', ?, ?, ?, ?, 'reply', ?, 0, ?, ?, ?)""",
+            (orig['thread_id'], setup['support_email'], to_email, subj[:200], body_text, orig['category'],
+             'read' if delivery_status == 'failed' else 'replied', delivery_status, now_ts, now_ts),
         )
-        cursor.execute(
-            "UPDATE official_chat_mail_messages SET status = 'replied', updated_at = ? WHERE id = ?",
-            (now_ts, mail_id),
-        )
+        # Keep failed attempts in the thread without marking the request answered.
+        # A deliberate offline reply log remains a valid support workflow.
+        if delivery_status != 'failed':
+            cursor.execute(
+                "UPDATE official_chat_mail_messages SET status = 'replied', updated_at = ? WHERE id = ?",
+                (now_ts, mail_id),
+            )
         _log_chat_admin_audit(conn, 'MAIL_REPLIED', 'chat_mail', mail_id, f"Replied to mail #{mail_id} ({delivery_status})")
         conn.commit()
         cursor.execute(
@@ -16881,5 +16931,39 @@ def admin_reply_mail_message(mail_id):
         conn.close()
 
 
+# ── In-Chat Animated GIF Proxy (Tenor / GIPHY, SSRF-safe CDN fetch) ─────────
+
+@chat_bp.route('/gifs/search', methods=['GET'])
+@chat_token_required
+def chat_gifs_search():
+    from gif_service import search_gifs
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("gif_search", f"user_{my_id}", max_requests=60, window_seconds=60):
+        return error_response("Too many GIF searches. Please wait a moment.", 429)
+    q = (request.args.get('q') or '').strip()[:80]
+    try:
+        limit = min(max(int(request.args.get('limit', 24)), 1), 36)
+    except (TypeError, ValueError):
+        limit = 24
+    # No user ID, room ID, or chat text is forwarded to the GIF provider.
+    result = search_gifs(query=q, limit=limit)
+    return success_response(result, "GIFs fetched")
 
 
+@chat_bp.route('/gifs/fetch', methods=['GET'])
+@chat_token_required
+def chat_gifs_fetch():
+    from flask import Response
+    from gif_service import fetch_gif_bytes
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("gif_fetch", f"user_{my_id}", max_requests=30, window_seconds=60):
+        return error_response("Too many GIF downloads. Please wait a moment.", 429)
+    raw_url = (request.args.get('url') or '').strip()
+    if not raw_url:
+        return error_response("GIF URL is required", 400)
+    data, err = fetch_gif_bytes(raw_url)
+    if err:
+        return error_response(err, 400)
+    resp = Response(data, mimetype='image/gif')
+    resp.headers['Cache-Control'] = 'private, max-age=3600'
+    return resp

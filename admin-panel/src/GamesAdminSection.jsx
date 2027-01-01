@@ -62,20 +62,24 @@ export default function GamesAdminSection({ onNotify, onCountsChange, canToggleF
   const [statusFilter, setStatusFilter] = useState('all')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [ludoEnabled, setLudoEnabled] = useState(true)
+  const [ludoEnabled, setLudoEnabled] = useState(null)
   const [flagLoading, setFlagLoading] = useState(false)
   const [closingRoomId, setClosingRoomId] = useState(null)
-  const [confirmRoomId, setConfirmRoomId] = useState(null)
+  const [confirmMatchId, setConfirmMatchId] = useState(null)
   const onCountsChangeRef = useRef(onCountsChange)
   useEffect(() => {
     onCountsChangeRef.current = onCountsChange
   }, [onCountsChange])
 
+  const listRequest = useRef(0)
+  const refreshList = useRef(null)
   const loadMatches = useCallback(async () => {
+    const requestId = ++listRequest.current
     setLoading(true)
     setError('')
     try {
       const res = await getAdminLudoMatches({ status: statusFilter })
+      if (requestId !== listRequest.current) return
       if (!res.success) {
         setError(res.error || 'Could not load active games.')
         return
@@ -86,55 +90,68 @@ export default function GamesAdminSection({ onNotify, onCountsChange, canToggleF
       setCounts(nextCounts)
       onCountsChangeRef.current?.(nextCounts)
     } catch (err) {
+      if (requestId !== listRequest.current) return
       setError(err?.message || 'Could not load active games.')
     } finally {
-      setLoading(false)
+      if (requestId === listRequest.current) setLoading(false)
     }
   }, [statusFilter])
 
   const loadFlag = useCallback(async () => {
-    const res = await getAdminFeatureFlags()
-    if (!res.success) return
-    const flags = res.data?.flags ?? res.data
-    if (flags && typeof flags === 'object' && 'chat_ludo' in flags) {
-      setLudoEnabled(Boolean(flags.chat_ludo))
+    setFlagLoading(true)
+    try {
+      const res = await getAdminFeatureFlags()
+      const flags = res.data?.flags ?? res.data
+      setLudoEnabled(res.success && typeof flags?.chat_ludo === 'boolean' ? flags.chat_ludo : null)
+    } catch {
+      setLudoEnabled(null)
+    } finally {
+      setFlagLoading(false)
     }
   }, [])
 
   useEffect(() => {
+    refreshList.current = loadMatches
     loadMatches()
-    loadFlag()
-  }, [loadMatches, loadFlag])
+    return () => { listRequest.current += 1; refreshList.current = null }
+  }, [loadMatches])
+
+  useEffect(() => { loadFlag() }, [loadFlag])
 
   const handleToggleLudo = async () => {
-    if (!canToggleFlag || flagLoading) return
+    if (!canToggleFlag || flagLoading || ludoEnabled == null) return
     setFlagLoading(true)
     try {
       const next = !ludoEnabled
       const res = await postAdminFeatureFlag({ flagKey: 'chat_ludo', enabled: next })
-      if (!res.success) {
+      if (!res.success || res.data?.enabled !== next) {
         onNotify?.('error', res.error || 'Could not update Chat Ludo toggle')
         return
       }
       setLudoEnabled(next)
       onNotify?.('success', next ? 'In-chat Ludo enabled for new matches' : 'In-chat Ludo paused for new matches')
+    } catch {
+      setLudoEnabled(null)
+      onNotify?.('error', 'Could not confirm the game setting. Please refresh.')
     } finally {
       setFlagLoading(false)
     }
   }
 
-  const handleForceClose = async (roomId) => {
+  const handleForceClose = async (roomId, matchId) => {
     if (closingRoomId !== null) return
     setClosingRoomId(roomId)
     try {
-      const res = await forceCloseAdminLudoMatch(roomId)
+      const res = await forceCloseAdminLudoMatch(roomId, matchId)
       if (!res.success) {
         onNotify?.('error', res.error || 'Could not force-close match')
         return
       }
-      setConfirmRoomId(null)
+      setConfirmMatchId(null)
       onNotify?.('success', `Closed Ludo match in room #${roomId}`)
-      loadMatches()
+      refreshList.current?.()
+    } catch {
+      onNotify?.('error', 'Could not confirm match closure. Please refresh.')
     } finally {
       setClosingRoomId(null)
     }
@@ -157,7 +174,7 @@ export default function GamesAdminSection({ onNotify, onCountsChange, canToggleF
         <button
           type="button"
           onClick={() => { loadMatches(); loadFlag() }}
-          disabled={loading}
+          disabled={loading || flagLoading}
           className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-white/10 bg-white/5 text-xs font-bold text-slate-300 hover:text-white cursor-pointer disabled:opacity-60"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -177,7 +194,7 @@ export default function GamesAdminSection({ onNotify, onCountsChange, canToggleF
           </span>
           <div>
             <p className="text-sm font-bold text-white">
-              Chat Ludo Match Creation: <span className={ludoEnabled ? 'text-emerald-400' : 'text-rose-400'}>{ludoEnabled ? 'Enabled' : 'Paused'}</span>
+              Chat Ludo Match Creation: <span className={ludoEnabled ? 'text-emerald-400' : 'text-rose-400'}>{ludoEnabled == null ? 'Unknown' : ludoEnabled ? 'Enabled' : 'Paused'}</span>
             </p>
             <p className="text-xs text-slate-400">
               {canToggleFlag
@@ -189,7 +206,7 @@ export default function GamesAdminSection({ onNotify, onCountsChange, canToggleF
         {canToggleFlag && (
           <button
             type="button"
-            disabled={flagLoading}
+            disabled={flagLoading || ludoEnabled == null}
             onClick={handleToggleLudo}
             className={`px-4 py-2 rounded-xl text-xs font-black transition cursor-pointer disabled:opacity-50 ${
               ludoEnabled
@@ -197,7 +214,7 @@ export default function GamesAdminSection({ onNotify, onCountsChange, canToggleF
                 : 'bg-emerald-500 hover:bg-emerald-400 text-black'
             }`}
           >
-            {flagLoading ? 'Saving…' : (ludoEnabled ? 'Pause New Games' : 'Enable Games')}
+            {flagLoading ? 'Checking…' : ludoEnabled == null ? 'Refresh status' : (ludoEnabled ? 'Pause New Games' : 'Enable Games')}
           </button>
         )}
       </div>
@@ -319,19 +336,19 @@ export default function GamesAdminSection({ onNotify, onCountsChange, canToggleF
                 </div>
 
                 <div className="pt-2 border-t border-white/[0.06] flex items-center justify-end gap-2">
-                  {confirmRoomId === m.room_id ? (
+                  {confirmMatchId === m.match_id ? (
                     <>
                       <button
                         type="button"
                         disabled={closingRoomId === m.room_id}
-                        onClick={() => handleForceClose(m.room_id)}
+                        onClick={() => handleForceClose(m.room_id, m.match_id)}
                         className="px-3 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
                       >
                         {closingRoomId === m.room_id ? 'Closing…' : 'Confirm Close'}
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirmRoomId(null)}
+                        onClick={() => setConfirmMatchId(null)}
                         className="px-2.5 py-1.5 rounded-lg border border-white/10 text-xs text-slate-400 cursor-pointer"
                       >
                         Cancel
@@ -340,7 +357,7 @@ export default function GamesAdminSection({ onNotify, onCountsChange, canToggleF
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setConfirmRoomId(m.room_id)}
+                      onClick={() => setConfirmMatchId(m.match_id)}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 text-xs font-bold text-rose-300 hover:bg-rose-500/20 cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" /> Force Close

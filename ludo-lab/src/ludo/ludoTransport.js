@@ -1,12 +1,4 @@
-/**
- * Transport-agnostic room adapter for Ludo.
- *
- * Today `LocalLudoTransport` executes actions locally for standalone testing
- * at `/ludo`. When integrating into JDLX Chat rooms later, swap in a
- * `ChatRoomLudoTransport` implementing the exact same 4-method contract
- * (`subscribe`, `sendAction`, `sendReaction`, `destroy`) backed by the
- * chat WebSocket / REST room endpoint — zero UI changes needed.
- */
+/** Local-only Ludo practice. Multiplayer uses ludoApi and the server state. */
 
 import {
   applyDiceRoll,
@@ -24,8 +16,8 @@ export const LUDO_PROTOCOL_EVENTS = Object.freeze({
   SNAPSHOT: 'ludo:snapshot',
 })
 
-export function createLocalLudoTransport(initialConfig = {}) {
-  let state = createGameState(initialConfig)
+export function createLocalLudoTransport(initialConfig = {}, restoredState = null) {
+  let state = restoredState ?? createGameState(initialConfig)
   const listeners = new Set()
 
   const emit = (payload) => {

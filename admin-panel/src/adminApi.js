@@ -399,14 +399,14 @@ export async function getAdminSupportTickets({ status = 'all', category = '', pr
   const qs = params.toString() ? `?${params.toString()}` : ''
   const res = await adminFetch(`/admin/support/tickets${qs}`)
   const json = await res.json().catch(() => null)
-  if (!res.ok) return { success: false, error: json?.message || 'Failed to fetch support tickets' }
+  if (!res.ok || json?.success !== true || !json.data) return { success: false, error: json?.message || 'Failed to fetch support tickets' }
   return { success: true, data: json?.data || json }
 }
 
 export async function getAdminSupportTicket(ticketId) {
   const res = await adminFetch(`/admin/support/tickets/${ticketId}`)
   const json = await res.json().catch(() => null)
-  if (!res.ok) return { success: false, error: json?.message || 'Failed to fetch support ticket' }
+  if (!res.ok || json?.success !== true || !json.data) return { success: false, error: json?.message || 'Failed to fetch support ticket' }
   return { success: true, data: json?.data || json }
 }
 
@@ -416,7 +416,9 @@ export async function postAdminSupportReply(ticketId, { message }) {
     body: JSON.stringify({ message }),
   })
   const json = await res.json().catch(() => null)
-  if (!res.ok) return { success: false, error: json?.message || 'Failed to send support reply' }
+  if (!res.ok || json?.success !== true || !Array.isArray(json.data) || !json.data.length) {
+    return { success: false, error: json?.message || 'Could not confirm reply. Refresh the ticket before retrying.' }
+  }
   return { success: true, data: json?.data || json }
 }
 
@@ -426,7 +428,7 @@ export async function updateAdminSupportTicket(ticketId, payload) {
     body: JSON.stringify(payload),
   })
   const json = await res.json().catch(() => null)
-  if (!res.ok) return { success: false, error: json?.message || 'Failed to update support ticket' }
+  if (!res.ok || json?.success !== true || !json.data) return { success: false, error: json?.message || 'Failed to update support ticket' }
   return { success: true, data: json?.data || json }
 }
 
@@ -436,8 +438,10 @@ export async function updateAdminSupportTicket(ticketId, payload) {
 async function adminJson(endpoint, options = {}) {
   const res = await adminFetch(endpoint, options)
   const json = await res.json().catch(() => null)
-  if (!res.ok) return { success: false, error: json?.message || 'Request failed' }
-  return { success: true, data: json?.data || json }
+  if (!res.ok || !json || json.success === false) {
+    return { success: false, error: json?.message || json?.error || 'Could not confirm this request.' }
+  }
+  return { success: true, data: json.data ?? json }
 }
 
 export async function getAdminOverview() {
@@ -656,6 +660,9 @@ export async function downloadAdminDbExport(payload) {
     const json = await res.json().catch(() => null)
     return { success: false, error: json?.message || 'Export failed' }
   }
+  if (!res.headers.has('X-Export-Row-Count') || !res.headers.has('Content-Disposition')) {
+    return { success: false, error: 'The server did not return a confirmed export file.' }
+  }
   const blob = await res.blob()
   const disposition = res.headers.get('Content-Disposition') || ''
   const fnMatch = /filename="?([^";]+)"?/i.exec(disposition)
@@ -773,6 +780,6 @@ export async function getAdminLudoMatches({ status = 'all' } = {}) {
   return adminJson(`/admin/ludo/matches${qs}`)
 }
 
-export async function forceCloseAdminLudoMatch(roomId) {
-  return adminJson(`/admin/ludo/matches/${encodeURIComponent(roomId)}`, { method: 'DELETE' })
+export async function forceCloseAdminLudoMatch(roomId, matchId) {
+  return adminJson(`/admin/ludo/matches/${encodeURIComponent(roomId)}?match_id=${encodeURIComponent(matchId)}`, { method: 'DELETE' })
 }

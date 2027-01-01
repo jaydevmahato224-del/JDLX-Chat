@@ -1,101 +1,71 @@
-/**
- * REST client wrappers for server-authoritative on-chat Ludo matches.
- * Uses the app's existing `apiFetch` (auth, cookie refresh, timeout handling).
- */
-
+/** Room Ludo uses the same authenticated requests as chat. */
 import { apiFetch } from '../../utils/apiFetch'
 
-async function callJson(path, options = {}) {
-  const res = await apiFetch(path, options)
+async function callRoom(roomId, action = '', body = {}, timeoutMs = 15000) {
+  const url = `/chat/rooms/${roomId}/ludo${action ? '/' + action : ''}`
+  const res = await apiFetch(url, action
+    ? { method: 'POST', body: JSON.stringify(body), timeoutMs }
+    : { method: 'GET', timeoutMs: 12000 })
   const json = await res.json().catch(() => null)
-  if (!res.ok || json?.success === false) {
-    const err = new Error(json?.message || json?.error || `Request failed (${res.status})`)
+  if (!res.ok || json?.success !== true || !json.data) {
+    const err = new Error(json?.message || json?.error || 'Could not confirm the Ludo update. Please refresh.')
     err.status = res.status
     throw err
   }
-  return json?.data ?? json
+  // Refresh the live bar even if the dialog was minimized during the request
+  // or the realtime connection has dropped.
+  if (action && action !== 'reaction') {
+    window.dispatchEvent(new CustomEvent('jdlx:ludo-local-change', { detail: { roomId } }))
+  }
+  return json.data
+}
+
+function snapshot(match) {
+  return { match_id: match.match_id, expected_version: match.version }
 }
 
 export function fetchRoomLudo(roomId) {
-  return callJson(`/chat/rooms/${roomId}/ludo`, { method: 'GET', timeoutMs: 12000 })
+  return callRoom(roomId)
 }
 
-export function createRoomLudo(roomId, { withBot = false, rules = {} } = {}) {
-  return callJson(`/chat/rooms/${roomId}/ludo/create`, {
-    method: 'POST',
-    body: JSON.stringify({ with_bot: Boolean(withBot), rules }),
-    timeoutMs: 15000,
+export function createRoomLudo(roomId, { withBot = false, rules = {}, previous = null } = {}) {
+  return callRoom(roomId, 'create', {
+    with_bot: Boolean(withBot), rules, ...(previous ? snapshot(previous) : { match_id: null }),
   })
 }
 
-export function joinRoomLudo(roomId) {
-  return callJson(`/chat/rooms/${roomId}/ludo/join`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-    timeoutMs: 15000,
-  })
+export function joinRoomLudo(roomId, match) {
+  return callRoom(roomId, 'join', snapshot(match))
 }
 
-export function updateRoomLudoBot(roomId, action = 'add') {
-  return callJson(`/chat/rooms/${roomId}/ludo/bot`, {
-    method: 'POST',
-    body: JSON.stringify({ action }),
-    timeoutMs: 15000,
-  })
+export function updateRoomLudoBot(roomId, match, action) {
+  return callRoom(roomId, 'bot', { ...snapshot(match), action })
 }
 
-export function startRoomLudo(roomId, rules = null) {
-  return callJson(`/chat/rooms/${roomId}/ludo/start`, {
-    method: 'POST',
-    body: JSON.stringify(rules ? { rules } : {}),
-    timeoutMs: 15000,
-  })
+export function startRoomLudo(roomId, match) {
+  return callRoom(roomId, 'start', snapshot(match))
 }
 
-export function rollRoomLudoDice(roomId, matchId) {
-  return callJson(`/chat/rooms/${roomId}/ludo/roll`, {
-    method: 'POST',
-    body: JSON.stringify({ match_id: matchId }),
-    timeoutMs: 15000,
-  })
+export function rollRoomLudoDice(roomId, match) {
+  return callRoom(roomId, 'roll', snapshot(match))
 }
 
-export function moveRoomLudoToken(roomId, matchId, tokenIndex) {
-  return callJson(`/chat/rooms/${roomId}/ludo/move`, {
-    method: 'POST',
-    body: JSON.stringify({ match_id: matchId, token_index: tokenIndex }),
-    timeoutMs: 15000,
-  })
+export function moveRoomLudoToken(roomId, match, tokenIndex) {
+  return callRoom(roomId, 'move', { ...snapshot(match), token_index: tokenIndex })
 }
 
-export function stepRoomLudoBot(roomId, expectedVersion) {
-  return callJson(`/chat/rooms/${roomId}/ludo/bot-step`, {
-    method: 'POST',
-    body: JSON.stringify({ expected_version: expectedVersion }),
-    timeoutMs: 15000,
-  })
+export function stepRoomLudoBot(roomId, match) {
+  return callRoom(roomId, 'bot-step', snapshot(match))
 }
 
-export function skipRoomLudoTurn(roomId) {
-  return callJson(`/chat/rooms/${roomId}/ludo/skip`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-    timeoutMs: 15000,
-  })
+export function skipRoomLudoTurn(roomId, match) {
+  return callRoom(roomId, 'skip', snapshot(match))
 }
 
 export function sendRoomLudoReaction(roomId, emoji) {
-  return callJson(`/chat/rooms/${roomId}/ludo/reaction`, {
-    method: 'POST',
-    body: JSON.stringify({ emoji }),
-    timeoutMs: 10000,
-  })
+  return callRoom(roomId, 'reaction', { emoji }, 10000)
 }
 
-export function endRoomLudo(roomId) {
-  return callJson(`/chat/rooms/${roomId}/ludo/end`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-    timeoutMs: 12000,
-  })
+export function endRoomLudo(roomId, match) {
+  return callRoom(roomId, 'end', { match_id: match.match_id }, 12000)
 }

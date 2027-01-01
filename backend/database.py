@@ -1522,6 +1522,47 @@ def _ensure_mood_checkins(cursor):
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mood_zone ON chat_mood_checkins(timezone)')
 
 
+_LUDO_MAIL_TABLES = ("official_chat_ludo_matches", "official_chat_mail_messages")
+_LUDO_MAIL_INDEXES = ("idx_ludo_matches_room", "idx_chat_mail_status", "idx_chat_mail_thread", "idx_chat_mail_ext")
+
+
+def _ensure_ludo_and_mail(cursor):
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_ludo_matches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id INTEGER NOT NULL UNIQUE,
+        match_id TEXT NOT NULL,
+        creator_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'lobby',
+        state_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_ludo_matches_room ON official_chat_ludo_matches(room_id)')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_mail_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL,
+        direction TEXT NOT NULL DEFAULT 'inbound',
+        from_email TEXT NOT NULL,
+        from_name TEXT,
+        to_email TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        body_text TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'general',
+        source TEXT NOT NULL DEFAULT 'webhook',
+        status TEXT NOT NULL DEFAULT 'unread',
+        starred INTEGER NOT NULL DEFAULT 0,
+        external_id TEXT,
+        headers_json TEXT,
+        delivery_status TEXT NOT NULL DEFAULT 'received',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_status ON official_chat_mail_messages(status, created_at)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_thread ON official_chat_mail_messages(thread_id, id)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_ext ON official_chat_mail_messages(external_id)')
+
+
 def chat_schema_is_current():
     """Read-only schema status for admin diagnostics."""
     try:
@@ -1569,8 +1610,7 @@ def _check_chat_schema(*, migrate):
         "official_chat_live_locations",
         "official_chat_direct_polls",
         "official_chat_direct_poll_votes",
-        "official_chat_ludo_matches",
-        "official_chat_mail_messages",
+        *_LUDO_MAIL_TABLES,
         "chat_blocks",
         "chat_reports",
         "official_chat_notifications",
@@ -1686,6 +1726,7 @@ def _check_chat_schema(*, migrate):
         "idx_live_loc_session",
         "idx_direct_poll_room",
         "idx_direct_poll_votes_poll",
+        *_LUDO_MAIL_INDEXES,
     )
     conn = _open_connection()
     try:
@@ -1697,7 +1738,7 @@ def _check_chat_schema(*, migrate):
         )
         found_tables = {row[0] for row in cur.fetchall()}
         missing_tables = set(required_tables) - found_tables
-        if missing_tables and not (migrate and missing_tables <= {"chat_mood_checkins", *music_schema.TABLES}):
+        if missing_tables and not (migrate and missing_tables <= {"chat_mood_checkins", *music_schema.TABLES, *_LUDO_MAIL_TABLES}):
             return False
         for table, cols in required_columns.items():
             cur.execute(f"PRAGMA table_info({table})")
@@ -1711,7 +1752,7 @@ def _check_chat_schema(*, migrate):
         )
         found_indexes = {row[0] for row in cur.fetchall()}
         missing_indexes = set(required_indexes) - found_indexes
-        if missing_indexes and not (migrate and missing_indexes <= {"idx_chat_mood_zone", *music_schema.INDEXES}):
+        if missing_indexes and not (migrate and missing_indexes <= {"idx_chat_mood_zone", *music_schema.INDEXES, *_LUDO_MAIL_INDEXES}):
             return False
         required_triggers = ("chat_reset_saves_changed", "chat_reset_saves_removed")
         objects = (*required_triggers, *chat_email.SCHEMA_OBJECTS)
@@ -1737,6 +1778,8 @@ def _check_chat_schema(*, migrate):
                 chat_email.ensure_schema(cur)
             if "chat_mood_checkins" in missing_tables or "idx_chat_mood_zone" in missing_indexes:
                 _ensure_mood_checkins(cur)
+            if missing_tables.intersection(_LUDO_MAIL_TABLES) or missing_indexes.intersection(_LUDO_MAIL_INDEXES):
+                _ensure_ludo_and_mail(cur)
             if missing_tables.intersection(music_schema.TABLES) or missing_indexes.intersection(music_schema.INDEXES):
                 music_schema.migrate_music(cur)
             conn.commit()
@@ -3441,40 +3484,7 @@ def init_db():
         PRIMARY KEY(poll_row_id, user_id)
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_direct_poll_votes_poll ON official_chat_direct_poll_votes(poll_row_id)')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_ludo_matches (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        room_id INTEGER NOT NULL UNIQUE,
-        match_id TEXT NOT NULL,
-        creator_id INTEGER NOT NULL,
-        status TEXT NOT NULL DEFAULT 'lobby',
-        state_json TEXT NOT NULL,
-        version INTEGER NOT NULL DEFAULT 1,
-        updated_at INTEGER NOT NULL,
-        created_at INTEGER NOT NULL
-    )''')
-    cursor.execute('CREATE INDEX IF NOT EXISTS idx_ludo_matches_room ON official_chat_ludo_matches(room_id)')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_mail_messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        thread_id TEXT NOT NULL,
-        direction TEXT NOT NULL DEFAULT 'inbound',
-        from_email TEXT NOT NULL,
-        from_name TEXT,
-        to_email TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        body_text TEXT NOT NULL,
-        category TEXT NOT NULL DEFAULT 'general',
-        source TEXT NOT NULL DEFAULT 'webhook',
-        status TEXT NOT NULL DEFAULT 'unread',
-        starred INTEGER NOT NULL DEFAULT 0,
-        external_id TEXT,
-        headers_json TEXT,
-        delivery_status TEXT NOT NULL DEFAULT 'received',
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-    )''')
-    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_status ON official_chat_mail_messages(status, created_at)')
-    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_thread ON official_chat_mail_messages(thread_id, id)')
-    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mail_ext ON official_chat_mail_messages(external_id)')
+    _ensure_ludo_and_mail(cursor)
     ensure_columns('official_chat_calls', [
         ('candidates', 'TEXT'),
         # ICE/SDP signalling columns referenced by the call endpoints; older

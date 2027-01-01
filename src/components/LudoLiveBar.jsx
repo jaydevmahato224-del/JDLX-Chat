@@ -16,24 +16,34 @@ const LudoLiveBar = memo(function LudoLiveBar({ roomId, myUserId, onOpen, light 
       return undefined
     }
     let alive = true
+    let latest = 0
     const load = () => {
+      const request = ++latest
       fetchRoomLudo(roomId)
         .then((data) => {
-          if (alive) setMatch(data?.match || null)
+          if (alive && request === latest) setMatch(data?.match || null)
         })
-        .catch(() => {
+        .catch((err) => {
+          if (alive && request === latest && [403, 404].includes(err.status)) setMatch(null)
           /* backend may not be deployed yet — stay silent in the slim bar */
         })
     }
     load()
+    const refresh = () => { if (!document.hidden) load() }
+    window.addEventListener('online', refresh)
+    document.addEventListener('visibilitychange', refresh)
 
     const onUpdate = (ev) => {
       if (sameId(ev?.detail?.roomId, roomId)) load()
     }
     window.addEventListener('jdlx:ludo-updated', onUpdate)
+    window.addEventListener('jdlx:ludo-local-change', onUpdate)
     return () => {
       alive = false
+      window.removeEventListener('online', refresh)
+      document.removeEventListener('visibilitychange', refresh)
       window.removeEventListener('jdlx:ludo-updated', onUpdate)
+      window.removeEventListener('jdlx:ludo-local-change', onUpdate)
     }
   }, [roomId])
 
@@ -54,17 +64,17 @@ const LudoLiveBar = memo(function LudoLiveBar({ roomId, myUserId, onOpen, light 
     headline = cap <= 2
       ? `Ludo 1 vs 1 invite (${st.players.length}/${cap})`
       : `Ludo lobby (${st.players.length}/${cap})`
-    badge = isJoined ? 'Waiting' : 'Join'
+    badge = isJoined ? (sameId(match.creator_id, myUserId) ? 'Open' : 'Waiting') : (st.players.length < cap ? 'Join' : 'Full')
   } else if (phase === 'finished') {
     const winner = (st.players || []).find((p) => p.finishedRank === 1)
     headline = winner ? `${winner.name} won Ludo!` : 'Ludo match complete'
     badge = 'Results'
   } else if (isMyTurn) {
     headline = phase === 'await_move' ? 'Ludo · Pick a token!' : 'Ludo · Your turn!'
-    badge = 'Play'
+    badge = 'Resume'
   } else {
     headline = `Ludo · ${active?.name || 'Player'}'s turn`
-    badge = 'Watch'
+    badge = isJoined ? 'Resume' : 'Watch'
   }
 
   return (
