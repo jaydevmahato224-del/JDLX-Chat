@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import {
+  VIBE_PTR_BAR_COUNT,
   VIBE_PTR_MAX_PULL,
   VIBE_PTR_THRESHOLD,
-  computeContentShift,
-  computeOrbOffsetY,
   computePullDistance,
+  computePullSlotHeight,
+  computeWaveBarScales,
   getPullStatusText,
   isInteractivePullBlock,
   resolvePullPhase,
@@ -26,21 +27,23 @@ test('pull distance applies elastic damping and clamps cleanly', () => {
   assert.equal(resolvePullPhase(past), 'ready')
 
   assert.equal(computePullDistance(500), VIBE_PTR_MAX_PULL)
+  assert.equal(computePullSlotHeight(-10), 0)
+  assert.equal(computePullSlotHeight(500), VIBE_PTR_MAX_PULL)
 })
 
-test('orb offset and content shift keep breathing room above Vibe header', () => {
-  assert.equal(computeContentShift(0), 0)
-  assert.equal(computeContentShift(-10), 0)
-  assert.equal(computeOrbOffsetY(0), -46)
+test('wave bar scales rise symmetrically from the center outward', () => {
+  const rest = computeWaveBarScales(0)
+  assert.equal(rest.length, VIBE_PTR_BAR_COUNT)
+  assert.ok(rest.every(v => v === 0.16))
 
-  // At threshold, header padding (20px) + content shift must clear orb bottom (12 + orbY + 38).
-  const shiftAtReady = computeContentShift(VIBE_PTR_THRESHOLD)
-  const orbBottomAtReady = 12 + computeOrbOffsetY(VIBE_PTR_THRESHOLD) + 38
-  assert.ok(20 + shiftAtReady > orbBottomAtReady, `expected gap above header at ready (${20 + shiftAtReady} > ${orbBottomAtReady})`)
+  const mid = computeWaveBarScales(0.45)
+  assert.ok(mid[3] > mid[1] && mid[1] >= mid[0], `expected center-led envelope, got ${mid}`)
+  assert.equal(mid[0], mid[6])
+  assert.equal(mid[1], mid[5])
+  assert.equal(mid[2], mid[4])
 
-  const shiftAtMax = computeContentShift(VIBE_PTR_MAX_PULL)
-  const orbBottomAtMax = 12 + computeOrbOffsetY(VIBE_PTR_MAX_PULL) + 38
-  assert.ok(20 + shiftAtMax > orbBottomAtMax)
+  const full = computeWaveBarScales(1)
+  assert.ok(full[3] === 1 && full[0] > rest[0])
 })
 
 test('interactive guard blocks inputs on touch and interactive controls on mouse', () => {
@@ -66,16 +69,19 @@ test('pull status text covers every accessible state cleanly', () => {
   assert.equal(getPullStatusText('error'), 'Could not refresh')
 })
 
-test('VibePage wires non-destructive in-place pull-to-refresh across tabs', () => {
+test('VibePage renders the wave pull-to-refresh slot directly below LibraryNav', () => {
   const pageSrc = readFileSync(new URL('./VibePage.jsx', import.meta.url), 'utf8')
   const catSrc = readFileSync(new URL('./useVibeCatalogue.js', import.meta.url), 'utf8')
   const histSrc = readFileSync(new URL('./useVibeHistory.js', import.meta.url), 'utf8')
 
-  assert.match(pageSrc, /useVibePullRefresh\(/)
+  const navIdx = pageSrc.indexOf('<LibraryNav')
+  const ptrIdx = pageSrc.indexOf('className="vibe-ptr"')
+  const resumeIdx = pageSrc.indexOf('<VibeResume')
+  assert.ok(navIdx > -1 && ptrIdx > navIdx && resumeIdx > ptrIdx, 'expected .vibe-ptr between LibraryNav and VibeResume')
+
+  assert.match(pageSrc, /className="vibe-ptr-bars"/)
+  assert.doesNotMatch(pageSrc, /vibe-ptr-ring/)
   assert.match(pageSrc, /enabled:\s*!closing\s*&&\s*!expanded/)
-  assert.match(pageSrc, /catalogue\.refresh\(\)/)
-  assert.match(pageSrc, /history\.refresh\(/)
-  assert.match(pageSrc, /refreshToken=\{resumeRefreshToken\}/)
   assert.match(catSrc, /hasVisibleTracks/)
   assert.match(catSrc, /skipAutoFetchKeyRef/)
   assert.match(histSrc, /const refresh = useCallback/)

@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { triggerHaptic } from '../utils/haptics.js'
 
-export const VIBE_PTR_THRESHOLD = 58
-export const VIBE_PTR_MAX_PULL = 92
-export const VIBE_PTR_SETTLE_PX = 64
-export const VIBE_PTR_RING_CIRCUMFERENCE = 69.12 // 2 * PI * 11
-const MIN_SPIN_MS = 420
-const DONE_HOLD_MS = 520
-const STATUS_HOLD_MS = 920
+export const VIBE_PTR_THRESHOLD = 56
+export const VIBE_PTR_MAX_PULL = 86
+export const VIBE_PTR_SETTLE_PX = 56
+export const VIBE_PTR_BAR_COUNT = 7
+export const VIBE_PTR_BAR_WEIGHTS = Object.freeze([0.42, 0.72, 0.92, 1, 0.92, 0.72, 0.42])
+
+const MIN_SPIN_MS = 520
+const DONE_HOLD_MS = 560
+const STATUS_HOLD_MS = 960
 const RETRACT_MS = 320
 
 const TOUCH_BLOCK_SELECTOR = 'input, textarea, select, [contenteditable="true"]'
@@ -15,20 +17,27 @@ const MOUSE_BLOCK_SELECTOR = 'input, textarea, select, [contenteditable="true"],
 
 export function computePullDistance(deltaY, maxPull = VIBE_PTR_MAX_PULL) {
   if (!Number.isFinite(deltaY) || deltaY <= 0) return 0
-  return Math.min(maxPull, Math.pow(deltaY, 0.78) * 1.95)
+  return Math.min(maxPull, Math.pow(deltaY, 0.78) * 1.92)
 }
 
 export function resolvePullPhase(distance, threshold = VIBE_PTR_THRESHOLD) {
   return distance >= threshold ? 'ready' : 'pulling'
 }
 
-export function computeOrbOffsetY(distance, threshold = VIBE_PTR_THRESHOLD) {
-  const ratio = Math.max(0, distance / threshold)
-  return Math.min(14, -46 + ratio * 52)
+export function computePullSlotHeight(distance) {
+  return Math.round(Math.max(0, Math.min(VIBE_PTR_MAX_PULL, distance)))
 }
 
-export function computeContentShift(distance) {
-  return Math.round(Math.max(0, distance) * 0.88)
+export function computeWaveBarScales(ratio) {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0))
+  const center = (VIBE_PTR_BAR_COUNT - 1) / 2
+  return VIBE_PTR_BAR_WEIGHTS.map((weight, index) => {
+    const distFromCenter = Math.abs(index - center) / center // 0..1
+    const stagger = distFromCenter * 0.28
+    const local = Math.max(0, Math.min(1, (clamped - stagger) / (1 - stagger)))
+    const scale = 0.16 + local * (0.2 + weight * 0.64)
+    return +scale.toFixed(3)
+  })
 }
 
 export function isInteractivePullBlock(target, isTouch = true) {
@@ -72,16 +81,14 @@ export function getPullStatusText(phase) {
 
 export function useVibePullRefresh({
   scrollRef,
-  contentRef,
   enabled = true,
   offline = false,
   onRefresh,
 }) {
   const [phase, setPhase] = useState('idle') // idle | pulling | ready | refreshing | done | offline | error
   const indicatorRef = useRef(null)
-  const orbRef = useRef(null)
-  const progressRef = useRef(null)
-  const iconRef = useRef(null)
+  const waveRef = useRef(null)
+  const auraRef = useRef(null)
 
   const enabledRef = useRef(enabled)
   const offlineRef = useRef(offline)
@@ -132,51 +139,61 @@ export function useVibePullRefresh({
 
     const setDraggingClass = (dragging) => {
       indicatorRef.current?.classList.toggle('vibe-ptr-dragging', dragging)
-      contentRef?.current?.classList.toggle('vibe-ptr-dragging', dragging)
       scrollEl.classList.toggle('vibe-ptr-dragging', dragging)
     }
 
     const clearInlineStyles = () => {
-      const content = contentRef?.current
-      if (content) content.style.transform = ''
-      const orb = orbRef.current
-      if (orb) {
-        orb.style.opacity = ''
-        orb.style.transform = ''
+      const indicator = indicatorRef.current
+      if (indicator) indicator.style.height = ''
+      const aura = auraRef.current
+      if (aura) aura.style.opacity = ''
+      const wave = waveRef.current
+      if (wave) {
+        wave.style.opacity = ''
+        wave.style.transform = ''
+        const bars = wave.querySelectorAll('.vibe-ptr-bar')
+        bars.forEach(bar => {
+          bar.style.transform = ''
+          bar.style.opacity = ''
+        })
       }
-      const ring = progressRef.current
-      if (ring) ring.style.strokeDashoffset = `${VIBE_PTR_RING_CIRCUMFERENCE}`
-      const icon = iconRef.current
-      if (icon) icon.style.transform = ''
+    }
+
+    const clearBarStyles = () => {
+      const wave = waveRef.current
+      if (!wave) return
+      wave.querySelectorAll('.vibe-ptr-bar').forEach(bar => {
+        bar.style.transform = ''
+        bar.style.opacity = ''
+      })
     }
 
     const paintFrame = (value) => {
+      const slotH = computePullSlotHeight(value)
       const ratio = Math.max(0, Math.min(1, value / VIBE_PTR_THRESHOLD))
       const ready = value >= VIBE_PTR_THRESHOLD
-      const contentShift = computeContentShift(value)
-      const orbY = computeOrbOffsetY(value)
-      const scale = ready ? 1.06 : 0.76 + ratio * 0.24
-
-      const content = contentRef?.current
-      if (content) {
-        content.style.transform = value > 0 ? `translate3d(0, ${contentShift}px, 0)` : ''
-      }
       const indicator = indicatorRef.current
       if (indicator) {
+        indicator.style.height = `${slotH}px`
         indicator.dataset.state = ready ? 'ready' : 'pulling'
       }
-      const orb = orbRef.current
-      if (orb) {
-        orb.style.opacity = `${Math.min(1, ratio * 1.35).toFixed(3)}`
-        orb.style.transform = `translate3d(0, ${orbY.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`
+      const aura = auraRef.current
+      if (aura) {
+        aura.style.opacity = `${Math.min(1, ratio * (ready ? 1.1 : 0.72)).toFixed(3)}`
       }
-      const ring = progressRef.current
-      if (ring) {
-        ring.style.strokeDashoffset = `${(VIBE_PTR_RING_CIRCUMFERENCE * (1 - ratio)).toFixed(2)}`
-      }
-      const icon = iconRef.current
-      if (icon) {
-        icon.style.transform = `rotate(${ready ? 180 : Math.round(ratio * 180)}deg)`
+      const wave = waveRef.current
+      if (wave) {
+        const scale = ready ? 1.04 : 0.88 + ratio * 0.12
+        const yOffset = Math.round((1 - ratio) * -8)
+        wave.style.opacity = `${Math.min(1, ratio * 1.35).toFixed(3)}`
+        wave.style.transform = `translate3d(0, ${yOffset}px, 0) scale(${scale.toFixed(3)})`
+        const barScales = computeWaveBarScales(ratio)
+        const bars = wave.querySelectorAll('.vibe-ptr-bar')
+        bars.forEach((bar, index) => {
+          const sy = barScales[index] ?? 0.2
+          bar.style.transform = `scaleY(${sy})`
+          bar.style.opacity = `${(0.32 + ratio * 0.68).toFixed(2)}`
+        })
       }
     }
 
@@ -190,17 +207,16 @@ export function useVibePullRefresh({
 
     const settleAtRefresh = () => {
       setDraggingClass(false)
-      const content = contentRef?.current
-      if (content) content.style.transform = `translate3d(0, ${computeContentShift(VIBE_PTR_SETTLE_PX)}px, 0)`
-      const orb = orbRef.current
-      if (orb) {
-        orb.style.opacity = '1'
-        orb.style.transform = `translate3d(0, ${computeOrbOffsetY(VIBE_PTR_SETTLE_PX).toFixed(1)}px, 0) scale(1)`
+      const indicator = indicatorRef.current
+      if (indicator) indicator.style.height = `${VIBE_PTR_SETTLE_PX}px`
+      const aura = auraRef.current
+      if (aura) aura.style.opacity = '1'
+      const wave = waveRef.current
+      if (wave) {
+        wave.style.opacity = '1'
+        wave.style.transform = 'translate3d(0, 0, 0) scale(1)'
       }
-      const ring = progressRef.current
-      if (ring) ring.style.strokeDashoffset = '0'
-      const icon = iconRef.current
-      if (icon) icon.style.transform = 'rotate(0deg)'
+      clearBarStyles()
     }
 
     const retract = (immediate = false) => {
@@ -208,17 +224,16 @@ export function useVibePullRefresh({
       setDraggingClass(false)
       distance = 0
       hapticFired = false
-      const content = contentRef?.current
-      if (content) content.style.transform = ''
-      const orb = orbRef.current
-      if (orb) {
-        orb.style.opacity = '0'
-        orb.style.transform = 'translate3d(0, -46px, 0) scale(0.76)'
+      const indicator = indicatorRef.current
+      if (indicator) indicator.style.height = '0px'
+      const aura = auraRef.current
+      if (aura) aura.style.opacity = '0'
+      const wave = waveRef.current
+      if (wave) {
+        wave.style.opacity = '0'
+        wave.style.transform = 'translate3d(0, -8px, 0) scale(0.86)'
       }
-      const ring = progressRef.current
-      if (ring) ring.style.strokeDashoffset = `${VIBE_PTR_RING_CIRCUMFERENCE}`
-      const icon = iconRef.current
-      if (icon) icon.style.transform = 'rotate(0deg)'
+      clearBarStyles()
 
       if (immediate) {
         clearInlineStyles()
@@ -458,7 +473,7 @@ export function useVibePullRefresh({
       scrollEl.removeEventListener('touchcancel', onTouchCancel)
       scrollEl.removeEventListener('pointerdown', onPointerDown)
     }
-  }, [scrollRef, contentRef])
+  }, [scrollRef])
 
   useEffect(() => {
     if (enabled || (phaseRef.current === 'idle' && !busyRef.current)) return
@@ -472,8 +487,7 @@ export function useVibePullRefresh({
     busy: phase === 'refreshing',
     statusText: getPullStatusText(phase),
     indicatorRef,
-    orbRef,
-    progressRef,
-    iconRef,
+    waveRef,
+    auraRef,
   }
 }

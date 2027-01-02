@@ -25,7 +25,7 @@ import { AudioBanner, LibraryBanner, LibraryNav, NonstopBanner, SearchBox } from
 import { useVibeHistory } from './useVibeHistory'
 import { PAGE_SIZE, useVibeCatalogue } from './useVibeCatalogue'
 import { useVibeAutoLoad } from './useVibeAutoLoad'
-import { useVibePullRefresh, VIBE_PTR_RING_CIRCUMFERENCE } from './useVibePullRefresh'
+import { useVibePullRefresh, VIBE_PTR_BAR_COUNT } from './useVibePullRefresh'
 import { exploreTracks, listeningProfile } from './homeRecommendations'
 import { loadYouTubeIframeApi } from './youtubePlayerAdapter'
 import { categoryItems, shuffleTracks } from './catalogue'
@@ -230,7 +230,6 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
   const roomBusy = useSocial(s => s.busy)
   const [section, setSection] = useState('home')
   const scrollRef = useRef(null)
-  const contentRef = useRef(null)
   const loadMoreSentinelRef = useRef(null)
   const [resumeRefreshToken, setResumeRefreshToken] = useState(0)
   const [nonstopSelected, setNonstopSelected] = useState(false)
@@ -393,7 +392,6 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
 
   const pullRefresh = useVibePullRefresh({
     scrollRef,
-    contentRef,
     enabled: !closing && !expanded,
     offline,
     onRefresh: handlePullRefresh,
@@ -403,56 +401,8 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
     data-state={closing ? 'closing' : 'open'} data-has-player={hasMiniPlayer}
     data-expanded={expanded} data-player-sheet={Boolean(sheetOpen && currentTrack) || undefined}
     aria-labelledby="jdlx-vibe-heading" aria-hidden={closing || undefined} inert={closing}>
-    <div
-      ref={pullRefresh.indicatorRef}
-      className="vibe-ptr"
-      data-theme={isLight ? 'light' : 'dark'}
-      data-state={pullRefresh.phase}
-      role="status"
-      aria-live="polite"
-    >
-      <span ref={pullRefresh.orbRef} className="vibe-ptr-orb" aria-hidden="true">
-        <svg className="vibe-ptr-ring" viewBox="0 0 28 28" aria-hidden="true">
-          <circle className="vibe-ptr-ring-track" cx="14" cy="14" r="11" />
-          <circle
-            ref={pullRefresh.progressRef}
-            className="vibe-ptr-ring-progress"
-            cx="14"
-            cy="14"
-            r="11"
-            strokeDasharray={VIBE_PTR_RING_CIRCUMFERENCE}
-            strokeDashoffset={pullRefresh.busy || pullRefresh.phase === 'done' || pullRefresh.phase === 'error' || pullRefresh.phase === 'offline' ? 0 : VIBE_PTR_RING_CIRCUMFERENCE}
-          />
-        </svg>
-        <span ref={pullRefresh.iconRef} className="vibe-ptr-icon" aria-hidden="true">
-          {pullRefresh.phase === 'done' ? (
-            <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
-              <path
-                className="vibe-ptr-check"
-                d="M2.6 7.3L5.6 10.3L11.4 3.9"
-                stroke="currentColor"
-                strokeWidth="2.1"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          ) : pullRefresh.phase === 'offline' ? (
-            <WifiOff size={13} strokeWidth={2.2} />
-          ) : pullRefresh.phase === 'error' ? (
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-              <path d="M6 2.5V6.7M6 9.3V9.4" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
-            </svg>
-          ) : pullRefresh.busy ? null : (
-            <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
-              <path d="M7 2.8V10.8M7 10.8L3.6 7.4M7 10.8L10.4 7.4" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          )}
-        </span>
-      </span>
-      <span className="sr-only">{pullRefresh.statusText}</span>
-    </div>
     <div ref={scrollRef} className="jdlx-vibe-scroll" onScroll={onCatalogueScroll} inert={expanded}>
-      <div ref={contentRef} className="vd-content">
+      <div className="vd-content">
         <header className="vd-header">
           <div className="vd-brand">
             <span className="vd-brand-mark" aria-hidden="true"><AudioLines size={22} strokeWidth={2.5} /></span>
@@ -511,6 +461,49 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
           )}
 
           <LibraryNav section={section === 'home' && !home ? 'explore' : section} select={selectSection} />
+          <div
+            ref={pullRefresh.indicatorRef}
+            className="vibe-ptr"
+            data-theme={isLight ? 'light' : 'dark'}
+            data-state={pullRefresh.phase}
+            role="status"
+            aria-live="polite"
+          >
+            <span ref={pullRefresh.auraRef} className="vibe-ptr-aura" aria-hidden="true" />
+            <span ref={pullRefresh.waveRef} className="vibe-ptr-wave-wrap" aria-hidden="true">
+              {pullRefresh.phase === 'done' ? (
+                <span className="vibe-ptr-status">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+                    <path
+                      className="vibe-ptr-check"
+                      d="M3 8.4L6.4 11.8L13 4.6"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </span>
+              ) : pullRefresh.phase === 'offline' ? (
+                <span className="vibe-ptr-status">
+                  <WifiOff size={15} strokeWidth={2.1} />
+                </span>
+              ) : pullRefresh.phase === 'error' ? (
+                <span className="vibe-ptr-status">
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                    <path d="M7 3V7.9M7 10.6V10.7" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+                  </svg>
+                </span>
+              ) : (
+                <span className="vibe-ptr-bars">
+                  {Array.from({ length: VIBE_PTR_BAR_COUNT }, (_, idx) => (
+                    <i key={idx} className="vibe-ptr-bar" />
+                  ))}
+                </span>
+              )}
+            </span>
+            <span className="sr-only">{pullRefresh.statusText}</span>
+          </div>
           {home && !offline && !closing && !room && !currentTrack && !queue.length &&
             <VibeResume key={uid} uid={uid} youtubeEnabled={youtubeEnabled} refreshToken={resumeRefreshToken} />}
           {home && !offline && !error && (
