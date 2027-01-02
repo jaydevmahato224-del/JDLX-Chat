@@ -1,6 +1,6 @@
 # JDLX Chat Google Play release
 
-Candidate **1.2.51 (54)** targets Android 16 (API 36) and supports API 24 and up. The public direct APK remains 1.2.50 (53). The first destination for the signed bundle is internal testing. Production approval depends on the checks below. See the [App content answers and verification notes](play-app-content.md).
+Candidate **1.2.52 (55)** targets Android 16 (API 36) and supports API 24 and up. The public direct APK remains 1.2.50 (53). The first destination for the signed bundle is internal testing. Production approval depends on the checks below. See the [App content answers and verification notes](play-app-content.md).
 
 ## Build and distribution
 
