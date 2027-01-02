@@ -97,12 +97,14 @@ export function useVibePullRefresh({
   const busyRef = useRef(false)
   const runIdRef = useRef(0)
   const cancelActiveRef = useRef(() => {})
+  const mountedRef = useRef(true)
 
   enabledRef.current = enabled
   offlineRef.current = offline
   onRefreshRef.current = onRefresh
 
   const updatePhase = (next) => {
+    if (!mountedRef.current) return
     phaseRef.current = next
     setPhase(prev => (prev === next ? prev : next))
   }
@@ -144,7 +146,10 @@ export function useVibePullRefresh({
 
     const clearInlineStyles = () => {
       const indicator = indicatorRef.current
-      if (indicator) indicator.style.height = ''
+      if (indicator) {
+        indicator.style.height = ''
+        indicator.dataset.state = ''
+      }
       const aura = auraRef.current
       if (aura) aura.style.opacity = ''
       const wave = waveRef.current
@@ -225,7 +230,10 @@ export function useVibePullRefresh({
       distance = 0
       hapticFired = false
       const indicator = indicatorRef.current
-      if (indicator) indicator.style.height = '0px'
+      if (indicator) {
+        indicator.style.height = '0px'
+        indicator.dataset.state = 'idle'
+      }
       const aura = auraRef.current
       if (aura) aura.style.opacity = '0'
       const wave = waveRef.current
@@ -321,7 +329,8 @@ export function useVibePullRefresh({
 
     const beginGesture = (mode, x, y, target) => {
       if (!enabledRef.current || busyRef.current) return false
-      if (scrollEl.scrollTop > 2) return false
+      // Allow slight scroll tolerance (iOS Safari sometimes reports 0.5-1px)
+      if (scrollEl.scrollTop > 3) return false
       if (isInteractivePullBlock(target, mode === 'touch')) return false
       if (hasScrollableAncestor(target, scrollEl)) return false
       activeMode = mode
@@ -340,7 +349,8 @@ export function useVibePullRefresh({
       const deltaX = x - startX
 
       if (!engaged) {
-        if (scrollEl.scrollTop > 2 || deltaY < -8) {
+        // Reject if scrolled down or user pulled up
+        if (scrollEl.scrollTop > 3 || deltaY < -8) {
           rejected = true
           return
         }
@@ -465,6 +475,7 @@ export function useVibePullRefresh({
     scrollEl.addEventListener('pointerdown', onPointerDown, { passive: true })
 
     return () => {
+      mountedRef.current = false
       cancelActiveRef.current = () => {}
       cancelActive()
       scrollEl.removeEventListener('touchstart', onTouchStart)
