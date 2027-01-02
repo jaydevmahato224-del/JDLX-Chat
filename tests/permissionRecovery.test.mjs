@@ -276,3 +276,34 @@ test('revocation while refining a GPS fix discards the earlier sample and stops 
   await assert.rejects(app.getCurrentLocation(), { code: 'denied' })
   assert.equal(cleared, 17)
 })
+
+test('Add Friend uses the current handle for both Android invite intents and the web link', async t => {
+  const opened = []
+  const app = await setup(t, { native: true, plugins: { Contacts: {
+    openSmsInvite: async data => opened.push(data),
+    openWhatsAppInvite: async data => opened.push(data),
+  } } })
+  const message = app.buildInviteMessage({
+    recipientName: 'Friend', chatUser: { username: 'current_handle' }, inviteInfo: { username: 'old_handle' },
+  })
+  assert.match(message, /Hi Friend, .*https:\/\/jdlx-chat\.vercel\.app\/chat\/login\?ref=@current_handle$/)
+  assert.doesNotMatch(message, /old_handle/)
+  assert.equal(await app.inviteViaSms({ phone: '+91 98765-00123', message }), true)
+  assert.equal(await app.inviteViaWhatsApp({ phone: '09876500123', message }), true)
+  assert.deepEqual(opened, [{ phone: '9876500123', message }, { phone: '9876500123', message }])
+})
+
+test('a failed phonebook read does not look like a successful empty sync', async t => {
+  let response = {}
+  const app = await setup(t, { native: true, plugins: { Contacts: {
+    checkPermission: async () => ({ granted: true }),
+    getContacts: async () => response,
+  } } })
+  await assert.rejects(app.readNativeDeviceContacts(), /Could not read/)
+  response = { contacts: [] }
+  assert.deepEqual((await app.readNativeDeviceContacts()).contacts, [])
+  response = { contacts: [
+    { phone: '+91 98765-00001' }, { name: 'Friend', phone: '9876500001' }, { phone: '123' },
+  ] }
+  assert.deepEqual((await app.readNativeDeviceContacts()).contacts, [{ name: 'Friend', phone: '9876500001' }])
+})

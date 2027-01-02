@@ -1,3 +1,4 @@
+import { acceptsTrack, vibeProviders } from './vibeProviders'
 import { create } from 'zustand'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
@@ -71,8 +72,27 @@ let autoReady = false
 let leftChat = false
 const playbackKey = room => JSON.stringify([room.id, room.track_id, room.anchor_ms, room.position_ms])
 const scoped = room => room.mode === 'together' ? pairContext(room.room_id) : {}
-const withProviders = body => useChatStore.getState().featureFlags?.music_youtube
-  ? { ...body, providers: ['b2', 'youtube'] } : body
+const withProviders = body => {
+  const providers = vibeProviders(useChatStore.getState().featureFlags)
+  return providers ? { ...body, providers } : body
+}
+
+// Keep room membership and queue positions intact when a provider is disabled.
+// Recheck late responses too, since they may predate the latest flag refresh.
+function restrictRoom(room, providers) {
+  const track = acceptsTrack(providers, room.track) ? room.track : null
+  const queue = room.queue.map(item => item.unavailable || acceptsTrack(providers, item)
+    ? item : { id: item.id, unavailable: true })
+  return { ...room, track, queue, lyricsVersion: track ? room.lyricsVersion : undefined }
+}
+
+export function applyPlaybackProviders(providers) {
+  vibePlayer.setPlaybackProviders(providers)
+  const { room } = get()
+  if (!room) return
+  set({ room: restrictRoom(room, providers) })
+  return syncRoom()
+}
 // Server-side same-chat gate proof: only claim chat presence while this
 // device is actually viewing the session's original direct chat.
 const inTogetherChat = room => room?.mode === 'together' &&
@@ -305,12 +325,12 @@ function receive(data, start, polled = false) {
   }
   reconnecting = false
   lastSync = performance.now()
-  const room = {
+  const room = restrictRoom({
     ...data, requested: start, ...clockSample(prev, start, lastSync, data),
     lyricsVersion: data.track?.lyrics_version,
     track: normalizeVibeTrack(data.track),
-    queue: data.queue.map(t => t.unavailable ? t : normalizeVibeTrack(t)),
-  }
+    queue: data.queue.map(t => t.unavailable ? t : normalizeVibeTrack(t)).filter(Boolean),
+  }, vibeProviders(useChatStore.getState().featureFlags))
   if (!prev) vibePlayer.setRoom({
     id: room.id, together: room.mode === 'together', ended, open: () => openMusic('room'),
     interrupt: () => { needTap = true; set({ connection: 'Tap to resume' }) },

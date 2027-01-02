@@ -13,9 +13,9 @@ const sections = [
   ['most', 'Most played', Flame],
 ]
 
-export function LibraryNav({ section, select }) {
+export function LibraryNav({ section, select, youtubeOnly }) {
   return <nav className="vd-library-nav" aria-label="Music library">
-    {sections.map(([id, label, Icon]) => (
+    {sections.filter(([id]) => !youtubeOnly || id !== 'audio').map(([id, label, Icon]) => (
       <button key={id} type="button" aria-pressed={section === id}
         onClick={event => {
           select(id)

@@ -64,7 +64,7 @@ test('socialStore gates providers by music_youtube flag and preserves legacy pay
   installDomShims(t)
   const mod = await loadVirtualJsxModule(`
     export { useChatStore } from './src/store/useChatStore.js'
-    export { useSocial, startTogether, syncRoom, command, resetSocial } from './src/vibe/socialStore.js'
+    export { useSocial, startTogether, syncRoom, command, resetSocial, applyPlaybackProviders } from './src/vibe/socialStore.js'
     export { resolveMusic } from './src/vibe/vibeApi.js'
     export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
     export { supabase } from './src/utils/supabaseClient.js'
@@ -99,7 +99,7 @@ test('socialStore gates providers by music_youtube flag and preserves legacy pay
         expires_ms: Date.now() + 3600_000,
         track_id: YT_TRACK.id,
         track: YT_TRACK,
-        queue: [],
+        queue: [{ id: 'manual_audio', title: 'Stored audio' }],
         members: [{ id: 1, name: 'Host' }, { id: 2, name: 'Peer' }],
       },
     })
@@ -115,6 +115,15 @@ test('socialStore gates providers by music_youtube flag and preserves legacy pay
 
   await mod.command('play')
   assert.deepEqual(bodies.at(-1).providers, ['b2', 'youtube'])
+
+  assert.equal(mod.useSocial.getState().room.queue[0].title, 'Stored audio')
+  mod.useChatStore.setState({ featureFlags: { music_listen: true, music_chat_listen: true, music_youtube: true, vibe_youtube_only: true } })
+  const pending = mod.applyPlaybackProviders(['youtube'])
+  assert.deepEqual(mod.useSocial.getState().room.queue, [{ id: 'manual_audio', unavailable: true }])
+  await pending
+  assert.equal(mod.useSocial.getState().room.track.id, YT_TRACK.id)
+  assert.deepEqual(mod.useSocial.getState().room.queue, [{ id: 'manual_audio', unavailable: true }])
+  assert.deepEqual(bodies.at(-1).providers, ['youtube'])
 
   // resolveMusic keeps legacy body when providers omitted.
   await mod.resolveMusic(YT_TRACK.id, { use: 'share' })

@@ -110,10 +110,11 @@ def allow_youtube_for_request(flags, raw_providers):
     return bool(flags.get("music_youtube")) and (YOUTUBE_PROVIDER in parse_requested_providers(raw_providers))
 
 
-def licensed(ids, use, *, lyrics=False, allow_youtube=False):
+def licensed(ids, use, *, flags, lyrics=False, allow_youtube=False):
     """One bounded catalogue lookup. Never join identities to stream metrics."""
     if not ids:
         return {}
+    allow_b2 = not flags["vibe_youtube_only"]
     with closing(_open_ready_vibe_db()) as conn:
         require(not _vibe_unavailable_response(_read_settings(conn)), "Music is currently unavailable.", 503)
         markers = ",".join("?" for _ in ids)
@@ -126,13 +127,13 @@ def licensed(ids, use, *, lyrics=False, allow_youtube=False):
                    l.license_url, l.attribution_text, l.source_name, l.source_landing_url
             FROM vibe_tracks t JOIN vibe_track_licenses l ON l.track_id=t.id
             WHERE t.id IN ({markers}) AND t.status='published' AND t.is_active=1
-              AND l.license_status='verified' AND {permitted_sql(use, allow_youtube=allow_youtube)}""", tuple(ids)).fetchall()
+              AND l.license_status='verified' AND {permitted_sql(use, allow_b2=allow_b2, allow_youtube=allow_youtube)}""", tuple(ids)).fetchall()
         return {r["id"]: {**_public_track_payload(row_to_dict(r)),
                 **({"lyrics_version": r["lyrics_version"]} if lyrics else {})} for r in rows}
 
 
-def checked_track(tid, use, *, allow_youtube=False):
-    track = licensed([track_id(tid)], use, allow_youtube=allow_youtube).get(tid)
+def checked_track(tid, use, *, flags, allow_youtube=False):
+    track = licensed([track_id(tid)], use, flags=flags, allow_youtube=allow_youtube).get(tid)
     require(track, "This track is no longer available for this use.", 404)
     return track
 
@@ -191,18 +192,17 @@ def authorize_stream(uid, tid, context):
                 check_stream(uid, room, members, flags, context)
         # A share is an encrypted, transferable reference to a catalogue track.
         # No recipient, room, ciphertext or caption is sent to Vibe.
-    return use
+    return use, flags
 
 
 @music_bp.post("/resolve")
 @stateless_endpoint
 def resolve(uid, body):
     tid = track_id(body.get("track_id"))
-    with closing(get_db()) as db:
-        allow_youtube = allow_youtube_for_request(_load_feature_flags(db.cursor()), body.get("providers"))
-    use = authorize_stream(uid, tid, body)
+    use, flags = authorize_stream(uid, tid, body)
+    allow_youtube = allow_youtube_for_request(flags, body.get("providers"))
     # Chat DB is already closed before querying the remote Vibe database.
-    return checked_track(tid, use, allow_youtube=allow_youtube)
+    return checked_track(tid, use, flags=flags, allow_youtube=allow_youtube)
 
 
 @music_bp.get("/profiles/<int:owner>")
@@ -225,7 +225,7 @@ def set_song(uid, body):
         tid = body["track_id"]
         if tid is not None:
             # Verify track against remote Vibe DB with zero Chat DB permit held.
-            checked_track(tid, use)
+            checked_track(tid, use, flags=flags)
     with closing(get_db()) as db:
         committed = False
         try:

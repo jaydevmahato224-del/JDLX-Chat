@@ -6,6 +6,7 @@
  * any audio URLs/files persistently in browser storage.
  */
 
+import { acceptsTrack } from './vibeProviders'
 import { apiFetch } from '../utils/apiFetch'
 import { isValidYouTubeVideoId } from './youtubePlayerAdapter'
 import {
@@ -35,6 +36,7 @@ export {
 }
 
 export async function fetchVibeCategories({ providers, minDurationMs, maxDurationMs, signal } = {}) {
+  if (Array.isArray(providers) && !providers.length) return []
   const params = new URLSearchParams()
   if (providers) params.set('providers', Array.isArray(providers) ? providers.join(',') : String(providers))
   if (typeof minDurationMs === 'number' && Number.isFinite(minDurationMs) && minDurationMs >= 0) {
@@ -84,6 +86,7 @@ export async function fetchVibeTracks({
   limit = 24,
   signal,
 } = {}) {
+  if (Array.isArray(providers) && !providers.length) return { tracks: [], page, limit, more: false }
   const params = new URLSearchParams()
   params.set('page', String(Math.max(1, page)))
   params.set('limit', String(Math.max(1, Math.min(50, limit))))
@@ -135,7 +138,7 @@ export async function fetchVibeTracks({
   const rawTracks = Array.isArray(payload?.data?.tracks) ? payload.data.tracks : []
   const pageLimit = Number(payload?.data?.limit || limit)
   return {
-    tracks: rawTracks.map(normalizeVibeTrack).filter(Boolean),
+    tracks: rawTracks.map(normalizeVibeTrack).filter(track => acceptsTrack(providers, track)),
     page: Number(payload?.data?.page || page),
     limit: pageLimit,
     more: rawTracks.length >= pageLimit && page < 200,
@@ -227,5 +230,7 @@ export async function resolveMusic(trackId, social, signal, providers) {
   const body = { track_id: trackId, ...social }
   if (Array.isArray(providers) && providers.length > 0) body.providers = providers
   const raw = await musicApi('/resolve', body, 'POST', signal)
-  return { ...normalizeVibeTrack(raw), social }
+  const track = normalizeVibeTrack(raw)
+  if (!track || (providers && !acceptsTrack(providers, track))) throw new Error('This song is currently unavailable.')
+  return { ...track, social }
 }

@@ -72,11 +72,11 @@ from vibe.youtube import (
     YOUTUBE_PROVIDER,
     extract_youtube_playlist_id,
     extract_youtube_video_id,
-    is_music_youtube_enabled,
     is_youtube_only_track_row,
     is_youtube_track_row,
     parse_requested_providers,
     playable_track_sql,
+    playback_flags,
     youtube_embed_url,
     youtube_watch_url,
 )
@@ -356,20 +356,18 @@ def _vibe_unavailable_response(settings: dict[str, object]):
     return None
 
 
-def _resolve_client_providers(raw_providers=None, *, allow_youtube_context=True):
+def _resolve_client_providers(raw_providers=None, *, flags=None):
     """Resolve effective `(allow_b2, allow_youtube)` for a request.
 
-    Legacy callers omit `providers` and never touch the Chat feature-flag DB.
+    Legacy callers are audio-only and get no results in YouTube-only mode.
     YouTube tracks are eligible only when the caller explicitly advertises
     `youtube` AND `music_youtube` is enabled AND context permits it.
     """
     requested = parse_requested_providers(raw_providers)
-    allow_b2 = B2_PROVIDER in requested
-    allow_youtube = (
-        allow_youtube_context
-        and YOUTUBE_PROVIDER in requested
-        and is_music_youtube_enabled()
-    )
+    if flags is None:
+        flags = playback_flags()
+    allow_b2 = B2_PROVIDER in requested and not flags["vibe_youtube_only"]
+    allow_youtube = YOUTUBE_PROVIDER in requested and flags["music_youtube"]
     return allow_b2, allow_youtube
 
 
@@ -793,6 +791,7 @@ def _parse_duration_bounds() -> tuple[int | None, int | None]:
 @chat_token_required
 def list_public_categories():
     """Return only enabled categories that contain published, verified tracks."""
+    allow_b2, allow_youtube = _resolve_client_providers(request.args.get("providers"))
     conn = None
     try:
         conn = _open_ready_vibe_db()
@@ -800,7 +799,6 @@ def list_public_categories():
         blocked = _vibe_unavailable_response(settings)
         if blocked:
             return blocked
-        allow_b2, allow_youtube = _resolve_client_providers(request.args.get("providers"))
         media_sql = playable_track_sql("t", allow_b2=allow_b2, allow_youtube=allow_youtube)
         min_dur, max_dur = _parse_duration_bounds()
         dur_clauses = []
@@ -866,7 +864,7 @@ def list_published_tracks():
     if use:
         if use not in USES:
             return _attach_no_store(error_response("Unsupported music use", 400))
-        clauses.append(permitted_sql(use, allow_youtube=allow_youtube))
+        clauses.append(permitted_sql(use, allow_b2=allow_b2, allow_youtube=allow_youtube))
     if use == "listen" and request.args.get("lyrics") == "1":
         clauses.append(f"{VERSION_SQL} IS NOT NULL")
     clauses.append("(l.usage_mask & 1) = 1")
@@ -1012,6 +1010,7 @@ def get_published_track(track_id: str):
     if not safe_id:
         return _attach_no_store(error_response("Invalid track ID", 400))
 
+    allow_b2, allow_youtube = _resolve_client_providers(request.args.get("providers"))
     conn = None
     try:
         conn = _open_ready_vibe_db()
@@ -1020,7 +1019,6 @@ def get_published_track(track_id: str):
         if blocked:
             return blocked
 
-        allow_b2, allow_youtube = _resolve_client_providers(request.args.get("providers"))
         media_sql = playable_track_sql("t", allow_b2=allow_b2, allow_youtube=allow_youtube)
         row = conn.execute(
             f"""
@@ -1067,9 +1065,8 @@ def create_stream_session(track_id: str):
         return _attach_no_store(error_response("Invalid stream request", 400))
     usage_check = f"(l.usage_mask & 1) = 1 AND {dual_verified_sql('l')}"
     is_social = "social" in body
-    # Legacy callers omit `providers` and never hit the Chat feature-flag table.
     raw_providers = body["providers"] if "providers" in body else request.args.get("providers")
-    allow_b2, allow_youtube = _resolve_client_providers(raw_providers, allow_youtube_context=True)
+    flags = None
     if is_social:
         allowed, retry_after = check_vibe_rate_limit_status("social_stream", uid, max_requests=60, window_seconds=60)
         if not allowed:
@@ -1080,10 +1077,15 @@ def create_stream_session(track_id: str):
             )
         from social_music import authorize_stream, MusicError
         try:
-            use = authorize_stream(int(uid), safe_id, body["social"])
-            usage_check = permitted_sql(use, allow_youtube=allow_youtube)
+            use, flags = authorize_stream(int(uid), safe_id, body["social"])
         except MusicError as exc:
             return _attach_no_store(error_response(str(exc), exc.code))
+
+    allow_b2, allow_youtube = _resolve_client_providers(raw_providers, flags=flags)
+    if not allow_b2 and not allow_youtube:
+        return _attach_no_store(error_response("Track not available for streaming", 404))
+    if is_social:
+        usage_check = permitted_sql(use, allow_b2=allow_b2, allow_youtube=allow_youtube)
 
     b2_cfg = None
     b2_cfg_error = None

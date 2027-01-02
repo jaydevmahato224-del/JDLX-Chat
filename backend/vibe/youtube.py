@@ -212,14 +212,14 @@ def playable_track_sql(table_alias: str = "t", *, allow_b2: bool = True, allow_y
     return "1 = 0"
 
 
-def is_music_youtube_enabled() -> bool:
-    """Read `music_youtube` from the Chat feature flags table; fail closed."""
+def playback_flags() -> dict:
+    """Read both provider switches together, before opening the Vibe DB."""
     try:
-        from chat_innovation_routes import _is_feature_enabled
+        from chat_innovation_routes import _load_feature_flags
         from database import get_db
 
         with closing(get_db()) as db:
-            return bool(_is_feature_enabled(db.cursor(), "music_youtube"))
+            return _load_feature_flags(db.cursor())
     except Exception as exc:
-        logger.warning("Could not verify music_youtube feature flag: %s", type(exc).__name__)
-        return False
+        logger.warning("Could not verify Vibe playback flags: %s", type(exc).__name__)
+        return {"vibe_youtube_only": True, "music_youtube": False}

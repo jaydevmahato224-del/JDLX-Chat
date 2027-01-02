@@ -433,21 +433,30 @@ export function VibeSettingsTab({
   onNotify,
   youtubePlaybackEnabled = null,
   canToggleYoutubePlayback = false,
-  togglingYoutubePlayback = false,
+  youtubeOnly = null,
+  loadingFlags = false,
+  pendingFlag,
+  onReloadFlags,
+  onToggleYoutubeOnly,
   onToggleYoutubePlayback,
 }) {
   const [settings, setSettings] = useState(null)
+  const [loadError, setLoadError] = useState('')
+  const [reload, setReload] = useState(0)
   const [canEdit, setCanEdit] = useState(false)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
+    let active = true
     getVibeSettings().then((res) => {
-      if (res.success) {
-        setSettings(res.data?.settings)
+      if (!active) return
+      if (res.success && res.data?.settings) {
+        setSettings(res.data.settings)
         setCanEdit(Boolean(res.data?.can_edit))
-      } else onNotify('error', res.error)
+      } else setLoadError(res.error || 'Could not load Vibe settings.')
     })
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+    return () => { active = false }
+  }, [reload])
 
   const handleSave = async (e) => {
     e.preventDefault()
@@ -462,49 +471,64 @@ export function VibeSettingsTab({
     }
   }
 
-  if (!settings) {
-    return <div className={`${CARD_CLS} text-xs text-slate-400 py-8 text-center`}>Loading Vibe settings…</div>
-  }
-
   return (
     <div className="space-y-4">
       <div className={CARD_CLS}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h3 className="text-base font-black text-white">YouTube Playback Rollout</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Controls the live <code>music_youtube</code> feature flag. Even when ON, only <strong>published</strong> tracks with dual rights verified and <strong>On-demand streaming</strong> granted appear in Vibe.
-            </p>
-          </div>
-          {onToggleYoutubePlayback && (
+        <h3 className="text-base font-black text-white">Listener playback</h3>
+        <p className="mt-1 text-xs text-slate-400">These switches save immediately. Only published tracks with both rights verified and streaming permission can play.</p>
+        {[
+          {
+            key: 'music_youtube', label: 'YouTube Playback', enabled: youtubePlaybackEnabled,
+            toggle: onToggleYoutubePlayback,
+            description: 'Allow eligible videos to play through the embedded YouTube player.',
+          },
+          {
+            key: 'vibe_youtube_only', label: 'YouTube only', enabled: youtubeOnly,
+            toggle: onToggleYoutubeOnly,
+            description: 'Hide manual uploads and all imported audio from listeners. Tracks and licences stay in the admin panel. Turn this off to restore eligible audio.',
+          },
+        ].map(({ key, label, enabled, toggle, description }) => (
+          <div key={key} className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
+            <div className="min-w-0 flex-1 basis-56">
+              <strong className="text-sm text-white">{label}</strong>
+              <p id={key + '-help'} className="mt-1 text-xs text-slate-400">{description}</p>
+            </div>
             <button
-              type="button"
-              role="switch"
-              aria-checked={Boolean(youtubePlaybackEnabled)}
-              disabled={!canToggleYoutubePlayback || togglingYoutubePlayback || youtubePlaybackEnabled === null}
-              onClick={onToggleYoutubePlayback}
-              className={`inline-flex shrink-0 items-center justify-center rounded-xl px-3.5 py-2 text-xs font-black transition disabled:opacity-50 cursor-pointer ${
-                youtubePlaybackEnabled
-                  ? 'bg-emerald-500 text-black hover:bg-emerald-400'
+              type="button" role="switch" aria-label={label} aria-describedby={key + '-help'}
+              aria-checked={Boolean(enabled)}
+              disabled={!canToggleYoutubePlayback || loadingFlags || Boolean(pendingFlag) || enabled === null ||
+                (key === 'vibe_youtube_only' && !enabled && !youtubePlaybackEnabled)}
+              onClick={toggle}
+              className={`inline-flex min-h-11 shrink-0 items-center justify-center rounded-xl px-3.5 py-2 text-xs font-black transition disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer ${
+                enabled ? 'bg-emerald-500 text-black hover:bg-emerald-400'
                   : 'border border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
               }`}
             >
-              {togglingYoutubePlayback
-                ? 'Updating…'
-                : youtubePlaybackEnabled === null
-                  ? 'Status unavailable'
-                  : youtubePlaybackEnabled
-                    ? 'YouTube Playback · ON'
-                    : 'YouTube Playback · OFF'}
+              {pendingFlag === key ? 'Updating…' : enabled === null ? 'Status unavailable' : enabled ? 'ON' : 'OFF'}
             </button>
-          )}
+          </div>
+        ))}
+        <div className="mt-3 text-xs text-amber-300" role="status">
+          {!loadingFlags && (youtubeOnly === null || youtubePlaybackEnabled === null) &&
+            <button type="button" className="underline" disabled={Boolean(pendingFlag)} onClick={onReloadFlags}>Reload playback settings</button>}
+          {!canToggleYoutubePlayback && <p>Requires super_admin, admin, or manager role to change playback.</p>}
+          {youtubeOnly && <p>Audio-only profile songs, mood songs and music statuses are paused while this is on.</p>}
+          {youtubeOnly && youtubePlaybackEnabled && <p>Turning off YouTube Playback now will leave the catalogue empty.</p>}
+          {youtubePlaybackEnabled === false && <p>{youtubeOnly
+            ? 'No songs are available. Enable YouTube Playback or turn off YouTube only.'
+            : 'Enable YouTube Playback first to switch to YouTube only.'}</p>}
         </div>
-        {!canToggleYoutubePlayback && youtubePlaybackEnabled !== null && (
-          <p className="mt-2 text-[11px] text-amber-300">Requires super_admin, admin, or manager role to toggle.</p>
-        )}
       </div>
 
-      <form onSubmit={handleSave} className="space-y-4">
+      {!settings ? (
+        <div className={`${CARD_CLS} text-xs text-slate-400 py-8 text-center`}>
+          {loadError || 'Loading Vibe settings…'}
+          {loadError && <button type="button" className="ml-2 underline" onClick={() => {
+            setLoadError('')
+            setReload(n => n + 1)
+          }}>Retry</button>}
+        </div>
+      ) : <form onSubmit={handleSave} className="space-y-4">
       <div className={CARD_CLS}>
         <h3 className="text-lg font-black text-white">JDLX Vibe Settings</h3>
         <p className="text-xs text-slate-400 mt-0.5">
@@ -577,7 +601,7 @@ export function VibeSettingsTab({
           </button>
         </div>
         </div>
-      </form>
+      </form>}
     </div>
   )
 }

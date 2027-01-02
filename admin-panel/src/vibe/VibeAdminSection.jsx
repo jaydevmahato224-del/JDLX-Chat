@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   AudioWaveform,
@@ -55,8 +55,11 @@ export default function VibeAdminSection() {
   const [overview, setOverview] = useState(null)
   const [statusData, setStatusData] = useState(null)
   const [categories, setCategories] = useState([])
-  const [youtubePlaybackEnabled, setYoutubePlaybackEnabled] = useState(null)
-  const [togglingYoutubePlayback, setTogglingYoutubePlayback] = useState(false)
+  const [playbackFlags, setPlaybackFlags] = useState({})
+  const [pendingFlag, setPendingFlag] = useState(null)
+  const playbackRevision = useRef(0)
+  const youtubePlaybackEnabled = playbackFlags.music_youtube ?? null
+  const youtubeOnly = playbackFlags.vibe_youtube_only ?? null
   const [loading, setLoading] = useState(false)
   const [notice, setNotice] = useState(null)
 
@@ -65,6 +68,7 @@ export default function VibeAdminSection() {
   }, [])
 
   const loadCore = useCallback(async () => {
+    const revision = ++playbackRevision.current
     setLoading(true)
     const [ovRes, stRes, catRes, flagRes] = await Promise.all([
       getVibeOverview(),
@@ -76,11 +80,12 @@ export default function VibeAdminSection() {
     if (ovRes.success) setOverview(ovRes.data)
     if (stRes.success) setStatusData(stRes.data)
     if (catRes.success) setCategories(catRes.data?.categories || [])
-    if (flagRes?.success) {
-      const rawFlags = flagRes.data?.flags ?? flagRes.data
-      if (rawFlags && typeof rawFlags === 'object' && !Array.isArray(rawFlags) && 'music_youtube' in rawFlags) {
-        setYoutubePlaybackEnabled(Boolean(rawFlags.music_youtube))
-      }
+    if (revision === playbackRevision.current) {
+      const raw = flagRes?.success && (flagRes.data?.flags ?? flagRes.data)
+      setPlaybackFlags({
+        music_youtube: typeof raw?.music_youtube === 'boolean' ? raw.music_youtube : null,
+        vibe_youtube_only: typeof raw?.vibe_youtube_only === 'boolean' ? raw.vibe_youtube_only : null,
+      })
     }
     if (!ovRes.success) notify('error', ovRes.error)
   }, [notify])
@@ -105,24 +110,31 @@ export default function VibeAdminSection() {
   const roleName = String(overview?.role || statusData?.role || '').trim().toLowerCase()
   const canToggleYoutubePlayback = ['super_admin', 'admin', 'manager'].includes(roleName)
 
-  const handleToggleYoutubePlayback = useCallback(async () => {
-    if (togglingYoutubePlayback || youtubePlaybackEnabled === null) return
-    const nextEnabled = !youtubePlaybackEnabled
-    setTogglingYoutubePlayback(true)
-    const res = await postAdminFeatureFlag({ flagKey: 'music_youtube', enabled: nextEnabled })
-    setTogglingYoutubePlayback(false)
-    if (!res.success) {
-      notify('error', res.error || 'Could not update YouTube playback flag.')
-      return
+  const togglePlayback = async flagKey => {
+    const current = playbackFlags[flagKey]
+    if (!canToggleYoutubePlayback || pendingFlag || loading || typeof current !== 'boolean') return
+    const only = flagKey === 'vibe_youtube_only'
+    if (only && !current && !youtubePlaybackEnabled) return
+    const enabled = !current
+    playbackRevision.current++
+    setPendingFlag(flagKey)
+    try {
+      const res = await postAdminFeatureFlag({ flagKey, enabled })
+      if (!res.success || res.data?.flag_key !== flagKey || res.data?.enabled !== enabled) {
+        throw new Error(res.error || 'Could not confirm the playback setting. Refresh and try again.')
+      }
+      setPlaybackFlags(previous => ({ ...previous, [flagKey]: enabled }))
+      notify('success', only
+        ? enabled ? 'Listeners can now play only eligible YouTube embeds.' : 'Published, verified audio is available again.'
+        : enabled ? 'YouTube playback is on.' : 'YouTube playback is off.')
+    } catch (err) {
+      notify('error', err.message || 'Could not update playback settings.')
+    } finally {
+      playbackRevision.current++
+      setPendingFlag(null)
     }
-    setYoutubePlaybackEnabled(nextEnabled)
-    notify(
-      'success',
-      nextEnabled
-        ? 'YouTube playback (music_youtube) is now ON. Published, streaming-verified YouTube tracks will appear in Vibe.'
-        : 'YouTube playback (music_youtube) is now OFF. YouTube tracks are hidden from listeners.',
-    )
-  }, [togglingYoutubePlayback, youtubePlaybackEnabled, notify])
+  }
+  const handleToggleYoutubePlayback = () => togglePlayback('music_youtube')
 
   return (
     <div className="min-w-0 space-y-4 sm:space-y-5">
@@ -190,6 +202,13 @@ export default function VibeAdminSection() {
         })}
       </nav>
 
+      {youtubeOnly && activeTab !== 'settings' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+          <span>YouTube only is on. Manual uploads and imported audio are hidden from listeners.</span>
+          <button type="button" className="font-bold underline" onClick={() => setActiveTab('settings')}>Manage playback</button>
+        </div>
+      )}
+
       {youtubePlaybackEnabled === false && ['overview', 'youtube', 'tracks', 'licenses'].includes(activeTab) && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
           <span className="flex min-w-0 items-start gap-2 break-words">
@@ -201,11 +220,11 @@ export default function VibeAdminSection() {
           {canToggleYoutubePlayback ? (
             <button
               type="button"
-              disabled={togglingYoutubePlayback}
+              disabled={Boolean(pendingFlag) || loading}
               onClick={handleToggleYoutubePlayback}
               className="inline-flex shrink-0 items-center justify-center rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-black text-black hover:bg-amber-400 transition disabled:opacity-50 cursor-pointer"
             >
-              {togglingYoutubePlayback ? 'Enabling…' : 'Enable YouTube Playback'}
+              {pendingFlag === 'music_youtube' ? 'Enabling…' : 'Enable YouTube Playback'}
             </button>
           ) : (
             <button
@@ -305,7 +324,11 @@ export default function VibeAdminSection() {
           onNotify={notify}
           youtubePlaybackEnabled={youtubePlaybackEnabled}
           canToggleYoutubePlayback={canToggleYoutubePlayback}
-          togglingYoutubePlayback={togglingYoutubePlayback}
+          youtubeOnly={youtubeOnly}
+          pendingFlag={pendingFlag}
+          loadingFlags={loading}
+          onReloadFlags={loadCore}
+          onToggleYoutubeOnly={() => togglePlayback('vibe_youtube_only')}
           onToggleYoutubePlayback={handleToggleYoutubePlayback}
         />
       )}

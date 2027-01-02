@@ -7,7 +7,7 @@
  *
  * Lifecycle methods:
  *   load(videoId, options), play(), pause(), seekTo(seconds, allowSeekAhead),
- *   getCurrentTime(), getDuration(), setMuted(muted), setVolume(volume), destroy()
+ *   getCurrentTime(), getDuration(), setMuted(muted), getVolume(), setVolume(volume), destroy()
  *
  * Volume follows HTMLAudioElement convention (normalized 0..1 float) and is
  * mapped to YouTube's integer 0..100 range internally.
@@ -616,6 +616,16 @@ export class YouTubePlayerAdapter {
     if (this._destroyed || !this._player || !this._ready) return
     if (this._muted) this._player.mute?.()
     else this._player.unMute?.()
+  }
+
+  getVolume() {
+    if (this.isReady()) {
+      try {
+        const level = this._player.getVolume?.()
+        if (Number.isFinite(level)) return clamp(level / 100, 0, 1)
+      } catch { /* iframe may be detaching */ }
+    }
+    return this._volume
   }
 
   setVolume(volume) {

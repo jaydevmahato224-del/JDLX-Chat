@@ -148,10 +148,10 @@ def create_pair(db, uid, body, tid):
     if active:
         room, me, members = session_access(db, uid, active["id"])
         _live(room, members, now)
-        return dict(_preview(room, me, licensed([room["track_id"]], "listen", allow_youtube=allow_youtube)), existing=True)
+        return dict(_preview(room, me, licensed([room["track_id"]], "listen", flags=flags, allow_youtube=allow_youtube)), existing=True)
     require(check_vibe_rate_limit("together_invite", f"{uid}:{rid}", 2, 120),
             "Wait before inviting again.", 429)
-    tracks = licensed([tid], "listen", lyrics=flags.get("music_lyrics"), allow_youtube=allow_youtube)
+    tracks = licensed([tid], "listen", flags=flags, lyrics=flags.get("music_lyrics"), allow_youtube=allow_youtube)
     require(tid in tracks, "Song unavailable.", 404)
     duration = tracks[tid].get("duration_ms") or 21600_000
     position = integer(body.get("position_ms", 0), duration - 1, 0)
@@ -195,7 +195,7 @@ def pair_action(db, uid, body, room, me, members, action, flags):
     tid = room["track_id"]
     allow_youtube = allow_youtube_for_request(flags, body.get("providers"))
     if action == "preview":
-        return _preview(room, me, licensed([tid], "listen", allow_youtube=allow_youtube))
+        return _preview(room, me, licensed([tid], "listen", flags=flags, allow_youtube=allow_youtube))
     if action in ("join", "decline"):
         require(not joined)
     else:
@@ -203,7 +203,7 @@ def pair_action(db, uid, body, room, me, members, action, flags):
         if action != "claim":
             _lease(state, uid, body)
     if action == "lyrics":
-        require(both and flags.get("music_lyrics") and body.get("track_id") == tid)
+        require(not flags["vibe_youtube_only"] and both and flags.get("music_lyrics") and body.get("track_id") == tid)
         version = body.get("version")
         require(isinstance(version, str) and re.fullmatch("[a-f0-9]{32}", version))
         return _lyrics(tid, version)
@@ -222,11 +222,11 @@ def pair_action(db, uid, body, room, me, members, action, flags):
     ids = {tid, *json.loads(room["queue_json"])}
     if action in ("change", "enqueue"):
         ids.add(track_id(body.get("track_id")))
-    tracks = {} if action in EXIT else licensed(ids, "listen", lyrics=flags.get("music_lyrics"),
+    tracks = {} if action in EXIT else licensed(ids, "listen", flags=flags, lyrics=flags.get("music_lyrics"),
                                                  allow_youtube=allow_youtube)
     if (action not in EXIT and not allow_youtube and flags.get("music_youtube")
             and tid not in tracks
-            and tid in licensed([tid], "listen", allow_youtube=True)):
+            and tid in licensed([tid], "listen", flags=flags, allow_youtube=True)):
         require(False, "Update the app to play YouTube tracks in Vibe Together.", 409)
     change = action != "sync"
     if action in EXIT:

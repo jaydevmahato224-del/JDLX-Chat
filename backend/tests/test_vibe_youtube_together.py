@@ -328,3 +328,29 @@ def test_interleaved_chat_heartbeats_survive_sync_and_quality(client, yt_social_
         assert saved["chat_seen"][str(b)] == peer_seen[-1]
         assert saved["chat_seen"][str(a)] > state["chat_seen"][str(a)]
     assert saved["quality"] == "medium"
+
+
+def test_youtube_only_hides_an_active_recording_without_breaking_room_exit(client, yt_social_env):
+    _, ha, _, hb, _, _, rid, _, db = yt_social_env
+    db.execute("UPDATE chat_feature_flags SET enabled=1 WHERE flag_key='music_youtube'")
+    db.commit()
+    ctx = dict(mode="together", room_id=rid, chat_present=True, providers=["b2", "youtube"])
+    host = dict(ctx, device="a" * 32)
+    peer = dict(ctx, device="b" * 32)
+    created = client.post(ROOT + "/sessions", headers=ha, json=dict(host, track_id=B2_ID)).json["data"]
+    path = ROOT + "/sessions/" + created["id"]
+    joined = client.post(path, headers=hb, json=dict(peer, action="join", revision=created["revision"])).json["data"]
+    assert joined["track"]["id"] == B2_ID
+    db.execute("INSERT INTO chat_feature_flags(flag_key, enabled) VALUES('vibe_youtube_only', 1)")
+    db.commit()
+    for headers, listener in ((ha, host), (hb, peer)):
+        state = client.post(path, headers=headers, json=dict(listener, action="sync")).json["data"]
+        assert state["track"] is None and not state["playing"]
+    ended = client.post(path, headers=ha, json=dict(host, action="end", revision=state["revision"]))
+    assert ended.status_code == 200
+    assert client.post(ROOT + "/sessions", headers=ha, json=dict(host, track_id=B2_ID)).status_code == 404
+    rate_limit.reset_vibe_rate_limits()
+    created = client.post(ROOT + "/sessions", headers=ha,
+                          json=dict(host, providers=["youtube"], track_id=YT_ID))
+    assert created.status_code == 200
+    assert created.json["data"]["track"]["playback_provider"] == "youtube"

@@ -128,7 +128,7 @@ def test_social_music_resolve_and_set_song_release_chat_db_before_vibe_call(clie
 
         return TrackedConn()
 
-    def fake_checked(tid, use, *, allow_youtube=False):
+    def fake_checked(tid, use, *, flags, allow_youtube=False):
         assert open_count["n"] == 0, f"Chat DB still open ({open_count['n']}) during Vibe lookup!"
         return {"id": tid, "title": "Song"}
 
@@ -157,7 +157,7 @@ def test_create_status_handles_checked_track_errors_without_none_close_500(clien
     db.execute("INSERT OR REPLACE INTO chat_feature_flags (flag_key, enabled) VALUES ('music_status', 1)")
     db.commit()
 
-    def raise_music_error(tid, use):
+    def raise_music_error(tid, use, *, flags):
         raise social_music.MusicError("Track removed", 404)
 
     monkeypatch.setattr(social_music, "checked_track", raise_music_error)
@@ -168,7 +168,7 @@ def test_create_status_handles_checked_track_errors_without_none_close_500(clien
     )
     assert res_404.status_code == 404, res_404.get_json()
 
-    def raise_vibe_down(tid, use):
+    def raise_vibe_down(tid, use, *, flags):
         raise social_music.VibeDatabaseUnavailable("vibe down")
 
     monkeypatch.setattr(social_music, "checked_track", raise_vibe_down)

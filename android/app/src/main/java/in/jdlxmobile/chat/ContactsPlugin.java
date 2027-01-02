@@ -96,23 +96,27 @@ public class ContactsPlugin extends Plugin {
                     null,
                     ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC"
                 );
-                if (cursor != null) {
-                    int nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME);
-                    int numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER);
-                    while (cursor.moveToNext()) {
-                        String rawNumber = numIdx >= 0 ? cursor.getString(numIdx) : null;
-                        if (rawNumber == null || rawNumber.trim().isEmpty()) continue;
-                        String digits = normalizeKey(rawNumber);
-                        if (digits.length() < 10) continue;
+                // A failed provider query must not replace saved contacts
+                // with an empty list during automatic sync.
+                if (cursor == null) {
+                    call.reject("Unable to read device contacts");
+                    return;
+                }
+                int nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME);
+                int numIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER);
+                while (cursor.moveToNext()) {
+                    String rawNumber = cursor.getString(numIdx);
+                    if (rawNumber == null || rawNumber.trim().isEmpty()) continue;
+                    String digits = normalizeKey(rawNumber);
+                    if (digits.length() != 10) continue;
 
-                        String name = nameIdx >= 0 ? cursor.getString(nameIdx) : "";
-                        String trimmedName = name == null ? "" : name.trim();
-                        if (!deduped.containsKey(digits)) {
-                            if (deduped.size() >= MAX_UNIQUE_CONTACTS) continue;
-                            deduped.put(digits, trimmedName);
-                        } else if (deduped.get(digits).isEmpty() && !trimmedName.isEmpty()) {
-                            deduped.put(digits, trimmedName);
-                        }
+                    String name = nameIdx >= 0 ? cursor.getString(nameIdx) : "";
+                    String trimmedName = name == null ? "" : name.trim();
+                    if (!deduped.containsKey(digits)) {
+                        if (deduped.size() >= MAX_UNIQUE_CONTACTS) continue;
+                        deduped.put(digits, trimmedName);
+                    } else if (deduped.get(digits).isEmpty() && !trimmedName.isEmpty()) {
+                        deduped.put(digits, trimmedName);
                     }
                 }
 

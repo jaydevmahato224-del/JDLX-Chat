@@ -663,3 +663,80 @@ test('an unread revision on a compact social poll refreshes badges without repla
   assert.equal(unread, 1)
   assert.equal(notifications, 1)
 })
+
+test('only completed empty searches may offer an invite, and old sessions cannot populate discovery', async t => {
+  const { store } = await setup(t)
+  const { searchUsers, fetchInviteInfo } = store.getState()
+  globalThis.fetch = async () => success([])
+  assert.deepEqual(await searchUsers('nobody'), [])
+  globalThis.fetch = async () => Response.json({ success: false }, { status: 429 })
+  assert.equal(await searchUsers('9876500123'), null)
+  globalThis.fetch = async () => success(null)
+  assert.equal(await searchUsers('nobody'), null)
+  globalThis.fetch = async () => success([{ id: '7' }, { id: 3, role: 'team_system' }, { id: 4 }])
+  assert.deepEqual(await searchUsers('query'), [{ id: 4 }])
+
+  const late = Promise.withResolvers()
+  globalThis.fetch = async url => {
+    await late.promise
+    return success(url.includes('invite-info') ? { username: 'old_user' } : [{ id: 4 }])
+  }
+  const search = searchUsers('old')
+  const invite = fetchInviteInfo()
+  store.setState({ chatUser: { id: 10 } })
+  late.resolve()
+  assert.equal(await search, null)
+  assert.equal(await invite, null)
+  assert.equal(store.getState().inviteInfo, null)
+})
+
+test('an answered request stays gone after a delayed refresh and a failed list reload preserves friends', async t => {
+  const { store } = await setup(t)
+  const chat = store.getState()
+  const late = Promise.withResolvers()
+  const incoming = { request_id: 4, user_id: 9 }
+  const roster = { friends: [{ friend_id: 8 }], incoming_requests: [], outgoing_requests: [] }
+  store.setState({
+    incomingRequests: [incoming], pendingRequestsCount: 1,
+    contactSuggestions: [{ id: 9, friend_request_id: '4', friend_status: 'pending_received' }],
+    fetchContactSuggestions: async () => {},
+  })
+  let calls = 0
+  globalThis.fetch = async url => {
+    if (url.endsWith('/friends/respond')) return success({ status: 'declined' })
+    if (calls++ === 0) {
+      await late.promise
+      return success({ ...roster, incoming_requests: [incoming] })
+    }
+    return success(roster)
+  }
+  const old = chat.fetchFriendsAndRequests()
+  assert.equal((await chat.respondFriendRequest('4', 'decline')).success, true)
+  assert.equal(store.getState().pendingRequestsCount, 0)
+  assert.equal(store.getState().contactSuggestions[0].friend_status, 'none')
+  late.resolve()
+  await old
+  await delay(10)
+  assert.deepEqual(store.getState().incomingRequests, [])
+  assert.deepEqual(store.getState().friends, roster.friends)
+  globalThis.fetch = async () => success({ friends: [] })
+  await chat.fetchFriendsAndRequests()
+  assert.equal(store.getState().friendsLoadState, 'error')
+  assert.deepEqual(store.getState().friends, roster.friends)
+})
+
+test('a slow direct-chat lookup cannot navigate after the Add Friend dialog is dismissed', async t => {
+  const { store, conv } = await setup(t)
+  const late = Promise.withResolvers()
+  globalThis.fetch = async () => {
+    await late.promise
+    return success({ conversation: { id: 52, room_type: 'direct', contact_id: 30 } })
+  }
+  let open = true
+  const result = store.getState().openDirectChat(30, { isCurrent: () => open })
+  open = false
+  late.resolve()
+  assert.equal((await result).cancelled, true)
+  assert.equal(store.getState().activeRoomId, conv.id)
+  assert.equal(store.getState()._openingDirectChatId, null)
+})

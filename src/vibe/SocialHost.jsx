@@ -1,10 +1,11 @@
+import { acceptsTrack, vibeProviders } from './vibeProviders'
 import './social.css'
 import './together.css'
 import { lazy, Suspense, useEffect, useLayoutEffect, useState } from 'react'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
-import { closeMusic, monitorRoom, openMusic, resetSocial, suspendRoom, useSocial } from './socialStore'
+import { applyPlaybackProviders, closeMusic, monitorRoom, openMusic, resetSocial, suspendRoom, useSocial } from './socialStore'
 import { vibePlayer } from './useVibePlayerStore'
 import { recordVibePlay } from './vibeHistory'
 import { bindVibeDraft } from './vibeDraft'
@@ -23,6 +24,13 @@ export default function SocialHost({ suspended, light, activeChat, recording, ..
   const sid = useSocial(s => s.room?.id)
   const direct = useSocial(s => s.room?.room_id)
   const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
+  const providers = useChatStore(s => vibeProviders(s.featureFlags))
+  useLayoutEffect(() => {
+    applyPlaybackProviders(providers)
+  }, [providers])
+  useLayoutEffect(() => {
+    if (panel?.track && !acceptsTrack(providers, panel.track)) openMusic(null)
+  }, [panel, providers])
   const [hidden, setHidden] = useState(() => typeof document !== 'undefined' && document.hidden)
   const away = Boolean(direct && String(direct) !== String(activeChat))
   const hardStop = suspended || Boolean(direct && (hidden || recording))

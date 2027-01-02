@@ -201,7 +201,7 @@ function VibePlaylistsSheet({
   uid,
   isLight = false,
   offline = false,
-  youtubeEnabled = false,
+  providers,
   room = null,
   onClose,
 }) {
@@ -214,7 +214,7 @@ function VibePlaylistsSheet({
   const { playlists, loading, error, retry, getTracks, getPreviewTracks } = useVibePlaylists(uid, {
     activePlaylistId: selectedId,
     enabled: open && !offline,
-    youtubeEnabled,
+    providers,
   })
 
   const activePlaylist = selectedId ? playlists.find(item => item.id === selectedId) || null : null

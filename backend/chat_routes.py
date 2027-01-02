@@ -5198,7 +5198,8 @@ _DISCOVERY_USER_SELECT = """
         fr.sender_id AS fr_sender_id,
         fr.status AS fr_status,
         r.id AS room_id
-    FROM (SELECT * FROM chat_users WHERE COALESCE(role, '') != 'team_system') u
+    FROM (SELECT * FROM chat_users WHERE COALESCE(role, '') != 'team_system'
+          AND COALESCE(is_active, 1) = 1) u
     LEFT JOIN official_chat_friend_requests fr ON fr.id = (
         SELECT id FROM official_chat_friend_requests
         WHERE status IN ('pending', 'accepted')
@@ -5247,7 +5248,6 @@ def _build_contact_matches(cursor, my_id):
             _DISCOVERY_USER_SELECT + f"""
             WHERE u.phone IN ({placeholders})
               AND u.id != ?
-              AND COALESCE(u.is_active, 1) = 1
               AND u.id NOT IN (SELECT blocked_id FROM chat_blocks WHERE blocker_id = ?)
               AND u.id NOT IN (SELECT blocker_id FROM chat_blocks WHERE blocked_id = ?)
             """,
@@ -5454,17 +5454,20 @@ def search_chat_users():
                 (my_id, my_id, my_id, my_id, phone_exact, my_id, my_id, my_id)
             )
         else:
-            prefix = f"{q}%"
-            like_q = f"%{q}%"
+            # Underscores are valid handle characters. Treat them and other
+            # LIKE metacharacters literally, including in the ranking clauses.
+            literal = q.replace('!', '!!').replace('%', '!%').replace('_', '!_')
+            prefix = f"{literal}%"
+            like_q = f"%{literal}%"
             cursor.execute(
                 _DISCOVERY_USER_SELECT + """
-                WHERE (LOWER(u.username) LIKE ? OR LOWER(u.name) LIKE ?) AND u.id != ?
+                WHERE (LOWER(u.username) LIKE ? ESCAPE '!' OR LOWER(u.name) LIKE ? ESCAPE '!') AND u.id != ?
                   AND u.id NOT IN (SELECT blocked_id FROM chat_blocks WHERE blocker_id = ?)
                   AND u.id NOT IN (SELECT blocker_id FROM chat_blocks WHERE blocked_id = ?)
                 ORDER BY 
                     CASE WHEN LOWER(u.username) = ? THEN 0
-                         WHEN LOWER(u.username) LIKE ? THEN 1
-                         WHEN LOWER(u.name) LIKE ? THEN 2
+                         WHEN LOWER(u.username) LIKE ? ESCAPE '!' THEN 1
+                         WHEN LOWER(u.name) LIKE ? ESCAPE '!' THEN 2
                          ELSE 3 END,
                     u.id ASC
                 LIMIT 30
@@ -7634,6 +7637,16 @@ def get_chat_friends_and_requests():
         conn.close()
 
 
+def _friend_id(value):
+    """Accept JSON integers and decimal strings within SQLite's rowid range."""
+    if isinstance(value, str):
+        value = value.strip()
+        if not re.fullmatch(r'[0-9]{1,19}', value):
+            return None
+        value = int(value)
+    return value if type(value) is int and 0 < value < 2**63 else None
+
+
 @chat_bp.route('/friends/request', methods=['POST'])
 @chat_token_required
 def send_chat_friend_request():
@@ -7642,16 +7655,24 @@ def send_chat_friend_request():
     if not check_chat_rate_limit("friend_request", f"user_{my_id}", max_requests=20, window_seconds=300):
         return error_response("Too many friend requests. Please wait a few minutes.", 429)
     data = json_dict_body(request)
-    target_user_id = data.get('target_user_id') or data.get('receiver_id')
-    target_username = (data.get('username') or '').strip().lstrip('@').lower()
+    raw_id = data.get('target_user_id')
+    if raw_id is None or raw_id == '':
+        raw_id = data.get('receiver_id')
+    target_user_id = _friend_id(raw_id)
+    target_username = data.get('username')
+    if raw_id not in (None, '') and target_user_id is None:
+        return error_response("Invalid target user", 400)
+    if target_username is not None and not isinstance(target_username, str):
+        return error_response("Invalid username", 400)
+    target_username = (target_username or '').strip().lstrip('@').lower()
 
     conn = get_db()
     try:
         cursor = conn.cursor()
         if target_user_id:
-            cursor.execute("SELECT id, name, username FROM chat_users WHERE COALESCE(role, '') != 'team_system' AND id = ?", (target_user_id,))
+            cursor.execute("SELECT id FROM chat_users WHERE COALESCE(role, '') != 'team_system' AND COALESCE(is_active, 1) = 1 AND id = ?", (target_user_id,))
         elif target_username:
-            cursor.execute("SELECT id, name, username FROM chat_users WHERE COALESCE(role, '') != 'team_system' AND LOWER(username) = ?", (target_username,))
+            cursor.execute("SELECT id FROM chat_users WHERE COALESCE(role, '') != 'team_system' AND COALESCE(is_active, 1) = 1 AND LOWER(username) = ?", (target_username,))
         else:
             return error_response("Target user or username required", 400)
 
@@ -7659,26 +7680,31 @@ def send_chat_friend_request():
         if not target:
             return error_response("User not found", 404)
 
-        target_dict = dict(target)
-        target_id = target_dict['id']
+        target_id = target['id']
 
         if target_id == my_id:
             return error_response("You cannot send a friend request to yourself", 400)
 
+        # The unique constraint is directional. Serialize the pair lookup and
+        # write so simultaneous Add taps see each other and follow mutual accept.
+        cursor.execute("BEGIN IMMEDIATE")
         if chat_block_exists(cursor, my_id, target_id):
+            conn.rollback()
             return error_response("You can't send a friend request to this user.", 403)
 
         # Check existing connection
         cursor.execute(
             """SELECT id, sender_id, receiver_id, status 
                FROM official_chat_friend_requests 
-               WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)""",
+               WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)
+               ORDER BY status = 'accepted' DESC, status = 'pending' DESC, id DESC LIMIT 1""",
             (my_id, target_id, target_id, my_id)
         )
         existing = cursor.fetchone()
         if existing:
             ex_dict = dict(existing)
             if ex_dict['status'] == 'accepted':
+                conn.rollback()
                 return success_response({'status': 'friends'}, "You are already connected as friends!")
             elif ex_dict['status'] == 'declined':
                 # A declined request must not block the pair forever: remove the
@@ -7688,7 +7714,8 @@ def send_chat_friend_request():
                     (ex_dict['id'],)
                 )
             elif ex_dict['sender_id'] == my_id:
-                return success_response({'status': 'pending'}, "Friend request already sent!")
+                conn.rollback()
+                return success_response({'status': 'pending', 'request_id': ex_dict['id']}, "Friend request already sent!")
             else:
                 # Target user had already sent us a request! Auto-accept it!
                 cursor.execute(
@@ -7697,10 +7724,11 @@ def send_chat_friend_request():
                     (ex_dict['id'],)
                 )
                 if cursor.rowcount == 0:
+                    conn.rollback()
                     return error_response("This friend request has already changed. Please refresh.", 409)
+                get_or_create_direct_room(conn, my_id, target_id)
                 conn.commit()
                 _notify_user_social_event(my_id, target_id)
-                get_or_create_direct_room(conn, my_id, target_id)
                 broadcast_supabase_chat_event([(
                     f"chat_user_{target_id}",
                     "friend_event",
@@ -7759,8 +7787,9 @@ def respond_chat_friend_request():
     """Accept or decline an incoming friend request."""
     my_id = request.chat_user['user_id']
     data = json_dict_body(request)
-    request_id = data.get('request_id')
-    action = (data.get('action') or '').strip().lower()
+    request_id = _friend_id(data.get('request_id'))
+    action = data.get('action')
+    action = action.strip().lower() if isinstance(action, str) else ''
 
     if not request_id or action not in ('accept', 'decline'):
         return error_response("Valid request_id and action ('accept' or 'decline') required", 400)

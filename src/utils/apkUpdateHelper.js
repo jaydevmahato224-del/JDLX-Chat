@@ -17,8 +17,8 @@ export const DEFAULT_APK_RELEASE_URL = IS_PLAY_BUILD ? '' : `${CHAT_WEBSITE}/dow
 export const DEFAULT_APK_DOWNLOAD_URL = IS_PLAY_BUILD ? '' : `${CHAT_WEBSITE}/downloads/official-chat.apk`
 export const APK_CHECK_COOLDOWN_MS = 30 * 60 * 1000
 export const BUNDLED_APK_FALLBACK = Object.freeze(PLAY_RELEASE || {
-  versionName: '1.2.49',
-  versionCode: 52,
+  versionName: '1.2.50',
+  versionCode: 53,
 })
 
 const TRUSTED_APK_HOSTS = new Set([

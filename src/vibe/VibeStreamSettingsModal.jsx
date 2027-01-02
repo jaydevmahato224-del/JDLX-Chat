@@ -239,7 +239,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             </label>
           </div>
 
-          <div className="vd-stream-group" role="group" aria-label="Audio playback speed">
+          {!flags?.vibe_youtube_only && <div className="vd-stream-group" role="group" aria-label="Audio playback speed">
             <div className="vd-stream-group-head">
               <strong className="vd-stream-label-icon">
                 <Gauge size={14} aria-hidden="true" />
@@ -269,7 +269,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                   ? 'Speed control applies only to JDLX audio tracks. YouTube videos use the native player speed controls.'
                   : 'Adjust playback speed for JDLX audio tracks (0.75× to 1.5×).'}
             </small>
-          </div>
+          </div>}
 
           <div className="vd-stream-group" role="group" aria-label="Default home page">
             <div className="vd-stream-group-head">

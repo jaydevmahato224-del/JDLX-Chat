@@ -75,6 +75,14 @@ With the existing Supabase JWT signing configuration and private user-channel po
 
 The device can suspend scripts, networking or the media element. Foreground and online events cause a refresh. Playback pauses on prolonged loss of state. Browser gesture restrictions may require a second tap. Reopening an invitation after a reload requires interaction. An already issued direct B2 URL remains valid until its configured expiry, and buffered audio cannot be remotely recalled. Social cards revalidate active playback every 25 seconds and on foreground. Rooms revalidate on each state read. No frame-accurate sync or reliable background execution is promised.
 
+## YouTube-only playback
+
+In **Admin panel → JDLX Vibe → Settings → Listener playback**, enable **YouTube Playback** and then **YouTube only**. Each switch saves immediately. The second switch (`vibe_youtube_only`) defaults to off. It hides all stored audio, including manual uploads and imports. Admins can still manage the catalogue. Turning it off restores eligible audio without republishing.
+
+Only clients that support the embedded YouTube player receive published, verified videos. The existing licence checks and social permissions still apply. If YouTube Playback is disabled while YouTube only is on, the catalogue stays empty. Audio-only profile songs, mood songs and music statuses resume with their previous settings when stored audio is allowed again. Existing status expiry times still apply.
+
+The server checks each new catalogue and stream request. Updated clients stop unavailable playback when their feature flags refresh. Previously signed storage URLs expire on their original schedule.
+
 ## Deployment and rollback
 
 1. Stage with separate Chat and Vibe database copies. Keep existing JWT, vault, B2 and Turso settings. See [Vibe infrastructure](jdlx-vibe-infrastructure.md). Ensure the existing permitted origins and Range requests work on the intended clients. For realtime updates verify the backend's `SUPABASE_JWT_SECRET`, the existing personal-channel RLS policies and a frontend built with `VITE_SUPABASE_PRIVATE_CHANNELS` enabled. Keep the signing secret on the server.

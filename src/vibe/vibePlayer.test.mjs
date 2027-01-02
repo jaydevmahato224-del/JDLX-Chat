@@ -548,6 +548,87 @@ test('play identity survives pauses, URL refresh, seeking and room restoration, 
   assert.notEqual(identity(), replay)
 })
 
+test('rapid skips share a fade and pause, queue edits, offline and logout cancel pending playback', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const h = makeHarness()
+  const { ctrl, audio, streamCalls } = h
+  t.after(() => ctrl.destroy())
+  const tick = ms => {
+    h.advanceTime(ms)
+    t.mock.timers.tick(ms)
+  }
+  const third = { ...TRACK_B, id: 'track-ccc' }
+  audio.volume = 0.7
+  await ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B, third])
+  tick(800)
+  const first = ctrl.playNext()
+  tick(60)
+  const second = ctrl.playNext()
+  tick(140)
+  await Promise.all([first, second])
+  assert.equal(ctrl.getState().currentTrack.id, third.id)
+  assert.deepEqual(streamCalls.map(call => call.trackId), [TRACK_A.id, third.id])
+  tick(800)
+
+  const removed = ctrl.playPrevious()
+  tick(80)
+  ctrl.removeFromQueue(TRACK_B.id)
+  await removed
+  tick(600)
+  assert.equal(audio.volume, 0.7)
+  assert.equal(ctrl.getState().currentTrack.id, third.id)
+
+  const interrupted = ctrl.playPrevious()
+  tick(80)
+  const partial = audio.volume
+  await ctrl.togglePlayPause()
+  tick(80)
+  assert.ok(audio.volume < partial && audio.volume > 0)
+  tick(160)
+  await interrupted
+  assert.equal(audio.paused, true)
+  assert.equal(audio.volume, 0.7)
+  assert.equal(ctrl.getState().currentTrack.id, third.id)
+
+  for (const interrupt of [() => h.setOnline(false), h.expireSession]) {
+    h.setOnline(true)
+    await ctrl.togglePlayPause()
+    tick(600)
+    const pending = ctrl.playPrevious()
+    tick(60)
+    interrupt()
+    assert.equal(audio.paused, true)
+    tick(900)
+    await pending
+    assert.equal(audio.paused, true)
+    assert.equal(audio.volume, 0.7)
+  }
+  assert.equal(ctrl.getState().currentTrack, null)
+  assert.equal(audio.playCalls, 4)
+})
+
+test('removing the outgoing song during Next stays committed after an immediate pause', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { ctrl, audio, advanceTime } = makeHarness()
+  t.after(() => ctrl.destroy())
+  audio.volume = 0.6
+  await ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
+  advanceTime(800)
+  t.mock.timers.tick(800)
+  const pending = ctrl.playNext()
+  advanceTime(80)
+  t.mock.timers.tick(80)
+  ctrl.removeFromQueue(TRACK_A.id)
+  ctrl.pause()
+  await pending
+  advanceTime(1000)
+  t.mock.timers.tick(1000)
+  assert.deepEqual(ctrl.getState().queue, [TRACK_B])
+  assert.equal(ctrl.getState().currentTrack.id, TRACK_B.id)
+  assert.equal(ctrl.getState().status, 'paused')
+  assert.equal(audio.paused, true)
+})
+
 test('solo B2 audio fades in smoothly on play/next/prev, fades out on user pause, and recovers cleanly', async t => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
   const listeners = new Map()
@@ -644,17 +725,33 @@ test('solo B2 audio fades in smoothly on play/next/prev, fades out on user pause
   tick(600)
   assert.equal(audio.volume, 0.8)
 
-  // Next and Previous tracks also fade in smoothly from 0 -> 0.8
-  ctrl.playNext()
-  await new Promise((r) => setTimeout(r, 10))
-  assert.equal(audio.volume, 0)
-  tick(800)
-  assert.equal(audio.volume, 0.8)
+  // Keep the outgoing song playing until it is quiet. Then start the new
+  // song at zero and return to the listener's original volume.
+  for (const [skip, next] of [['playNext', TRACK_B], ['playPrevious', TRACK_A]]) {
+    const previous = audio.src
+    const changed = ctrl[skip]()
+    tick(80)
+    assert.ok(audio.volume > 0 && audio.volume < 0.8 && !audio.paused)
+    assert.equal(audio.src, previous)
+    tick(140)
+    await changed
+    assert.equal(ctrl.getState().currentTrack.id, next.id)
+    assert.equal(audio.volume, 0)
+    tick(800)
+    assert.equal(audio.volume, 0.8)
+  }
 
-  ctrl.playPrevious()
-  await new Promise((r) => setTimeout(r, 10))
-  assert.equal(audio.volume, 0)
-  tick(800)
+  await ctrl.seekTo(12)
+  const pausesBeforeRestart = audio.pauseCalls
+  const restarting = ctrl.playPrevious()
+  tick(80)
+  assert.ok(audio.volume > 0 && audio.volume < 0.8)
+  assert.equal(audio.currentTime, 12)
+  tick(100)
+  await restarting
+  assert.equal(audio.currentTime, 0)
+  assert.equal(audio.pauseCalls, pausesBeforeRestart)
+  tick(600)
   assert.equal(audio.volume, 0.8)
 
   // Direct immediate pause() (e.g. privacy/offline) pauses synchronously & restores 0.8

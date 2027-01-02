@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { fetchVibeTracks } from './vibeApi'
 import { historyTrackIds, readVibeHistory, subscribeVibeHistory } from './vibeHistory'
 
-export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueTracks = []) {
+export function useVibeHistory(uid, section, enabled, providers, catalogueTracks = []) {
   const [history, setHistory] = useState(() => readVibeHistory(uid))
   const [result, setResult] = useState(null)
   const [refreshTick, setRefreshTick] = useState(0)
@@ -27,7 +27,7 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueT
 
   useEffect(() => {
     return () => { refreshCtrlRef.current?.abort() }
-  }, [uid, youtubeEnabled, section, enabled])
+  }, [uid, providers, section, enabled])
 
   useEffect(() => {
     if (!key || !enabled) {
@@ -38,22 +38,22 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueT
     const seq = ++latestFetchSeqRef.current
     fetchVibeTracks({
       ids: key.split(','), limit: 50, signal: ctrl.signal,
-      providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      providers,
     }).then(({ tracks }) => {
       if (!ctrl.signal.aborted && seq === latestFetchSeqRef.current) {
-        setResult({ key, uid, youtubeEnabled, tracks: new Map(tracks.map(t => [t.id, t])) })
+        setResult({ key, uid, providers, tracks: new Map(tracks.map(t => [t.id, t])) })
       }
     }).catch(err => {
       if (ctrl.signal.aborted || seq !== latestFetchSeqRef.current) return
       // A failed lookup for one new play should not erase previously
       // resolved listening signals or turn Home into a generic feed.
       setResult(previous => ({
-        key, uid, youtubeEnabled, error: err.message || 'Could not load music.',
-        tracks: previous?.uid === uid && previous?.youtubeEnabled === youtubeEnabled ? previous.tracks : undefined,
+        key, uid, providers, error: err.message || 'Could not load music.',
+        tracks: previous?.uid === uid && previous?.providers === providers ? previous.tracks : undefined,
       }))
     })
     return () => ctrl.abort()
-  }, [key, uid, enabled, youtubeEnabled, refreshTick])
+  }, [key, uid, enabled, providers, refreshTick])
 
   const refresh = useCallback(async (knownTracks = catalogueTracks) => {
     if (!enabled) return { ok: false, aborted: true }
@@ -78,10 +78,10 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueT
         ids: freshKey.split(','),
         limit: 50,
         signal: ctrl.signal,
-        providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
+        providers,
       })
       if (ctrl.signal.aborted || seq !== latestFetchSeqRef.current) return { ok: false, aborted: true }
-      setResult({ key: freshKey, uid, youtubeEnabled, tracks: new Map(tracks.map(t => [t.id, t])) })
+      setResult({ key: freshKey, uid, providers, tracks: new Map(tracks.map(t => [t.id, t])) })
       return { ok: true }
     } catch (err) {
       if (ctrl.signal.aborted || seq !== latestFetchSeqRef.current) return { ok: false, aborted: true }
@@ -89,19 +89,19 @@ export function useVibeHistory(uid, section, enabled, youtubeEnabled, catalogueT
       setResult(previous => ({
         key: freshKey,
         uid,
-        youtubeEnabled,
+        providers,
         error: message,
-        tracks: previous?.uid === uid && previous?.youtubeEnabled === youtubeEnabled ? previous.tracks : undefined,
+        tracks: previous?.uid === uid && previous?.providers === providers ? previous.tracks : undefined,
       }))
       return { ok: false, error: message }
     } finally {
       if (refreshCtrlRef.current === ctrl) refreshCtrlRef.current = null
     }
-  }, [enabled, uid, section, youtubeEnabled, catalogueTracks])
+  }, [enabled, uid, section, providers, catalogueTracks])
 
   // Keep already resolved history while validating newly heard IDs. Dropping
   // the entire profile here resets recommendations on every playback change.
-  const sameSource = result?.uid === uid && result?.youtubeEnabled === youtubeEnabled
+  const sameSource = result?.uid === uid && result?.providers === providers
   const current = sameSource && result?.key === key ? result : null
   const available = section === 'home' && enabled && key && sameSource ? result : current?.error ? null : current
   const tracks = useMemo(() => available?.tracks ? ids.map(id => available.tracks.get(id)).filter(Boolean) : [],

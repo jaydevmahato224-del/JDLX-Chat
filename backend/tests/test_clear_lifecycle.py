@@ -319,3 +319,70 @@ def test_unfriend_empty_room_disappears_but_room_with_history_stays(client, db):
     assert deleted.status_code == 200, deleted.get_json()
     assert _room_ids(client.get("/api/chat/conversations", headers=auth_d).get_json()["data"], room2) == []
     assert _room_ids(client.get("/api/chat/conversations", headers=auth_c).get_json()["data"], room2) == [room2]
+
+
+def test_add_friend_handles_are_literal_and_bad_inputs_do_not_change_requests(client, db):
+    alice = _register(client, "Discovery Alice", "test_alice", "9866000611")
+    bob = _register(client, "Discovery Bob", "test_bob", "9866000612")
+    other = _register(client, "Another Bob", "testxbob", "9866000613")
+    auth_a = {"Authorization": f"Bearer {alice['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {bob['chat_token']}"}
+
+    def search(query):
+        response = client.get("/api/chat/users/search", headers=auth_a, query_string={"q": query})
+        assert response.status_code == 200
+        return [row["username"] for row in response.json["data"]]
+
+    assert search("@test_bob") == ["test_bob"]
+    assert search("test%bob") == []
+    assert set(search("bob")) == {"test_bob", "testxbob"}
+    db.execute("UPDATE chat_users SET is_active = 0 WHERE id = ?", (other["user"]["id"],))
+    db.commit()
+    assert search("bob") == ["test_bob"]
+    assert search("9866000613") == []
+    assert client.post("/api/chat/friends/request", headers=auth_a, json={"username": "testxbob"}).status_code == 404
+
+    for invalid in (True, [1], {"id": 1}, 1.5, 2**63):
+        assert client.post("/api/chat/friends/request", headers=auth_a,
+                           json={"target_user_id": invalid}).status_code == 400
+    assert client.post("/api/chat/friends/request", headers=auth_a, json={"username": ["bob"]}).status_code == 400
+    sent = client.post("/api/chat/friends/request", headers=auth_a, json={"username": "@test_bob"})
+    request_id = sent.json["data"]["request_id"]
+    duplicate = client.post("/api/chat/friends/request", headers=auth_a, json={"receiver_id": str(bob["user"]["id"])})
+    assert duplicate.json["data"]["request_id"] == request_id
+    for invalid in (True, [1], {"id": 1}, 1.5, 2**63):
+        assert client.post("/api/chat/friends/respond", headers=auth_b,
+                           json={"request_id": invalid, "action": "accept"}).status_code == 400
+    assert client.post("/api/chat/friends/respond", headers=auth_b,
+                       json={"request_id": request_id, "action": ["accept"]}).status_code == 400
+    assert client.post("/api/chat/friends/respond", headers=auth_a,
+                       json={"request_id": request_id, "action": "accept"}).status_code == 404
+    assert client.get("/api/chat/friends", headers=auth_b).json["data"]["pending_count"] == 1
+    assert client.post("/api/chat/friends/respond", headers=auth_b,
+                       json={"request_id": str(request_id), "action": "accept"}).status_code == 200
+
+
+def test_simultaneous_mutual_friend_requests_create_one_connection(client, db):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    alice = _register(client, "Mutual Alice", "mutual_alice", "9866000614")
+    bob = _register(client, "Mutual Bob", "mutual_bob", "9866000615")
+    start = Barrier(2, timeout=10)
+
+    def send(sender, target):
+        with client.application.test_client() as device:
+            start.wait()
+            result = device.post("/api/chat/friends/request",
+                                 headers={"Authorization": f"Bearer {sender['chat_token']}"},
+                                 json={"target_user_id": target["user"]["id"]})
+            assert result.status_code == 200
+            return result.json["data"]["status"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(send, (alice, bob), (bob, alice)))
+    assert sorted(results) == ["friends", "pending"]
+    rows = db.execute("SELECT status FROM official_chat_friend_requests").fetchall()
+    assert [row["status"] for row in rows] == ["accepted"]
+    assert db.execute("SELECT COUNT(*) FROM official_chat_rooms WHERE room_type = 'direct' AND user_two_id IS NOT NULL").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM official_chat_notifications WHERE title = 'New Friend Request'").fetchone()[0] == 1

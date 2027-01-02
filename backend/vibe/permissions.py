@@ -27,8 +27,8 @@ def dual_verified_sql(alias: str = "l") -> str:
     return f"{alias}.composition_verified = 1 AND {alias}.recording_verified = 1"
 
 
-def permitted_sql(use, *, allow_youtube=False):
+def permitted_sql(use, *, allow_b2=True, allow_youtube=False):
     mask = required_mask(use)
-    media_sql = playable_track_sql("t", allow_b2=True, allow_youtube=allow_youtube)
+    media_sql = playable_track_sql("t", allow_b2=allow_b2, allow_youtube=allow_youtube)
     return (f"(l.usage_mask & {mask}) = {mask} AND {dual_verified_sql('l')} "
             f"AND {media_sql}")

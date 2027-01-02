@@ -294,12 +294,14 @@ function VibeYouTubeHost({
     isActiveYouTubeTrack(currentTrack))
   // End/Leave restores a paused solo queue without an iframe. Never reserve
   // an empty viewport for it. Keep loading, buffering and retry controls usable.
+  // The list normally hides paused videos. Keep the iframe through the
+  // short fade so removing it doesn't cut the last part of the audio.
   const showPaused = status === 'paused' && vibePlayer.hasYouTubePlayer() &&
-    (activeSurface !== 'list' || fullscreenOpen || sheetVisible || roomModal || floatAfterSheet || desktopPip)
+    (player.fadingToPause || activeSurface !== 'list' || fullscreenOpen || sheetVisible || roomModal || floatAfterSheet || desktopPip)
   const isYouTube = isActiveYouTubeTrack(currentTrack) &&
     (isPlaying || isBuffering || showPrompt || showPaused)
   const isBusy = isBuffering || isRefreshingUrl
-  const hasPrev = currentIndex > 0
+  const hasPrev = currentIndex > 0 || (!roomState && !currentTrack?.social && player.currentTime > 3)
   const hasNext = currentIndex + 1 < (queue?.length || 0)
 
   // Auto-exit fullscreen if playback stops, switches to B2, or suspends (call/lock).

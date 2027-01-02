@@ -1,3 +1,4 @@
+import { vibeProviders } from './vibeProviders'
 import { HeartButton, TrackMenu } from './MusicCard'
 import { useChatStore } from '../store/useChatStore'
 import { availableUses } from './socialCore'
@@ -516,7 +517,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
               </div>
             </div>
             <VibeRelatedSongs track={currentTrack} queue={queue} offline={offline}
-              youtubeEnabled={Boolean(flags?.music_youtube)} />
+              providers={vibeProviders(flags)} />
           </div>
         {tab === 'queue' && (
           <div className="jdlx-vibe-queue-body" key="queue">

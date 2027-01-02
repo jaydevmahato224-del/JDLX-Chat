@@ -251,6 +251,7 @@ import { currentReconnectCards } from '../utils/reconnect'
 import { createDraftRecovery } from '../utils/draftRecovery'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { useDialogA11y } from '../hooks/useDialogA11y'
+import { useFriendSearch } from '../hooks/useFriendSearch'
 import {
   backdropMotionClass,
   drawerMotionClass,
@@ -555,6 +556,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     incomingRequests,
     outgoingRequests,
     pendingRequestsCount,
+    friendsLoadState,
     fetchFriendsAndRequests,
     sendFriendRequest,
     respondFriendRequest,
@@ -3188,11 +3190,39 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   }, [])
 
   // Search state inside Add Friend modal
-  const [globalSearchQuery, setGlobalSearchQuery] = useState('')
-  const [globalSearchResults, setGlobalSearchResults] = useState([])
-  const [searchingGlobal, setSearchingGlobal] = useState(false)
-  const friendSearchRef = useRef(null)
-  const [requestActionLoading, setRequestActionLoading] = useState(null)
+  const {
+    query: globalSearchQuery, setQuery: setGlobalSearchQuery, results: globalSearchResults,
+    status: searchStatus, canSearch, run: runFriendSearch, updateStatus: updateFriendResult,
+  } = useFriendSearch(showAddFriendModal && friendModalTab === 'search', searchUsers, friends, incomingRequests, outgoingRequests)
+  const friendSearchActiveRef = useRef(null)
+  friendSearchActiveRef.current = showAddFriendModal && friendModalTab === 'search' && canSearch ? runFriendSearch : null
+  const searchingGlobal = searchStatus === 'loading'
+  const friendNavigation = useRef(0)
+  const pendingFriendActions = useRef(new Map())
+  const [friendActions, setFriendActions] = useState(new Map())
+  const [refreshingContacts, setRefreshingContacts] = useState(false)
+  const [contactsRefreshFailed, setContactsRefreshFailed] = useState(false)
+
+  const dismissAddFriend = useCallback(() => {
+    friendNavigation.current++
+    setShowAddFriendModal(false)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (showAddFriendModal) {
+      friendNavigation.current++
+    } else {
+      setGlobalSearchQuery('')
+      setContactsTabFilter('')
+    }
+  }, [showAddFriendModal, friendModalTab, setGlobalSearchQuery])
+
+  useEffect(() => {
+    if (showAddFriendModal) {
+      setContactsRefreshFailed(false)
+      fetchFriendsAndRequests()
+    }
+  }, [showAddFriendModal, fetchFriendsAndRequests])
 
   // Messaging state & unsent drafts per room (persisted in encrypted per-user IndexedDB vault)
   const [draftText, setInputText] = useState('')
@@ -4111,11 +4141,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
   const createGroupDialogRef = useDialogA11y(showCreateGroupModal, () => setShowCreateGroupModal(false))
   const addGroupMembersDialogRef = useDialogA11y(showAddGroupMembers, () => setShowAddGroupMembers(false))
   const confirmDialogRef = useDialogA11y(Boolean(confirmDialog), cancelConfirmDialog)
-  const addFriendDialogRef = useDialogA11y(showAddFriendModal, () => {
-    setShowAddFriendModal(false)
-    setGlobalSearchQuery('')
-    setGlobalSearchResults([])
-  }, 'input[type="search"], input[placeholder^="Search by @username"]')
+  const addFriendDialogRef = useDialogA11y(showAddFriendModal, dismissAddFriend,
+    isWideViewport ? '#add-friend-panel input' : null)
   const leaveProfile = (afterClose) => {
     if (isSavingProfile || isSavingDob) {
       toast('Saving your profile…', { id: 'profile-saving' })
@@ -5685,8 +5712,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         await refreshPermissions(true)
         if (cancelled) return
         await syncDeviceContacts({ requestPermission: false })
-      } else {
-        await fetchContactSuggestions()
       }
     }
 
@@ -5732,7 +5757,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       resumeHandle?.remove().catch(() => {})
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [chatToken, chatUser?.id, syncDeviceContacts, fetchContactSuggestions, refreshPushRuntimeState])
+  }, [chatToken, chatUser?.id, syncDeviceContacts, refreshPushRuntimeState])
 
   // 2-invite. Open the inviter's chat after login/registration when the user
   // arrived through a ?ref=@username invite link.
@@ -5747,38 +5772,46 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
     if (!pendingRef) return
 
-    // Consume once so refreshes/re-logins do not keep reopening the chat.
-    try { localStorage.removeItem('jdlx_chat_pending_invite') } catch { /* ignore */ }
-
-    let cancelled = false
+    const controller = new AbortController()
+    const version = friendNavigation.current
+    const isCurrent = () => !controller.signal.aborted && version === friendNavigation.current
     const connectToInviter = async () => {
-      const results = await searchUsers(pendingRef)
-      if (cancelled) return
-
       const needle = pendingRef.toLowerCase()
-      const target = (results || []).find(
-        (u) => String(u?.username || '').toLowerCase() === needle
-      )
-      if (!target) {
-        toast.error(`Could not find @${pendingRef}. Ask them to share their invite again.`)
+      const ownInvite = needle === chatUser?.username?.toLowerCase()
+      const results = ownInvite ? [] : await searchUsers(pendingRef, controller.signal)
+      if (controller.signal.aborted) return
+      // Strict Mode and token renewal can restart this effect during lookup.
+      // Consume only the invite actually processed by the current effect.
+      try {
+        if (localStorage.getItem('jdlx_chat_pending_invite') !== pendingRef) return
+        localStorage.removeItem('jdlx_chat_pending_invite')
+      } catch { /* ignore */ }
+      if (!isCurrent()) return
+      if (ownInvite) {
+        toast.error('That invite link belongs to your own account.')
         return
       }
-      if (sameId(target.id, chatUser?.id)) {
-        toast.error('That invite link belongs to your own account.')
+      const target = results?.find(
+        (u) => String(u?.username || '').toLowerCase() === needle
+      )
+      if (results && !target) {
+        toast.error(`Could not find @${pendingRef}. Ask them to share their invite again.`)
         return
       }
 
       // An invite identifies a person, but starting a DM still requires
       // mutual consent. Show the existing request actions for new contacts.
-      if (target.friend_status !== 'friends') {
-        setGlobalSearchQuery(target.username)
+      if (target?.friend_status !== 'friends') {
+        if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
+        setGlobalSearchQuery(target?.username || pendingRef)
         setFriendModalTab('search')
         setShowAddFriendModal(true)
         return
       }
-      const res = await openDirectChat(target.id)
-      if (cancelled) return
+      const res = await openDirectChat(target.id, { isCurrent })
+      if (!isCurrent()) return
       if (res.success) {
+        if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
         setMobileView('chat')
         toast.success(`Connected with @${target.username}!`, { icon: '💬' })
       } else if (!res.inFlight) {
@@ -5787,8 +5820,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
     connectToInviter()
 
-    return () => { cancelled = true }
-  }, [chatToken, conversationsLoaded, searchUsers, openDirectChat, chatUser?.id])
+    return () => controller.abort()
+  }, [chatToken, conversationsLoaded, searchUsers, openDirectChat, chatUser?.id, chatUser?.username, navigate, setGlobalSearchQuery])
 
   // 2a. Synchronize active room messages when activeRoomId initializes or changes
   const initialRoomFetchedRef = useRef(null)
@@ -6708,7 +6741,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     if (s.showManageStorageModal) { setShowManageStorageModal(false); return true }
     if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return true }
     if (s.showProfileDrawer) { s.closeProfile(); return true }
-    if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
+    if (s.showAddFriendModal) { dismissAddFriend(); return true }
     if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
     if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
     if (s.actionMessage) { handleCloseActionMenu(); return true }
@@ -6726,7 +6759,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
     if (s.showMenu) { setShowMenu(false); return true }
     return false
-  }, [handleClosePreview, cancelConfirmDialog, handleCloseLockedChat, handleCloseActionMenu, closeChatSearch, cancelEdit, cancelReply])
+  }, [handleClosePreview, cancelConfirmDialog, handleCloseLockedChat, handleCloseActionMenu, closeChatSearch, cancelEdit, cancelReply, dismissAddFriend])
 
   // True while any layer above the chat pane is open. The edge swipe checks
   // this at touchstart (via ref) to decide between "drag pane" and
@@ -6826,6 +6859,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
   const handleSelectConversation = (conv, { fromReconnect = false } = {}) => {
     if (!conv) return
+    friendNavigation.current++
     notificationVersion.current++
     triggerHaptic('light')
     if (activeRoomId && !sameId(activeRoomId, conv.id)) {
@@ -6888,7 +6922,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     setShowNotificationsDrawer(false)
     setShowNotificationSettings(false)
     setShowProfileDrawer(false)
-    setShowAddFriendModal(false)
+    dismissAddFriend()
     let conv = tap.roomId && useChatStore.getState().conversations.find(c => sameId(c.id, tap.roomId))
     // Keep the previous chat and desktop auto-selection out of view while
     // looking up a room that was not in the cached inbox.
@@ -9059,61 +9093,38 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
   }
 
-  // Manual submission and debounced typing share one in-flight search.
-  const runFriendSearch = useCallback(async (query) => {
-    friendSearchRef.current?.abort()
-    const controller = new AbortController()
-    friendSearchRef.current = controller
-    setSearchingGlobal(true)
-    try {
-      const results = await searchUsers(query, controller.signal)
-      if (!controller.signal.aborted) setGlobalSearchResults(results || [])
-    } finally {
-      if (friendSearchRef.current === controller) {
-        friendSearchRef.current = null
-        setSearchingGlobal(false)
-      }
-    }
-  }, [searchUsers])
-
-  const handleGlobalSearch = (e) => {
-    e.preventDefault()
-    const trimmed = globalSearchQuery.trim()
-    if (trimmed && !searchingGlobal) runFriendSearch(trimmed)
+  const handleGlobalSearch = (event) => {
+    event.preventDefault()
+    if (!searchingGlobal) runFriendSearch()
   }
 
-  useEffect(() => {
-    const trimmed = globalSearchQuery.trim()
-    const live = showAddFriendModal && friendModalTab === 'search' && trimmed.length >= 2
-    setGlobalSearchResults([])
-    setSearchingGlobal(live)
-    const timer = live ? setTimeout(() => runFriendSearch(trimmed), 280) : null
-    return () => {
-      clearTimeout(timer)
-      friendSearchRef.current?.abort()
-      friendSearchRef.current = null
-    }
-  }, [globalSearchQuery, showAddFriendModal, friendModalTab, runFriendSearch])
-
-  // 9. Send Friend Request
-  const handleSendFriendRequest = async (targetUser) => {
-    setRequestActionLoading(targetUser.id)
+  // User IDs and request IDs belong to different namespaces. Lock only the
+  // tapped row, including both ways of answering the same incoming request.
+  const withFriendAction = async (key, action, task) => {
+    const pending = pendingFriendActions.current
+    if (pending.has(key)) return
+    pending.set(key, action)
+    setFriendActions(new Map(pending))
     try {
-      const res = await sendFriendRequest(targetUser.id, targetUser.username)
-      if (res.success) {
-        toast.success(res.friendStatus === 'friends'
-          ? `Connected with @${targetUser.username}!`
-          : `Friend request sent to @${targetUser.username}!`)
-        setGlobalSearchResults((prev) =>
-          prev.map((u) => (sameId(u.id, targetUser.id) ? { ...u, friend_status: res.friendStatus } : u))
-        )
-      } else {
-        toast.error(res.error || 'Failed to send request')
-      }
+      await task()
     } finally {
-      setRequestActionLoading(null)
+      pending.delete(key)
+      setFriendActions(new Map(pending))
     }
   }
+
+  const handleSendFriendRequest = (targetUser) => withFriendAction(`send:${targetUser.id}`, 'send', async () => {
+    const res = await sendFriendRequest(targetUser.id, targetUser.username)
+    if (!isConversationMountedRef.current) return
+    if (res.success) {
+      toast.success(res.friendStatus === 'friends'
+        ? `Connected with @${targetUser.username}!`
+        : `Friend request sent to @${targetUser.username}!`)
+      updateFriendResult(targetUser.id, res.friendStatus)
+    } else {
+      toast.error(res.error || 'Failed to send request')
+    }
+  })
 
   function renderRemoveFriendButton(peerId) {
     const friend = friends.find((entry) => sameId(entry.friend_id, peerId))
@@ -9123,7 +9134,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     return (
       <button
         type="button"
-        disabled={requestActionLoading === actionKey}
+        disabled={friendActions.has(actionKey)}
         onClick={() => {
           setFriendQuickActionsTarget(null)
           setShowContactInfoModal(false)
@@ -9132,20 +9143,15 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             message: `${getContactDisplayName(friend)} will be removed from your friends. Existing chat history stays available.`,
             confirmLabel: 'Remove friend',
             destructive: true,
-            onConfirm: async () => {
-              setRequestActionLoading(actionKey)
-              try {
-                const result = await removeFriend(friend.friend_id)
-                if (result.success) {
-                  triggerHaptic('light')
-                  toast.success('Friend removed')
-                } else {
-                  toast.error(result.error || 'Could not remove friend')
-                }
-              } finally {
-                setRequestActionLoading(null)
+            onConfirm: () => withFriendAction(actionKey, 'remove', async () => {
+              const result = await removeFriend(friend.friend_id)
+              if (result.success) {
+                triggerHaptic('light')
+                toast.success('Friend removed')
+              } else {
+                toast.error(result.error || 'Could not remove friend')
               }
-            }
+            })
           })
         }}
         className="w-full px-3.5 py-2.5 rounded-xl border border-red-500/30 bg-red-500/10 text-left text-xs font-bold text-red-600 dark:text-red-400 disabled:opacity-50"
@@ -9155,61 +9161,74 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     )
   }
 
-  // 10. Respond to Friend Request (Accept / Decline)
-  const handleRespondRequest = async (reqId, action) => {
-    setRequestActionLoading(reqId)
-    try {
-      const res = await respondFriendRequest(reqId, action)
-      if (res.success) {
-        if (action === 'accept') {
-          toast.success('Friend connected! Starting chat...')
-          setShowAddFriendModal(false)
-          if (res.data?.room_id) {
-            await fetchConversations()
-            const matching = useChatStore.getState().conversations.find((c) => sameId(c.id, res.data.room_id))
-            if (matching) {
-              await handleSelectConversation(matching)
-            }
-          }
-        } else {
-          toast('Request declined', { icon: 'ℹ️' })
-        }
-      } else {
-        toast.error(res.error || 'Action failed')
-      }
-    } finally {
-      setRequestActionLoading(null)
-    }
+  // A late response may update the lists, but must not take the user away
+  // from a different tab, a newly opened dialog or another conversation.
+  const beginFriendNavigation = () => {
+    const version = ++friendNavigation.current
+    const epoch = getChatSessionEpoch()
+    return () => version === friendNavigation.current && isConversationMountedRef.current &&
+      epoch === getChatSessionEpoch() && sameId(useChatStore.getState().chatUser?.id, chatUser?.id)
   }
 
-  // 11. Open direct 1-to-1 chat immediately with a user
-  const [startingChatUserId, setStartingChatUserId] = useState(null)
   const handleDirectChatStart = async (targetUser) => {
-    if (!targetUser?.id || sameId(startingChatUserId, targetUser.id)) return
-
-    // Instant local shortcut: if conversation already in state, switch in 0ms without waiting!
+    if (!targetUser?.id || friendActions.has(`chat:${targetUser.id}`)) return
     const existing = getConversationForFriend(targetUser)
     if (existing) {
       setShowAddFriendModal(false)
-      handleSelectConversation(existing)
+      openNotificationRoomRef.current(existing)
       return
     }
 
-    setStartingChatUserId(targetUser.id)
-    try {
-      const res = await openDirectChat(targetUser.id)
+    await withFriendAction(`chat:${targetUser.id}`, 'chat', async () => {
+      const isCurrent = beginFriendNavigation()
+      const res = await openDirectChat(targetUser.id, { isCurrent })
+      if (!isCurrent() || res.cancelled || res.inFlight) return
       if (res.success && res.conversation) {
         setShowAddFriendModal(false)
+        if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
         setMobileView('chat')
         scrollToBottom(false)
         toast.success(`Chat opened with @${targetUser.username}!`, { icon: '💬' })
       } else {
         toast.error(res.error || 'Could not open chat')
       }
-    } finally {
-      setStartingChatUserId(null)
-    }
+    })
   }
+
+  const handleRespondRequest = (reqId, action, peer) => withFriendAction(`respond:${reqId}`, action, async () => {
+    const isCurrent = action === 'accept' ? beginFriendNavigation() : null
+    const res = await respondFriendRequest(reqId, action)
+    if (!isConversationMountedRef.current) return
+    if (!res.success) {
+      if (res.changed && friendSearchActiveRef.current) friendSearchActiveRef.current()
+      toast.error(res.error || 'Action failed')
+      return
+    }
+    const id = peer.user_id ?? peer.id
+    updateFriendResult(id, action === 'accept' ? 'friends' : 'none')
+    if (action === 'decline') {
+      toast('Request declined', { icon: 'ℹ️' })
+      return
+    }
+    toast.success('Friend request accepted')
+    if (!isCurrent()) return
+    // The server already confirmed acceptance. Close the sheet while the
+    // inbox refresh runs, keeping this navigation cancellable by a later tap.
+    setShowAddFriendModal(false)
+    const findRoom = () => useChatStore.getState().conversations.find((c) => sameId(c.id, res.data?.room_id))
+    let room = findRoom()
+    if (!room) {
+      await res.inboxRefresh
+      if (!isCurrent()) return
+      room = findRoom()
+    }
+    if (room) {
+      openNotificationRoomRef.current(room)
+    } else {
+      // A previously deleted conversation may be absent from the inbox.
+      await handleDirectChatStart({ id, username: peer.username })
+    }
+  })
 
   const handleReplyToStatus = useCallback(async ({ user, status, replyText }) => {
     if (!user?.user_id || !replyText?.trim()) return false
@@ -9380,7 +9399,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
       setShowNotificationsDrawer(false)
       setShowAddFriendModal(true)
       setFriendModalTab('requests')
-      fetchFriendsAndRequests()
       return
     }
 
@@ -9440,42 +9458,33 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     const q = contactsTabFilter.trim().toLowerCase()
     if (!q) return contactSuggestions || []
     return (contactSuggestions || []).filter((u) =>
-      `${u.contact_name || ''} ${u.name || ''} ${u.username || ''}`.toLowerCase().includes(q)
+      `${u.contact_name || ''} ${u.name || ''} @${u.username || ''}`.toLowerCase().includes(q)
     )
   }, [contactSuggestions, contactsTabFilter])
 
   const filteredUnregisteredContacts = useMemo(() => {
     const q = contactsTabFilter.trim().toLowerCase()
     if (!q) return unregisteredContacts || []
+    const digits = extractSearchablePhone(q) || (/^[\d+\-\s()]+$/.test(q) ? q.replace(/\D/g, '') : '')
     return (unregisteredContacts || []).filter((c) =>
-      `${c.contact_name || ''} ${c.phone || ''}`.toLowerCase().includes(q)
+      String(c.contact_name || '').toLowerCase().includes(q) || (digits && String(c.phone).includes(digits))
     )
   }, [unregisteredContacts, contactsTabFilter])
 
-  const inviteLink = getChatInviteUrl(inviteInfo?.username || chatUser?.username)
+  const inviteLink = getChatInviteUrl(chatUser?.username || inviteInfo?.username)
   const handleCopyInviteLink = async () => {
     const copied = await copyTextToClipboard(inviteLink)
     if (copied) toast.success('Invite link copied to clipboard!', { icon: '📋' })
     else toast.error('Could not copy invite link')
   }
 
-  const handleShareInviteWhatsapp = async () => {
-    const text = buildInviteMessage({ inviteInfo, chatUser, brandName: chatBrandName })
-    await inviteViaWhatsApp({ message: text })
-  }
-
-  const handleShareInviteSms = async () => {
-    const text = buildInviteMessage({ inviteInfo, chatUser, brandName: chatBrandName })
-    await inviteViaSms({ message: text })
-  }
-
-  const handleInvitePhoneViaSms = async (phone, recipientName = '') => {
+  const handleInvitePhoneViaSms = async (phone = '', recipientName = '') => {
     const text = buildInviteMessage({ recipientName, inviteInfo, chatUser, brandName: chatBrandName })
     const ok = await inviteViaSms({ phone, message: text })
     if (!ok) toast.error('Could not open SMS app')
   }
 
-  const handleInvitePhoneViaWhatsapp = async (phone, recipientName = '') => {
+  const handleInvitePhoneViaWhatsapp = async (phone = '', recipientName = '') => {
     const text = buildInviteMessage({ recipientName, inviteInfo, chatUser, brandName: chatBrandName })
     const ok = await inviteViaWhatsApp({ phone, message: text })
     if (!ok) toast.error('Could not open WhatsApp')
@@ -9496,7 +9505,11 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
     }
     const result = await syncDeviceContacts({ manualContacts: [] })
     if (!isCurrent()) return
-    if (result.success) toast.success('Synced contacts removed')
+    if (result.success) {
+      setContactsTabFilter('')
+      setContactsRefreshFailed(false)
+      toast.success('Synced contacts removed')
+    }
     else toast.error(result.error || 'Could not remove synced contacts. Please retry.')
   }
 
@@ -9527,8 +9540,11 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
           })
           if (choice !== 'allow' || !isCurrent()) return
           const res = await syncDeviceContacts({ manualContacts: picked })
+          if (!isCurrent() || res.cancelled) return
           if (res.success) {
-            toast.success(`Synced ${picked.length} contacts — ${res.registered_count || 0} on ${chatBrandName}`)
+            setContactsTabFilter('')
+            setContactsRefreshFailed(false)
+            toast.success(`Synced ${res.synced_count ?? picked.length} contacts — ${res.registered_count || 0} on ${chatBrandName}`)
           } else {
             toast.error(res.error || 'Could not sync contacts')
           }
@@ -9539,8 +9555,12 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
         }
         return
       }
-      await fetchContactSuggestions()
-      toast.success('Contact suggestions refreshed')
+      setRefreshingContacts(true)
+      const refreshed = await fetchContactSuggestions()
+      if (!isCurrent()) return
+      setRefreshingContacts(false)
+      setContactsRefreshFailed(!refreshed)
+      if (refreshed) toast.success('Contact suggestions refreshed')
       return
     }
 
@@ -11131,7 +11151,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               triggerHaptic('light')
               setFriendModalTab('search')
               setShowAddFriendModal(true)
-              fetchFriendsAndRequests()
             }}
             title="Add Friend & Search Users"
             aria-label="Add friend and search users"
@@ -11404,7 +11423,6 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
             onClick={() => {
               setFriendModalTab('search')
               setShowAddFriendModal(true)
-              fetchFriendsAndRequests()
             }}
             title="Add Friend & Search Users"
             aria-label="Add friend and search users"
@@ -15241,33 +15259,26 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
       {/* ── ADD FRIEND & GLOBAL SEARCH MODAL (WhatsApp User Discovery) ── */}
       {addFriendModalPresence.mounted && (
-        <div 
-          onClick={() => {
-            setShowAddFriendModal(false)
-            setGlobalSearchQuery('')
-            setGlobalSearchResults([])
-          }}
+        <div
+          onClick={dismissAddFriend}
+          inert={addFriendModalPresence.isClosing}
           className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-0 sm:p-4 ${backdropMotionClass(addFriendModalPresence.isClosing)}`}
         >
-          <div 
+          <div
             onClick={(e) => e.stopPropagation()}
             ref={addFriendDialogRef}
             role="dialog"
             aria-modal="true"
             aria-label="Add friend"
             tabIndex={-1}
-            className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b p-5 sm:p-6 shadow-2xl flex flex-col space-y-4 max-h-[88dvh] overflow-hidden pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${sheetModalMotionClass(addFriendModalPresence.isClosing, 'sm')} ${
+            className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b p-4 sm:p-6 shadow-2xl flex flex-col gap-3 max-h-[90dvh] overflow-y-auto overscroll-contain [@media(max-height:450px)]:gap-2 [@media(max-height:450px)]:py-2 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${sheetModalMotionClass(addFriendModalPresence.isClosing, 'sm')} ${
               isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-[#f4f4f5]'
             }`}
           >
-            <SheetGrabHandle onDismiss={() => {
-              setShowAddFriendModal(false)
-              setGlobalSearchQuery('')
-              setGlobalSearchResults([])
-            }} />
+            <SheetGrabHandle onDismiss={dismissAddFriend} />
 
             {/* Modal Header */}
-            <div className={`flex items-center justify-between pb-3 border-b ${
+            <div className={`flex shrink-0 items-center justify-between pb-2 border-b ${
               isLight ? 'border-slate-200' : 'border-white/[0.07]'
             }`}>
               <div className="flex items-center gap-2">
@@ -15280,9 +15291,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                 type="button"
                 onClick={() => {
                   triggerHaptic('light')
-                  setShowAddFriendModal(false)
-                  setGlobalSearchQuery('')
-                  setGlobalSearchResults([])
+                  dismissAddFriend()
                 }}
                 aria-label="Close add friend dialog"
                 className="ui-icon-btn h-9 w-9"
@@ -15291,115 +15300,83 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               </button>
             </div>
 
-            {/* Segmented Tab Bar */}
             <div
               role="tablist"
               aria-label="Add friend options"
-              className={`grid grid-cols-4 gap-1 rounded-lg p-1 text-xs font-medium ${
+              className={`grid shrink-0 grid-cols-[.72fr_1.3fr_1.3fr_.78fr] gap-0.5 rounded-lg p-1 text-[11px] min-[380px]:text-xs font-medium ${
                 isLight ? 'bg-slate-100 text-slate-600' : 'bg-white/[0.05] text-zinc-400'
               }`}
             >
-              <button
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light')
-                  setFriendModalTab('search')
-                }}
-                role="tab"
-                aria-selected={friendModalTab === 'search'}
-                className={`cursor-pointer rounded-md py-1.5 transition-all ${
-                  friendModalTab === 'search'
-                    ? isLight ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'bg-white/[0.1] font-semibold text-white'
-                    : 'hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                Find
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light')
-                  setFriendModalTab('contacts')
-                }}
-                role="tab"
-                aria-selected={friendModalTab === 'contacts'}
-                className={`relative cursor-pointer rounded-md py-1.5 transition-all ${
-                  friendModalTab === 'contacts'
-                    ? isLight ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'bg-white/[0.1] font-semibold text-white'
-                    : 'hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <span>Contacts</span>
-                {unconnectedContactSuggestions.length > 0 && (
-                  <span className="ml-1 px-1.5 py-0.2 rounded-full text-[9px] bg-emerald-500 text-white font-black">
-                    {unconnectedContactSuggestions.length}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light')
-                  setFriendModalTab('requests')
-                }}
-                role="tab"
-                aria-selected={friendModalTab === 'requests'}
-                className={`relative cursor-pointer rounded-md py-1.5 transition-all ${
-                  friendModalTab === 'requests'
-                    ? isLight ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'bg-white/[0.1] font-semibold text-white'
-                    : 'hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <span>Requests</span>
-                {pendingRequestsCount > 0 && (
-                  <span className="ml-1 px-1.5 py-0.2 rounded-full text-[9px] bg-rose-500 text-white font-black">
-                    {pendingRequestsCount}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light')
-                  setFriendModalTab('invite')
-                }}
-                role="tab"
-                aria-selected={friendModalTab === 'invite'}
-                className={`cursor-pointer rounded-md py-1.5 transition-all ${
-                  friendModalTab === 'invite'
-                    ? isLight ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'bg-white/[0.1] font-semibold text-white'
-                    : 'hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                Invite
-              </button>
+              {[
+                ['search', 'Find'],
+                ['contacts', 'Contacts', unconnectedContactSuggestions.length],
+                ['requests', 'Requests', pendingRequestsCount],
+                ['invite', 'Invite'],
+              ].map(([tab, label, count], index) => (
+                <button
+                  key={tab}
+                  id={`add-friend-tab-${tab}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={friendModalTab === tab}
+                  aria-controls={friendModalTab === tab ? 'add-friend-panel' : undefined}
+                  tabIndex={friendModalTab === tab ? 0 : -1}
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setFriendModalTab(tab)
+                  }}
+                  onKeyDown={(event) => {
+                    const tabs = event.currentTarget.parentElement.children
+                    const next = {
+                      ArrowLeft: (index + tabs.length - 1) % tabs.length,
+                      ArrowRight: (index + 1) % tabs.length,
+                      Home: 0,
+                      End: tabs.length - 1,
+                    }[event.key]
+                    if (next == null) return
+                    event.preventDefault()
+                    tabs[next].focus()
+                    tabs[next].click()
+                  }}
+                  className={`flex items-center justify-center gap-0.5 min-h-9 rounded-md cursor-pointer ${
+                    friendModalTab === tab
+                      ? isLight ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'bg-white/[0.1] font-semibold text-white'
+                      : 'hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <span>{label}</span>
+                  {count > 0 && (
+                    <span aria-label={String(count)} className={`min-w-3.5 rounded-full px-1 text-[9px] leading-[14px] font-bold text-white ${
+                      tab === 'contacts' ? 'bg-emerald-700' : 'bg-rose-600'
+                    }`}>{count > 99 ? '99+' : count}</span>
+                  )}
+                </button>
+              ))}
             </div>
 
             {/* TAB 1: GLOBAL USER SEARCH */}
             {friendModalTab === 'search' && (
-              <div className="flex-1 flex flex-col min-h-0 space-y-3">
+              <div id="add-friend-panel" role="tabpanel" aria-labelledby="add-friend-tab-search" className="flex flex-col min-h-24 space-y-3">
                 <form onSubmit={handleGlobalSearch} className="flex items-center gap-2">
                   <div className="relative min-w-0 flex-1 flex items-center">
-                    <span className={`pointer-events-none absolute inset-y-0 left-3.5 flex select-none items-center text-xs font-semibold ${
-                      isLight ? 'text-amber-700' : 'text-amber-400'
-                    }`}>@</span>
+                    <Search className="pointer-events-none absolute left-3 size-3.5 opacity-60" />
                     <input
                       type="text"
-                      placeholder="@username, name, email or phone"
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      enterKeyHint="search"
+                      placeholder="Find a person"
                       value={globalSearchQuery}
                       onChange={(e) => setGlobalSearchQuery(e.target.value)}
                       aria-label="Search people by username, name, email or phone"
                       className="ui-input h-10 rounded-xl pl-8 pr-9 text-xs"
                     />
-                    {searchingGlobal ? (
-                      <Loader2 className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-amber-500" />
-                    ) : globalSearchQuery ? (
+                    {globalSearchQuery ? (
                       <button
                         type="button"
-                        onClick={() => {
-                          setGlobalSearchQuery('')
-                          setGlobalSearchResults([])
-                        }}
+                        onClick={() => setGlobalSearchQuery('')}
+                        aria-label="Clear search"
                         title="Clear search"
                         className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-black/10 hover:text-zinc-600 dark:hover:bg-white/10 dark:hover:text-zinc-200 cursor-pointer"
                       >
@@ -15409,23 +15386,28 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   </div>
                   <button
                     type="submit"
-                    disabled={searchingGlobal || !globalSearchQuery.trim()}
-                    className="ui-btn ui-btn-primary h-10 shrink-0 rounded-xl px-4 text-xs"
+                    disabled={searchingGlobal || !canSearch}
+                    className="ui-btn ui-btn-primary h-10 shrink-0 min-w-20 rounded-xl px-3 text-xs"
                   >
-                    {searchingGlobal ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Searching</span>
-                      </>
-                    ) : (
-                      'Search'
-                    )}
+                    {searchingGlobal ? <Loader2 aria-label="Searching" className="w-4 h-4 animate-spin" /> : 'Search'}
                   </button>
                 </form>
 
+                {!globalSearchQuery.trim() && (
+                  <p className="text-[11px] opacity-75">Search by @username, name, email or 10-digit phone number.</p>
+                )}
                 {/* Results list */}
-                <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1 max-h-[50dvh] sm:max-h-72">
-                  {searchingGlobal && globalSearchResults.length === 0 ? (
+                <div className="min-h-0 overflow-y-auto overscroll-contain space-y-2 pr-1 max-h-[50dvh] sm:max-h-72">
+                  {searchStatus === 'error' ? (
+                    <div role="alert" className="py-5 text-center text-xs space-y-2">
+                      <p>Could not search right now. Please try again shortly.</p>
+                      <button type="button" className="ui-btn ui-btn-secondary" onClick={runFriendSearch}>Retry search</button>
+                    </div>
+                  ) : searchStatus === 'idle' && globalSearchQuery.trim() ? (
+                    <p className="py-5 text-center text-xs opacity-75">
+                      {canSearch ? 'Type another character or tap Search.' : 'Enter a username after @.'}
+                    </p>
+                  ) : searchingGlobal ? (
                     <div className="py-8 text-center space-y-2">
                       <Loader2 className="w-6 h-6 animate-spin mx-auto text-amber-500" />
                       <p className={`text-xs ${isLight ? 'text-slate-400' : 'text-[#71717a]'}`}>
@@ -15460,7 +15442,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                                 {formatIndianPhoneDisplay(searchedPhoneCandidate)}
                               </div>
                               <div className={`text-[10px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                                Not registered on {chatBrandName} yet
+                                No matching account found
                               </div>
                             </div>
                           </div>
@@ -15561,8 +15543,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                               const isFriend = u.friend_status === 'friends'
                               const isPendingSent = u.friend_status === 'pending_sent'
                               const isPendingRecv = u.friend_status === 'pending_received'
-                              const isActionBusy = requestActionLoading === u.id
-                              const isRecvBusy = requestActionLoading === u.friend_request_id
+                              const isActionBusy = friendActions.has(`send:${u.id}`)
+                              const isRecvBusy = friendActions.has(`respond:${u.friend_request_id}`)
                               const displayName = u.contact_name || u.name || 'User'
                               return (
                                 <div
@@ -15607,6 +15589,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                                     {isFriend ? (
                                       <button
                                         type="button"
+                                        disabled={friendActions.has(`chat:${u.id}`)}
                                         onClick={() => handleDirectChatStart(u)}
                                         className="min-h-8 px-3 rounded-full bg-[#facc15] hover:bg-yellow-300 text-[#171204] text-[11px] font-bold cursor-pointer active:scale-95 transition"
                                       >
@@ -15624,7 +15607,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                                       <button
                                         type="button"
                                         disabled={isRecvBusy}
-                                        onClick={() => handleRespondRequest(u.friend_request_id, 'accept')}
+                                        onClick={() => handleRespondRequest(u.friend_request_id, 'accept', u)}
                                         className="min-h-8 px-3 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer active:scale-95 transition disabled:opacity-60"
                                       >
                                         {isRecvBusy ? '…' : 'Accept'}
@@ -15671,9 +15654,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     })() : (
                       <div className="py-8 text-center space-y-2">
                         <p className={`text-xs ${isLight ? 'text-slate-400' : 'text-[#71717a]'}`}>
-                          {globalSearchQuery ? 'No users found matching that query.' : 'Type @username, name, or a 10-digit mobile number to find or invite anyone.'}
+                          {globalSearchQuery.trim() ? 'No users found matching that query.' : 'Find friends here or share your personal invite link.'}
                         </p>
-                        {globalSearchQuery && (
+                        {globalSearchQuery.trim() && (
                           <button
                             type="button"
                             onClick={() => setFriendModalTab('invite')}
@@ -15691,7 +15674,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                       const isFriend = u.friend_status === 'friends'
                       const isPendingSent = u.friend_status === 'pending_sent'
                       const isPendingRecv = u.friend_status === 'pending_received'
-                      const isActionBusy = requestActionLoading === u.id
+                      const isActionBusy = friendActions.has(`send:${u.id}`)
 
                       return (
                         <div
@@ -15730,8 +15713,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                           <div className="shrink-0">
                             {isFriend ? (
                               <button type="button"
+                                disabled={friendActions.has(`chat:${u.id}`)}
                                 onClick={() => handleDirectChatStart(u)}
-                                className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-[11px] font-black cursor-pointer shadow-sm active:scale-95 transition-all"
+                                className="px-3 py-1.5 rounded-xl disabled:opacity-60 bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-[11px] font-black cursor-pointer shadow-sm active:scale-95 transition-all"
                               >
                                 Message
                               </button>
@@ -15743,11 +15727,11 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                               </span>
                             ) : isPendingRecv ? (
                               <button type="button"
-                                disabled={requestActionLoading === u.friend_request_id}
-                                onClick={() => handleRespondRequest(u.friend_request_id, 'accept')}
+                                disabled={friendActions.has(`respond:${u.friend_request_id}`)}
+                                onClick={() => handleRespondRequest(u.friend_request_id, 'accept', u)}
                                 className="px-3 py-1.5 rounded-xl bg-emerald-500 text-white text-[11px] font-black cursor-pointer shadow-sm active:scale-95 transition-all disabled:opacity-60 disabled:cursor-wait flex items-center justify-center gap-1 min-w-[64px]"
                               >
-                                {requestActionLoading === u.friend_request_id ? (
+                                {friendActions.has(`respond:${u.friend_request_id}`) ? (
                                   <>
                                     <Loader2 className="w-3 h-3 animate-spin" />
                                     <span>…</span>
@@ -15779,15 +15763,16 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
             {/* TAB 2: CONTACT SUGGESTIONS & PHONEBOOK INVITES */}
             {friendModalTab === 'contacts' && (
-              <div className="flex-1 flex flex-col min-h-0 space-y-3">
+              <div id="add-friend-panel" role="tabpanel" aria-labelledby="add-friend-tab-contacts" className="flex flex-col min-h-24 space-y-3">
                 <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
+                  <div className="relative flex-1 min-w-0">
                     <Search className={`pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 ${
                       isLight ? 'text-slate-400' : 'text-zinc-500'
                     }`} />
                     <input
                       type="text"
-                      placeholder="Filter contacts by name or number..."
+                      placeholder="Filter contacts"
+                      aria-label="Filter contacts by name, username or invitee number"
                       value={contactsTabFilter}
                       onChange={(e) => setContactsTabFilter(e.target.value)}
                       className="ui-input pl-8 pr-3 text-xs"
@@ -15795,20 +15780,23 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   </div>
                   <button
                     type="button"
-                    disabled={contactsSyncing}
+                    disabled={contactsSyncing || refreshingContacts}
                     onClick={() => handleSyncContactsAction({ requestPermission: true })}
                     className="ui-btn ui-btn-primary h-10 shrink-0 px-3 text-xs flex items-center gap-1.5"
-                    title="Sync device contacts"
+                    title={isCapacitorNative() ? 'Sync device contacts' : isWebContactPickerSupported() ? 'Pick contacts' : 'Refresh saved contacts'}
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${contactsSyncing ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`w-3.5 h-3.5 ${contactsSyncing || refreshingContacts ? 'animate-spin' : ''}`} />
                     <span>{isCapacitorNative() ? 'Sync' : isWebContactPickerSupported() ? 'Pick' : 'Refresh'}</span>
                   </button>
                 </div>
 
-                <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 max-h-[50dvh] sm:max-h-72">
+                <div className="min-h-0 overflow-y-auto overscroll-contain space-y-3 pr-1 max-h-[50dvh] sm:max-h-72">
+                  {contactsRefreshFailed && (
+                    <p role="alert" className="text-xs">Could not refresh contacts. Please try again.</p>
+                  )}
                   {(contactsSyncedCount > 0 || contactSyncEnabled(chatUser?.id)) && (
                     <button type="button" className="ui-btn ui-btn-secondary w-full min-h-10 text-xs"
-                      onClick={handleClearContacts} disabled={contactsSyncing}>
+                      onClick={handleClearContacts} disabled={contactsSyncing || refreshingContacts}>
                       Stop sync and remove synced contacts
                     </button>
                   )}
@@ -15826,7 +15814,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                       <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                         <button
                           type="button"
-                          disabled={contactsSyncing}
+                          disabled={contactsSyncing || refreshingContacts}
                           onClick={() => handleSyncContactsAction({ requestPermission: true })}
                           className="ui-btn ui-btn-primary px-4 py-2 text-xs"
                         >
@@ -15845,8 +15833,8 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     </div>
                   ) : null}
 
-                  {(!filteredContactSuggestions.length && !filteredUnregisteredContacts.length) && (contactsPermission === 'granted' || !isCapacitorNative()) ? (
-                    <div className={`p-4 rounded-2xl border text-center space-y-2 ${
+                  {(!filteredContactSuggestions.length && !filteredUnregisteredContacts.length) && !contactsRefreshFailed && !refreshingContacts && !contactsSyncing && ((contactsPermission === 'granted' && contactSyncEnabled(chatUser?.id)) || !isCapacitorNative()) ? (
+                    <div className={`p-4 rounded-2xl border text-center space-y-2 [overflow-wrap:anywhere] ${
                       isLight ? 'bg-slate-50 border-slate-200 text-slate-600' : 'bg-[#18181b] border-white/[0.07] text-zinc-400'
                     }`}>
                       <p className="text-xs font-medium">
@@ -15872,7 +15860,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                         const isFriend = u.friend_status === 'friends'
                         const isPendingSent = u.friend_status === 'pending_sent'
                         const isPendingRecv = u.friend_status === 'pending_received'
-                        const isActionBusy = requestActionLoading === u.id
+                        const isActionBusy = friendActions.has(`send:${u.id}`)
                         return (
                           <div
                             key={`contact-reg-${u.id}`}
@@ -15909,8 +15897,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                               {isFriend ? (
                                 <button
                                   type="button"
+                                  disabled={friendActions.has(`chat:${u.id}`)}
                                   onClick={() => handleDirectChatStart(u)}
-                                  className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-[11px] font-black cursor-pointer shadow-sm active:scale-95 transition-all"
+                                  className="px-3 py-1.5 rounded-xl disabled:opacity-60 bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-[11px] font-black cursor-pointer shadow-sm active:scale-95 transition-all"
                                 >
                                   Message
                                 </button>
@@ -15923,11 +15912,11 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                               ) : isPendingRecv ? (
                                 <button
                                   type="button"
-                                  disabled={requestActionLoading === u.friend_request_id}
-                                  onClick={() => handleRespondRequest(u.friend_request_id, 'accept')}
+                                  disabled={friendActions.has(`respond:${u.friend_request_id}`)}
+                                  onClick={() => handleRespondRequest(u.friend_request_id, 'accept', u)}
                                   className="px-3 py-1.5 rounded-xl bg-emerald-500 text-white text-[11px] font-black cursor-pointer shadow-sm active:scale-95 transition-all"
                                 >
-                                  Accept
+                                  {friendActions.has(`respond:${u.friend_request_id}`) ? '…' : 'Accept'}
                                 </button>
                               ) : (
                                 <button
@@ -16017,14 +16006,21 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
 
             {/* TAB 3: FRIEND REQUESTS */}
             {friendModalTab === 'requests' && (
-              <div className="flex-1 min-h-0 overflow-y-auto space-y-3 max-h-[52dvh] sm:max-h-72 pr-1">
+              <div id="add-friend-panel" role="tabpanel" aria-labelledby="add-friend-tab-requests" className="min-h-0 overflow-y-auto overscroll-contain space-y-3 max-h-[52dvh] sm:max-h-72 pr-1">
                 <div>
                   <h4 className={`text-xs font-black uppercase tracking-wider mb-2 ${
                     isLight ? 'text-slate-900' : 'text-white'
                   }`}>
                     Incoming Requests ({incomingRequests.length})
                   </h4>
-                  {(!incomingRequests || incomingRequests.length === 0) ? (
+                  {friendsLoadState === 'error' && (
+                    <div role="alert" className="flex items-center justify-between gap-2 text-xs py-2">
+                      Could not refresh requests.
+                      <button type="button" className="ui-btn ui-btn-secondary" onClick={() => fetchFriendsAndRequests()}>Retry</button>
+                    </div>
+                  )}
+                  {friendsLoadState === 'loading' && <p role="status" className="text-xs py-2">Loading requests…</p>}
+                  {incomingRequests.length === 0 ? friendsLoadState === 'ready' && (
                     <div className={`p-4 rounded-2xl border text-center text-xs ${
                       isLight ? 'bg-slate-50 border-slate-200 text-slate-500' : 'bg-[#18181b] border-white/[0.07] text-zinc-400'
                     }`}>
@@ -16034,7 +16030,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     (incomingRequests || []).map((req) => (
                       <div
                         key={req.request_id}
-                        className={`p-3 rounded-2xl border flex items-center justify-between gap-3 mb-2 ${
+                        className={`p-3 rounded-2xl border flex flex-col min-[430px]:flex-row min-[430px]:items-center justify-between gap-3 mb-2 ${
                           isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
                         }`}
                       >
@@ -16055,13 +16051,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                             </div>
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="grid grid-cols-2 gap-2 shrink-0">
                           <button type="button"
-                            disabled={requestActionLoading === req.request_id}
-                            onClick={() => handleRespondRequest(req.request_id, 'accept')}
-                            className="px-2.5 py-1.5 rounded-xl bg-emerald-500 text-white text-[11px] font-black active:scale-95 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-wait flex items-center justify-center gap-1 min-w-[64px]"
+                            disabled={friendActions.has(`respond:${req.request_id}`)}
+                            onClick={() => handleRespondRequest(req.request_id, 'accept', req)}
+                            className="px-2.5 min-h-9 rounded-xl bg-emerald-600 text-white text-[11px] font-black active:scale-95 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-wait flex items-center justify-center gap-1 min-w-[64px]"
                           >
-                            {requestActionLoading === req.request_id ? (
+                            {friendActions.get(`respond:${req.request_id}`) === 'accept' ? (
                               <>
                                 <Loader2 className="w-3 h-3 animate-spin" />
                                 <span>Accepting…</span>
@@ -16069,13 +16065,13 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                             ) : 'Accept'}
                           </button>
                           <button type="button"
-                            disabled={requestActionLoading === req.request_id}
-                            onClick={() => handleRespondRequest(req.request_id, 'decline')}
+                            disabled={friendActions.has(`respond:${req.request_id}`)}
+                            onClick={() => handleRespondRequest(req.request_id, 'decline', req)}
                             className={`px-2 py-1.5 rounded-xl border text-[11px] font-medium active:scale-95 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
                               isLight ? 'bg-white border-slate-200 text-slate-600' : 'bg-[#27272a] border-[#3f3f46] text-zinc-300 hover:text-white'
                             }`}
                           >
-                            {requestActionLoading === req.request_id ? '…' : 'Decline'}
+                            {friendActions.get(`respond:${req.request_id}`) === 'decline' ? 'Declining…' : 'Decline'}
                           </button>
                         </div>
                       </div>
@@ -16132,8 +16128,9 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                           @{fr.username || fr.name}
                         </div>
                         <button type="button"
+                          disabled={friendActions.has(`chat:${fr.friend_id ?? fr.id}`)}
                           onClick={() => handleDirectChatStart({ id: fr.friend_id ?? fr.id, username: fr.username, name: fr.name })}
-                          className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-[10px] font-black cursor-pointer shadow-sm active:scale-95 transition-all"
+                          className="px-2.5 py-1 rounded-xl disabled:opacity-60 bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-[10px] font-black cursor-pointer shadow-sm active:scale-95 transition-all"
                         >
                           Message
                         </button>
@@ -16144,10 +16141,10 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
               </div>
             )}
 
-            {/* TAB 3: INVITE FRIENDS TO OFFICIAL CHAT */}
+            {/* TAB 4: INVITE FRIENDS TO OFFICIAL CHAT */}
             {friendModalTab === 'invite' && (
-              <div className="space-y-3.5">
-                <div className={`p-4 rounded-2xl border text-center space-y-2 ${
+              <div id="add-friend-panel" role="tabpanel" aria-labelledby="add-friend-tab-invite" className="min-h-0 overflow-y-auto overscroll-contain space-y-3.5">
+                <div className={`p-4 rounded-2xl border text-center space-y-2 [overflow-wrap:anywhere] ${
                   isLight ? 'bg-amber-50/70 border-amber-300' : 'bg-yellow-500/10 border-yellow-500/20'
                 }`}>
                   <Share2 className={`w-8 h-8 mx-auto ${isLight ? 'text-amber-700' : 'text-[#facc15]'}`} />
@@ -16157,7 +16154,7 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                     Invite Friends to {chatBrandName}
                   </h4>
                   <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-zinc-200'}`}>
-                    Share your personal chat link. When friends open it, they can immediately find your handle and start chatting over encrypted messages.
+                    Share your link so friends can find @{chatUser?.username || inviteInfo?.username} and send a request. Once connected, you can chat privately.
                   </p>
                 </div>
 
@@ -16181,30 +16178,30 @@ export default function ChatConversation({ isVibeRoute = false, notificationTap,
                   </button>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-[.82fr_1.2fr_1fr] gap-1.5">
                   <button type="button"
-                    onClick={handleShareInviteSms}
-                    className={`w-full py-2.5 px-2.5 rounded-xl border font-black text-xs active:scale-95 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm ${
+                    onClick={() => handleInvitePhoneViaSms()}
+                    className={`w-full py-2.5 px-1 min-h-11 rounded-xl border font-black text-[11px] min-[380px]:text-xs active:scale-95 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm ${
                       isLight
                         ? 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
                         : 'bg-[#18181b] border-white/15 text-white hover:bg-[#27272a]'
                     }`}
                   >
-                    <MessageSquare className="w-3.5 h-3.5 text-amber-500" />
+                    <MessageSquare className="shrink-0 w-3.5 h-3.5 text-amber-500" />
                     <span>SMS</span>
                   </button>
                   <button type="button"
-                    onClick={handleShareInviteWhatsapp}
-                    className="w-full py-2.5 px-2.5 rounded-xl bg-emerald-600 text-white font-black text-xs hover:bg-emerald-700 active:scale-95 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                    onClick={() => handleInvitePhoneViaWhatsapp()}
+                    className="w-full py-2.5 px-1 min-h-11 rounded-xl bg-emerald-600 text-white font-black text-[11px] min-[380px]:text-xs hover:bg-emerald-700 active:scale-95 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
                   >
-                    <Share2 className="w-3.5 h-3.5" />
+                    <Share2 className="shrink-0 w-3.5 h-3.5" />
                     <span>WhatsApp</span>
                   </button>
                   <button type="button"
                     onClick={handleCopyInviteLink}
-                    className="w-full py-2.5 px-2.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] font-black text-xs hover:brightness-105 active:scale-95 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                    className="w-full py-2.5 px-1 min-h-11 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] font-black text-[11px] min-[380px]:text-xs hover:brightness-105 active:scale-95 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
                   >
-                    <Copy className="w-3.5 h-3.5" />
+                    <Copy className="shrink-0 w-3.5 h-3.5" />
                     <span>Copy Link</span>
                   </button>
                 </div>

@@ -204,6 +204,7 @@ test('YouTubePlayerAdapter implements full lifecycle without side effects', asyn
   // Calls before ready are safe no-ops; preferences are queued for onReady.
   adapter.setMuted(true)
   adapter.setVolume(0.45)
+  assert.equal(adapter.getVolume(), 0.45)
   adapter.play()
   adapter.pause()
   adapter.seekTo(12)
@@ -240,6 +241,8 @@ test('YouTubePlayerAdapter implements full lifecycle without side effects', asyn
 
   adapter.setMuted(false)
   adapter.setVolume(1.5) // clamps to 1.0 -> 100
+  player.getVolume = () => 35
+  assert.equal(adapter.getVolume(), 0.35)
   adapter.play()
   adapter.seekTo(42.5)
   assert.equal(adapter.getCurrentTime(), 42.5)

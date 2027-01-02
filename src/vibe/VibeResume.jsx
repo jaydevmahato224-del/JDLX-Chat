@@ -7,7 +7,7 @@ import { formatSeconds } from './vibeHelpers'
 import { vibePlayer } from './useVibePlayerStore'
 import { useSocial } from './socialStore'
 
-export default function VibeResume({ uid, youtubeEnabled, refreshToken = 0 }) {
+export default function VibeResume({ uid, providers, refreshToken = 0 }) {
   const [saved, setSaved] = useState(() => readVibeDraft(uid))
   const [result, setResult] = useState(null)
   useEffect(() => {
@@ -24,14 +24,14 @@ export default function VibeResume({ uid, youtubeEnabled, refreshToken = 0 }) {
     if (!ids) return
     const request = new AbortController()
     fetchVibeTracks({
-      ids: ids.split(','), limit: 50, signal: request.signal, providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      ids: ids.split(','), limit: 50, signal: request.signal, providers,
     }).then(({ tracks }) => {
-      if (!request.signal.aborted) setResult({ ids, youtubeEnabled, tracks })
+      if (!request.signal.aborted) setResult({ ids, providers, tracks })
     }).catch(() => { /* Leave the saved point intact for the next visit. */ })
     return () => request.abort()
-  }, [ids, youtubeEnabled, refreshToken])
+  }, [ids, providers, refreshToken])
 
-  const draft = result && result.ids === ids && result.youtubeEnabled === youtubeEnabled
+  const draft = result && result.ids === ids && result.providers === providers
     ? resolveVibeDraft(saved, result.tracks) : null
   if (!draft) return null
   const { track, seconds, queue } = draft

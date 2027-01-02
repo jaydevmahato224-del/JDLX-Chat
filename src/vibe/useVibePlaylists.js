@@ -12,7 +12,7 @@ function chunkIds(ids) {
   return batches
 }
 
-export function useVibePlaylists(uid, { activePlaylistId = null, enabled = true, youtubeEnabled = false } = {}) {
+export function useVibePlaylists(uid, { activePlaylistId = null, enabled = true, providers } = {}) {
   const [playlists, setPlaylists] = useState(() => readVibePlaylists(uid))
   const [result, setResult] = useState(null)
   const [refresh, setRefresh] = useState(0)
@@ -47,7 +47,6 @@ export function useVibePlaylists(uid, { activePlaylistId = null, enabled = true,
       return
     }
     const ctrl = new AbortController()
-    const providers = youtubeEnabled ? ['b2', 'youtube'] : undefined
     const batches = chunkIds(key.split(','))
     setResult(null)
     Promise.all(batches.map(batch => fetchVibeTracks({
@@ -61,16 +60,16 @@ export function useVibePlaylists(uid, { activePlaylistId = null, enabled = true,
       for (const res of responses) {
         for (const track of res?.tracks || []) tracks.set(track.id, track)
       }
-      setResult({ key, youtubeEnabled, tracks })
+      setResult({ key, providers, tracks })
     }).catch(err => {
       if (!ctrl.signal.aborted) {
-        setResult({ key, youtubeEnabled, error: err.message || 'Could not load playlist songs.' })
+        setResult({ key, providers, error: err.message || 'Could not load playlist songs.' })
       }
     })
     return () => ctrl.abort()
-  }, [key, enabled, youtubeEnabled, refresh])
+  }, [key, enabled, providers, refresh])
 
-  const current = result?.key === key && result.youtubeEnabled === youtubeEnabled ? result : null
+  const current = result?.key === key && result.providers === providers ? result : null
   const trackMap = useMemo(() => current?.tracks || new Map(), [current])
 
   const getTracks = useCallback((playlist) => {

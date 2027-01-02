@@ -101,16 +101,12 @@ export async function readNativeDeviceContacts() {
   if (!perm.granted) {
     return { permission: perm.state, granted: false, contacts: [] }
   }
-  try {
-    const res = await Contacts.getContacts()
-    return {
-      permission: 'granted',
-      granted: true,
-      contacts: dedupeNormalizedContacts(res?.contacts || [])
-    }
-  } catch (err) {
-    console.warn('[contacts] failed reading phonebook:', err)
-    throw err
+  const res = await Contacts.getContacts()
+  if (!Array.isArray(res?.contacts)) throw new Error('Could not read device contacts')
+  return {
+    permission: 'granted',
+    granted: true,
+    contacts: dedupeNormalizedContacts(res.contacts)
   }
 }
 
@@ -134,7 +130,7 @@ export async function pickWebContacts() {
 }
 
 export function buildInviteMessage({ recipientName = '', inviteInfo = null, chatUser = null, brandName = 'JDLX Chat' } = {}) {
-  const handle = inviteInfo?.username || chatUser?.username || 'member'
+  const handle = chatUser?.username || inviteInfo?.username || 'member'
   const inviteUrl = getChatInviteUrl(handle)
   const baseShareText = `Hey! Chat with me on ${brandName} – secure, encrypted messaging. Join using my invite link (@${handle}): ${inviteUrl}`
 

@@ -257,7 +257,7 @@ def test_music_youtube_flag_defaults_off_and_gates_capability(client, foundation
 
     # Social contexts stay B2-only by default and honor feature flags when opted in (Phase 5).
     import social_music
-    assert list(social_music.licensed([B2_TRACK_ID, YT_TRACK_ID], "listen")) == [B2_TRACK_ID]
+    assert list(social_music.licensed([B2_TRACK_ID, YT_TRACK_ID], "listen", flags=feat_on.json["data"]["flags"])) == [B2_TRACK_ID]
     assert client.post(
         f"/api/vibe/tracks/{YT_TRACK_ID}/stream",
         headers=chat_hdr,
@@ -409,3 +409,69 @@ def test_youtube_stream_works_without_b2_when_enabled_and_preserves_rate_limit_a
 
     # Keep B2 helper untouched check.
     assert vibe_db.check_vibe_db_connectivity()["reachable"] is True
+
+
+def test_youtube_only_restricts_all_listener_paths_and_restores_audio(client, foundation_env):
+    chat, admin, db, catalogue = foundation_env
+    flags_url = "/api/chat/admin/features"
+    tracks = "/api/vibe/tracks"
+    providers = ["b2", "youtube"]
+    mixed = "?providers=b2,youtube"
+    music = "/api/chat/music"
+
+    def toggle(key, enabled):
+        response = client.post(flags_url, headers=admin, json={"flag_key": key, "enabled": enabled})
+        assert response.status_code == 200
+        assert response.json["data"]["enabled"] is enabled
+
+    def ids(query):
+        res = client.get(tracks + query, headers=chat)
+        assert res.status_code == 200
+        return {t["id"] for t in res.json["data"]["tracks"]}
+
+    key = "vibe_youtube_only"
+    assert client.get("/api/chat/features").json["data"]["flags"][key] is False
+    assert client.post(flags_url, headers=chat, json={"flag_key": key, "enabled": True}).status_code in (401, 403)
+    assert client.post(flags_url, headers=admin, json={"flag_key": key, "enabled": "false"}).status_code == 400
+    db.execute("UPDATE chat_feature_flags SET enabled=1 WHERE flag_key LIKE 'music_%'")
+    db.commit()
+    assert ids(mixed) == {B2_TRACK_ID, YT_TRACK_ID}
+    room = client.post(music + "/sessions", headers=chat, json={"track_id": B2_TRACK_ID}).json["data"]
+    toggle(key, True)
+    flags = client.get("/api/chat/features").json["data"]["flags"]
+    assert flags[key] and flags["music_youtube"] and flags["music_share"] and flags["music_listen"]
+    assert not any(flags[k] for k in ("music_profile", "music_mood", "music_status"))
+    for query in ("", "?providers=unknown", "?providers=b2", mixed + "&ids=" + B2_TRACK_ID):
+        assert ids(query) == set()
+    assert ids(mixed) == ids("?providers=youtube") == ids(mixed + "&use=listen") == {YT_TRACK_ID}
+    cats = client.get("/api/vibe/categories" + mixed, headers=chat).json["data"]["categories"]
+    assert [c["slug"] for c in cats] == ["classical"]
+    assert client.get(f"{tracks}/{B2_TRACK_ID}{mixed}", headers=chat).status_code == 404
+    assert client.get(f"{tracks}/{YT_TRACK_ID}{mixed}", headers=chat).status_code == 200
+    for body in ({}, {"providers": ["b2"]}, {"providers": providers},
+                 {"providers": providers, "social": {"use": "share"}}):
+        assert client.post(f"{tracks}/{B2_TRACK_ID}/stream", headers=chat, json=body).status_code == 404
+    stream = client.post(f"{tracks}/{YT_TRACK_ID}/stream", headers=chat, json={"providers": providers})
+    assert stream.json["data"]["playback_provider"] == "youtube" and "stream_url" not in stream.json["data"]
+    for tid, expected in ((B2_TRACK_ID, 404), (YT_TRACK_ID, 200)):
+        body = {"track_id": tid, "providers": providers}
+        assert client.post(music + "/resolve", headers=chat, json={**body, "use": "share"}).status_code == expected
+        assert client.post(music + "/sessions", headers=chat, json=body).status_code == expected
+    # A listener can still leave a room created before the policy changed.
+    room_url = f"{music}/sessions/{room['id']}"
+    assert client.post(room_url, headers=chat, json={"action": "end", "revision": room["revision"]}).status_code == 200
+    admin_rows = client.get("/api/vibe/admin/tracks?source_provider=b2", headers=admin).json["data"]["tracks"]
+    assert [t["id"] for t in admin_rows] == [B2_TRACK_ID]
+    catalogue.execute("UPDATE vibe_track_licenses SET recording_verified=0 WHERE track_id=?", (YT_TRACK_ID,))
+    catalogue.commit()
+    assert not ids(mixed)
+    assert client.post(f"{tracks}/{YT_TRACK_ID}/stream", headers=chat, json={"providers": providers}).status_code == 404
+    catalogue.execute("UPDATE vibe_track_licenses SET recording_verified=1 WHERE track_id=?", (YT_TRACK_ID,))
+    catalogue.commit()
+    toggle("music_youtube", False)
+    assert not ids(mixed)
+    toggle(key, False)
+    assert ids(mixed) == {B2_TRACK_ID}
+    assert client.post(f"{tracks}/{B2_TRACK_ID}/stream", headers=chat, json={}).status_code == 200
+    restored = client.get("/api/chat/features").json["data"]["flags"]
+    assert all(restored[k] for k in ("music_profile", "music_mood", "music_status"))

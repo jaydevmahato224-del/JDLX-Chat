@@ -433,7 +433,7 @@ def test_batch_routes_rbac_lookup_duplicates_and_pending_review_only(client, adm
         },
     )
     assert reg.status_code == 201, reg.get_json()
-    monkeypatch.setattr("vibe.routes.is_music_youtube_enabled", lambda: True)
+    monkeypatch.setattr("vibe.routes.playback_flags", lambda: {"music_youtube": True, "vibe_youtube_only": False})
     chat_hdr = {"Authorization": f"Bearer {reg.json['data']['chat_token']}"}
     nonstop = client.get("/api/vibe/tracks?providers=b2,youtube&min_duration_ms=900001", headers=chat_hdr)
     assert nonstop.status_code == 200, nonstop.get_json()

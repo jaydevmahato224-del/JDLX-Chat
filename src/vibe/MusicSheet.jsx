@@ -1,3 +1,4 @@
+import { vibeProviders } from './vibeProviders'
 import { useEffect, useState } from 'react'
 import { Check, ChevronDown, ChevronRight, FolderOpen, Headphones, Heart, ListMusic, Music, Radio, Search, Send, Smile, Trash2, UserRound, X } from 'lucide-react'
 import toast from 'react-hot-toast'
@@ -162,15 +163,17 @@ function Invitation({ panel }) {
   const [declined, setDeclined] = useState(false)
   const room = useSocial(s => s.room)
   const busy = useSocial(s => s.busy)
-  const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
+  const providers = useChatStore(s => vibeProviders(s.featureFlags))
   useEffect(() => {
     const ctrl = new AbortController()
+    setResult(null)
     const baseBody = together ? { ...pairContext(roomId), action: 'preview' } : {}
-    const body = youtubeEnabled ? { ...baseBody, providers: ['b2', 'youtube'] } : baseBody
+    const body = providers ? { ...baseBody, providers } : baseBody
     musicApi('/sessions/' + sid, body, 'POST', ctrl.signal)
-      .then(setResult).catch(err => { if (!ctrl.signal.aborted) setResult({ error: err.message }) })
+      .then(data => { if (!ctrl.signal.aborted) setResult(data) })
+      .catch(err => { if (!ctrl.signal.aborted) setResult({ error: err.message }) })
     return () => ctrl.abort()
-  }, [sid, roomId, together, youtubeEnabled])
+  }, [sid, roomId, together, providers])
   if (declined) return <p>Invitation declined.</p>
   if (!result) return <small role="status">Checking invitation…</small>
   if (result.error) return <p>{result.error}</p>
@@ -179,7 +182,7 @@ function Invitation({ panel }) {
   const decline = async () => {
     try {
       const context = together ? pairContext(roomId) : {}
-      const probeBody = youtubeEnabled ? { providers: ['b2', 'youtube'] } : {}
+      const probeBody = providers ? { providers } : {}
       const current = together ? result : await musicApi('/sessions/' + sid, probeBody)
       await musicApi('/sessions/' + sid, { ...context, action: 'decline', revision: current.revision })
       setDeclined(true)
@@ -402,9 +405,9 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
         {view === 'room' && room && <ListeningRoom room={room} uid={uid} busy={busy} />}
         {(['choose','listen','share','enqueue','change','favourites'].includes(view) || (view === 'together' && available)) && (
           favourites && !favourites.length ? <p><Heart size={18} /> Save songs with the heart on a music card. Favourites stay on this device.</p> :
-            <TrackPicker use={view === 'choose' ? panel.use : view === 'share' ? 'share' : favourites ? undefined : 'listen'}
+            <TrackPicker key={JSON.stringify(vibeProviders(flags))} use={view === 'choose' ? panel.use : view === 'share' ? 'share' : favourites ? undefined : 'listen'}
               onPlay={view === 'favourites' && !room ? playPrivately : undefined}
-              together={flags.music_lyrics && (view === 'together' || (pair && ['change','enqueue'].includes(view)))}
+              together={!flags.vibe_youtube_only && flags.music_lyrics && (view === 'together' || (pair && ['change','enqueue'].includes(view)))}
               busy={busy} favourites={favourites} mood={panel.use === 'mood' ? mood : null} light={light} choose={choose} />
         )}
       </div>

@@ -36,6 +36,7 @@ export default [
   {
     ignores: [
       'dist/',
+      'ludo-lab/dist/',
       '.vercel/',
       'android/',
       'admin-panel/',

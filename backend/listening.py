@@ -114,7 +114,7 @@ def create(db, uid, body):
         from vibe_together import create_pair
         return create_pair(db, uid, body, tid)
     allow_youtube = allow_youtube_for_request(flags, body.get("providers"))
-    track = checked_track(tid, "listen", allow_youtube=allow_youtube)
+    track = checked_track(tid, "listen", flags=flags, allow_youtube=allow_youtube)
     sid = uuid.uuid4().hex
     now = now_ms()
     db.execute("""INSERT INTO chat_music_sessions(id,host_id,track_id,anchor_ms,expires_ms)
@@ -236,10 +236,10 @@ def session(db, uid, body, sid):
         ids.add(track_id(body.get("track_id")))
     exiting = action in ("leave", "decline", "end")
     allow_youtube = allow_youtube_for_request(flags, body.get("providers"))
-    tracks = {} if exiting else licensed(ids, "listen", allow_youtube=allow_youtube)
+    tracks = {} if exiting else licensed(ids, "listen", flags=flags, allow_youtube=allow_youtube)
     if (not exiting and not allow_youtube and flags.get("music_youtube")
             and room["track_id"] not in tracks
-            and room["track_id"] in licensed([room["track_id"]], "listen", allow_youtube=True)):
+            and room["track_id"] in licensed([room["track_id"]], "listen", flags=flags, allow_youtube=True)):
         require(False, "Update the app to play YouTube tracks in Listen Together.", 409)
     if action in ("join", "invite"):
         require(room["track_id"] in tracks, "Track no longer available.", 404)

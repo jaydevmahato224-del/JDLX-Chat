@@ -1565,6 +1565,8 @@ let conversationsQueuedPromise = null
 let conversationsDebounceTimer = null
 let conversationsStateEpoch = 0
 let blockedListVersion = 0
+let friendsListVersion = 0
+let contactSuggestionsVersion = 0
 const blockEdits = new Set()
 let syncProfileInFlight = null
 let lastProfileSyncAt = 0
@@ -2009,6 +2011,7 @@ export const useChatStore = create((set, get) => ({
   incomingRequests: [],
   outgoingRequests: [],
   pendingRequestsCount: 0,
+  friendsLoadState: 'idle',
   inviteInfo: null,
   contactSuggestions: [],
   unregisteredContacts: [],
@@ -2638,6 +2641,8 @@ export const useChatStore = create((set, get) => ({
       incomingRequests: userChanged ? [] : get().incomingRequests,
       outgoingRequests: userChanged ? [] : get().outgoingRequests,
       pendingRequestsCount: userChanged ? 0 : get().pendingRequestsCount,
+      friendsLoadState: userChanged ? 'idle' : get().friendsLoadState,
+      inviteInfo: userChanged ? null : get().inviteInfo,
       contactSuggestions: userChanged ? [] : get().contactSuggestions,
       unregisteredContacts: userChanged ? [] : get().unregisteredContacts,
       contactsSyncedAt: userChanged ? 0 : get().contactsSyncedAt,
@@ -2823,6 +2828,8 @@ export const useChatStore = create((set, get) => ({
       incomingRequests: [],
       outgoingRequests: [],
       pendingRequestsCount: 0,
+      friendsLoadState: 'idle',
+      inviteInfo: null,
       contactSuggestions: [],
       unregisteredContacts: [],
       contactsSyncing: false,
@@ -6449,7 +6456,7 @@ export const useChatStore = create((set, get) => ({
   },
 
   // 5. Open Direct 1-to-1 Chat with any User
-  openDirectChat: async (targetUserId) => {
+  openDirectChat: async (targetUserId, { isCurrent = () => true } = {}) => {
     const token = get().chatToken
     const accountId = get().chatUser?.id
     if (!token || !targetUserId || targetUserId === 'jdlx-team') return { success: false }
@@ -6472,7 +6479,7 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()
-      if (!sameId(get().chatUser?.id, accountId)) return { success: false }
+      if (!sameId(get().chatUser?.id, accountId) || !isCurrent()) return { success: false, cancelled: true }
       if (res.ok && json.success && json.data?.conversation) {
         const conv = json.data.conversation
         set((state) => {
@@ -6491,7 +6498,9 @@ export const useChatStore = create((set, get) => ({
     } catch (err) {
       return { success: false, error: err.message }
     } finally {
-      if (sameId(get().chatUser?.id, accountId)) set({ _openingDirectChatId: null })
+      if (sameId(get().chatUser?.id, accountId) && sameId(get()._openingDirectChatId, targetUserId)) {
+        set({ _openingDirectChatId: null })
+      }
     }
   },
 
@@ -6500,6 +6509,11 @@ export const useChatStore = create((set, get) => ({
     const token = get().chatToken
     if (!token) return
     const accountId = get().chatUser?.id
+    const epoch = getChatSessionEpoch()
+    const version = ++friendsListVersion
+    const current = () => version === friendsListVersion && epoch === getChatSessionEpoch()
+      && sameId(get().chatUser?.id, accountId) && !!get().chatToken
+    if (get().friendsLoadState !== 'ready') set({ friendsLoadState: 'loading' })
     let privacySnapshotMatches = false
 
     try {
@@ -6507,26 +6521,30 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()
-      if (!sameId(get().chatUser?.id, accountId)) return
-      if (res.ok && json.success) {
-        const friendsList = (json.data.friends || []).filter((entry) => !isTeamSystemIdentity(entry))
+      if (current() && res.ok && json.success && [json.data?.friends, json.data?.incoming_requests, json.data?.outgoing_requests].every(Array.isArray)) {
+        const visible = (entry) => !isTeamSystemIdentity(entry)
+        const friendsList = json.data.friends.filter(visible)
+        const incomingRequests = json.data.incoming_requests.filter(visible)
         const ownSettings = json.data.my_ghost_settings
         privacySnapshotMatches = ownSettings && Object.keys(get().ghostSettings).every(
           (field) => ownSettings[field] === get().ghostSettings[field]
         )
         set({
           friends: friendsList,
-          incomingRequests: (json.data.incoming_requests || []).filter((entry) => !isTeamSystemIdentity(entry)),
-          outgoingRequests: (json.data.outgoing_requests || []).filter((entry) => !isTeamSystemIdentity(entry)),
-          pendingRequestsCount: json.data.pending_count || 0
+          incomingRequests,
+          outgoingRequests: json.data.outgoing_requests.filter(visible),
+          pendingRequestsCount: incomingRequests.length,
+          friendsLoadState: 'ready',
         })
         const uid = get().chatUser?.id
         if (uid) {
           setCachedFriends(uid, friendsList)
         }
+      } else if (current()) {
+        set({ friendsLoadState: 'error' })
       }
-    } catch (e) {
-      console.warn('Fetch friends error:', e)
+    } catch {
+      if (current()) set({ friendsLoadState: 'error' })
     }
     // Keep cross-device privacy enforcement on the inbox cadence. Older
     // servers omit the snapshot and continue using the dedicated endpoint.
@@ -6902,6 +6920,7 @@ export const useChatStore = create((set, get) => ({
       while (!controller.signal.aborted) {
         try {
           const requested = rosterSync.requestToken(get())
+          const friendsVersion = friendsListVersion
           const res = await apiFetch(
             `/chat/social/events?since=${encodeURIComponent(get().socialRealtimeRevision || '')}&timeout=3&roster=${requested}`,
             { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal, timeoutMs: chatTimeoutMs('poll') }
@@ -6917,8 +6936,12 @@ export const useChatStore = create((set, get) => ({
 
           const data = json.data || {}
           const previousRevision = get().socialRealtimeRevision
-          const patch = rosterSync.apply(data, get(), requested)
-          if (patch) set(patch)
+          // A request may have been answered during the long poll. Never
+          // restore its stale rows over a newer refresh or local decision.
+          const patch = friendsVersion === friendsListVersion && rosterSync.apply(data, get(), requested)
+          if (patch?.friends) {
+            set({ ...patch, friendsLoadState: 'ready' })
+          } else if (patch) set(patch)
 
           // New incoming message or friendship/notification status changed: sync inbox, notifications & active chat in real-time
           if (previousRevision && data.revision && data.revision !== previousRevision) {
@@ -6968,6 +6991,7 @@ export const useChatStore = create((set, get) => ({
   sendFriendRequest: async (targetUserId, username = null) => {
     const token = get().chatToken
     const accountId = get().chatUser?.id
+    const epoch = getChatSessionEpoch()
     if (!token) return { success: false, error: 'Not authenticated' }
     if (
       targetUserId === 'jdlx-team' ||
@@ -6989,7 +7013,7 @@ export const useChatStore = create((set, get) => ({
         })
       })
       const json = await res.json()
-      if (!sameId(get().chatUser?.id, accountId)) return { success: false }
+      if (epoch !== getChatSessionEpoch() || !sameId(get().chatUser?.id, accountId)) return { success: false }
       if (res.ok && json.success) {
         const friendStatus = json.data?.status === 'friends' ? 'friends' : 'pending_sent'
         if (targetUserId) {
@@ -6998,11 +7022,19 @@ export const useChatStore = create((set, get) => ({
             action: friendStatus === 'friends' ? 'accept' : 'request'
           })
         }
-        set((state) => ({
-          contactSuggestions: (state.contactSuggestions || []).map((u) =>
-            sameId(u.id, targetUserId) ? { ...u, friend_status: friendStatus } : u
-          )
-        }))
+        contactSuggestionsVersion++
+        set((state) => {
+          const incomingRequests = state.incomingRequests.filter((r) => !sameId(r.user_id, targetUserId))
+          const outgoingRequests = state.outgoingRequests.filter((r) => !sameId(r.user_id, targetUserId))
+          if (targetUserId && friendStatus === 'pending_sent' && json.data?.request_id) {
+            outgoingRequests.unshift({ request_id: json.data.request_id, user_id: targetUserId, username })
+          }
+          return {
+            incomingRequests, outgoingRequests, pendingRequestsCount: incomingRequests.length,
+            contactSuggestions: state.contactSuggestions.map((u) => sameId(u.id, targetUserId)
+              ? { ...u, friend_status: friendStatus, friend_request_id: json.data?.request_id ?? null } : u),
+          }
+        })
         get().fetchFriendsAndRequests()
         if (friendStatus === 'friends') get().fetchConversations()
         if (get().contactSuggestions.length > 0) {
@@ -7019,6 +7051,7 @@ export const useChatStore = create((set, get) => ({
   respondFriendRequest: async (requestId, action) => {
     const token = get().chatToken
     const accountId = get().chatUser?.id
+    const epoch = getChatSessionEpoch()
     if (!token) return { success: false }
 
     try {
@@ -7031,11 +7064,12 @@ export const useChatStore = create((set, get) => ({
         body: JSON.stringify({ request_id: requestId, action })
       })
       const json = await res.json()
-      if (!sameId(get().chatUser?.id, accountId)) return { success: false }
+      if (epoch !== getChatSessionEpoch() || !sameId(get().chatUser?.id, accountId)) return { success: false }
       if (res.status === 404 || res.status === 409) {
         get().fetchFriendsAndRequests()
         get().fetchConversations()
         if (get().contactSuggestions.length > 0) get().fetchContactSuggestions()
+        return { success: false, changed: true, error: json.message }
       }
       if (res.ok && json.success) {
         const targetFriendId = json.data?.friend_id
@@ -7045,24 +7079,23 @@ export const useChatStore = create((set, get) => ({
             action
           })
         }
-        set((state) => ({
-          contactSuggestions: (state.contactSuggestions || []).map((u) => {
-            if (sameId(u.friend_request_id, requestId) || (targetFriendId && sameId(u.id, targetFriendId))) {
-              return {
-                ...u,
-                friend_status: action === 'accept' ? 'friends' : 'none',
-                friend_request_id: null
-              }
-            }
-            return u
-          })
-        }))
+        contactSuggestionsVersion++
+        set((state) => {
+          const incomingRequests = state.incomingRequests.filter((r) => !sameId(r.request_id, requestId))
+          return {
+            incomingRequests, pendingRequestsCount: incomingRequests.length,
+            contactSuggestions: state.contactSuggestions.map((u) => {
+              if (!sameId(u.friend_request_id, requestId) && !sameId(u.id, targetFriendId)) return u
+              return { ...u, friend_status: action === 'accept' ? 'friends' : 'none', friend_request_id: null }
+            })
+          }
+        })
         get().fetchFriendsAndRequests()
-        get().fetchConversations()
+        const inboxRefresh = get().fetchConversations()
         if (get().contactSuggestions.length > 0) {
           get().fetchContactSuggestions()
         }
-        return { success: true, data: json.data }
+        return { success: true, data: json.data, inboxRefresh }
       }
       return { success: false, error: json.message }
     } catch (err) {
@@ -7085,7 +7118,10 @@ export const useChatStore = create((set, get) => ({
       }
       if (!sameId(get().chatUser?.id, userId)) return { success: false, error: 'Session changed' }
       const removedId = json.data?.friend_id ?? friendId
+      contactSuggestionsVersion++
       set((state) => ({
+        contactSuggestions: state.contactSuggestions.map((u) => sameId(u.id, removedId)
+          ? { ...u, friend_status: 'none', friend_request_id: null } : u),
         friends: state.friends.filter((friend) => !sameId(friend.friend_id ?? friend.id, removedId)),
         friendMoods: state.friendMoods.filter((friend) => !sameId(friend.user_id ?? friend.friend_id ?? friend.id, removedId)),
         friendStatuses: state.friendStatuses.filter((friend) => !sameId(friend.user_id ?? friend.friend_id ?? friend.id, removedId)),
@@ -7102,6 +7138,8 @@ export const useChatStore = create((set, get) => ({
   // 7. Invite details
   fetchInviteInfo: async () => {
     const token = get().chatToken
+    const accountId = get().chatUser?.id
+    const epoch = getChatSessionEpoch()
     if (!token) return null
 
     try {
@@ -7109,6 +7147,7 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()
+      if (epoch !== getChatSessionEpoch() || !sameId(get().chatUser?.id, accountId)) return null
       if (res.ok && json.success) {
         set({ inviteInfo: json.data })
         return json.data
@@ -7133,13 +7172,15 @@ export const useChatStore = create((set, get) => ({
     const syncedAt = get().contactsSyncedAt
     const current = () => epoch === getChatSessionEpoch() && sameId(get().chatUser?.id, uid) && !!get().chatToken
     if (!token) return null
+    const version = ++contactSuggestionsVersion
 
     try {
       const res = await apiFetch('/chat/contacts/suggestions', {
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()
-      if (current() && get().contactsSyncedAt === syncedAt && !get().contactsSyncing && res.ok && json.success && json.data) {
+      if (current() && version === contactSuggestionsVersion && get().contactsSyncedAt === syncedAt &&
+          !get().contactsSyncing && res.ok && json.success && Array.isArray(json.data?.registered) && Array.isArray(json.data?.unregistered)) {
         set({
           contactSuggestions: (json.data.registered || []).filter((entry) => !isTeamSystemIdentity(entry)),
           unregisteredContacts: json.data.unregistered || [],
@@ -7244,7 +7285,9 @@ export const useChatStore = create((set, get) => ({
   // Global User Search
   searchUsers: async (query, signal) => {
     const token = get().chatToken
-    if (!token || !query?.trim()) return []
+    const accountId = get().chatUser?.id
+    const epoch = getChatSessionEpoch()
+    if (!token || !query?.trim()) return null
 
     try {
       const res = await apiFetch(`/chat/users/search?q=${encodeURIComponent(query.trim())}`, {
@@ -7253,12 +7296,14 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()
-      if (res.ok && json.success) {
-        return (json.data || []).filter((entry) => !isTeamSystemIdentity(entry))
+      if (signal?.aborted || epoch !== getChatSessionEpoch() || !sameId(get().chatUser?.id, accountId)) return null
+      if (res.ok && json.success && Array.isArray(json.data)) {
+        return json.data.filter((entry) => entry?.id && !sameId(entry.id, accountId) && !isTeamSystemIdentity(entry))
       }
-      return []
+      // Only a successful empty search can offer the phone invitation flow.
+      return null
     } catch {
-      return []
+      return null
     }
   },
 

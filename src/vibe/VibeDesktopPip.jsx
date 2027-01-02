@@ -41,7 +41,7 @@ const pipCss = `
 `
 
 export function DesktopPipContent({ session }) {
-  const { currentTrack, currentIndex, queue, status, streamMuted, mutedByAutoplay, error } = useVibePlayerState()
+  const { currentTrack, currentIndex, currentTime, queue, status, streamMuted, mutedByAutoplay, error } = useVibePlayerState()
   if (!session || !currentTrack || currentTrack.social) return null
   const busy = ['playing', 'loading', 'buffering'].includes(status)
   const retry = status === 'error'
@@ -54,7 +54,7 @@ export function DesktopPipContent({ session }) {
         <strong dir="auto" title={currentTrack.title}>{currentTrack.title}</strong>
         <small dir="auto" title={error || undefined}>{error || currentTrack.artist_name || 'JDLX Vibe'}</small>
       </div>
-      <button type="button" aria-label="Previous" disabled={currentIndex < 1}
+      <button type="button" aria-label="Previous" disabled={currentIndex < 1 && currentTime <= 3}
         onClick={() => vibePlayer.playPrevious()}><SkipBack size={16} /></button>
       <button type="button" className="play" aria-label={retry ? 'Retry' : busy ? 'Pause' : 'Play'}
         onClick={() => retry ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause()}>

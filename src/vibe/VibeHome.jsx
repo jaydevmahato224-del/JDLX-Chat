@@ -130,7 +130,7 @@ function Shelf({ row, heard, currentId, playing, busy, room, roomBusy, onPlay, p
 const moodIcons = { chill: Waves, lofi: Moon, romantic: Heart, focus: BookOpen, happy: Sun,
   sad: CloudRain, party: Flame, rap: Mic2, heavy: Guitar }
 
-function MoodShelf({ profile, candidates, visible, youtubeEnabled, canFetch, ...player }) {
+function MoodShelf({ profile, candidates, visible, providers, canFetch, ...player }) {
   const myMood = useChatStore(s => s.featureFlags?.mood_connect === false ? null : s.myMood)
   const [choice, setChoice] = useState(null)
   const filters = useRef(null)
@@ -143,7 +143,7 @@ function MoodShelf({ profile, candidates, visible, youtubeEnabled, canFetch, ...
   }, [mood])
   const local = useMemo(() => moodTracks(mood.id, candidates, profile, visible),
     [mood, candidates, profile, visible])
-  const matches = useVibeMatches(canFetch && local.length < 8 ? mood.query : null, youtubeEnabled)
+  const matches = useVibeMatches(canFetch && local.length < 8 ? mood.query : null, providers)
   const songs = useMemo(() => matches.tracks.length
     ? moodTracks(mood.id, [...local, ...matches.tracks], profile, visible) : local,
   [mood, local, matches.tracks, profile, visible])
@@ -168,12 +168,12 @@ function MoodShelf({ profile, candidates, visible, youtubeEnabled, canFetch, ...
   </Shelf>
 }
 
-export default function VibeHome({ catalogue, history, youtubeEnabled, closing, explore, ...player }) {
+export default function VibeHome({ catalogue, history, providers, closing, explore, ...player }) {
   const { tracks, more, loading } = catalogue
   const [selection, select] = useState(null)
   const profile = useMemo(() => listeningProfile(history.plays, tracks, history.tracks),
     [history.plays, history.tracks, tracks])
-  const extra = useVibeMatches(more && !closing && !history.loading ? profile.query : null, youtubeEnabled)
+  const extra = useVibeMatches(more && !closing && !history.loading ? profile.query : null, providers)
   const selected = selection?.id === player.currentId ? selection : null
   const rows = useMemo(() => homeSections(tracks, extra.tracks, profile, selected),
     [tracks, extra.tracks, profile, selected])
@@ -206,7 +206,7 @@ export default function VibeHome({ catalogue, history, youtubeEnabled, closing, 
   ))
   const insertAt = rows.filter(row => row.id === 'suggested' || row.id === 'picks').length
   shelves.splice(insertAt, 0, <MoodShelf key="mood" {...player} select={select} profile={profile}
-    candidates={candidates} visible={visible} youtubeEnabled={youtubeEnabled} canFetch={more && !closing} />)
+    candidates={candidates} visible={visible} providers={providers} canFetch={more && !closing} />)
   const failed = history.error && history.hasHistory && !profile.listens.length
   return <div className="vh-home">
     {failed

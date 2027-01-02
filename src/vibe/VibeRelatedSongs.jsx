@@ -1,3 +1,4 @@
+import { acceptsTrack } from './vibeProviders'
 import { memo, useMemo } from 'react'
 import { Loader2 } from 'lucide-react'
 import { useSocial } from './socialStore'
@@ -7,13 +8,13 @@ import { recording, relatedQuery, relatedQueue, relatedTracks } from './homeReco
 import { isNonstopTrack } from './vibeHelpers'
 import VibeSongRow from './VibeSongRow'
 
-function VibeRelatedSongs({ track, queue, youtubeEnabled, offline }) {
+function VibeRelatedSongs({ track, queue, providers, offline }) {
   const room = useSocial(s => Boolean(s.room))
   const enabled = !room && !track.social
   const query = enabled && !offline ? relatedQuery(track) : null
-  const matches = useVibeMatches(query, youtubeEnabled, isNonstopTrack(track))
+  const matches = useVibeMatches(query, providers, isNonstopTrack(track))
   const songs = useMemo(() => relatedTracks(track, [...matches.tracks, ...queue].filter(item =>
-    youtubeEnabled || item.playback_provider !== 'youtube')), [track, matches.tracks, queue, youtubeEnabled])
+    acceptsTrack(providers, item))), [track, matches.tracks, queue, providers])
   const queued = useMemo(() => new Set(queue.map(recording)), [queue])
   useFillMatches(matches, songs.filter(song => !queued.has(recording(song))).length, 8)
   const playRelated = selected => {

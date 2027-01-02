@@ -1,3 +1,4 @@
+import { vibeProviders } from './vibeProviders'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatStore } from '../store/useChatStore'
 import { NONSTOP_DURATION_THRESHOLD_MS, fetchVibeCategories, fetchVibeTracks, isNonstopTrack } from './vibeApi'
@@ -10,8 +11,8 @@ async function loadCatalogueBatch({
   query,
   category,
   audioOnly,
-  youtubeEnabled,
   effectiveDurationMode,
+  providers,
   minDurationMs,
   maxDurationMs,
   page,
@@ -22,7 +23,7 @@ async function loadCatalogueBatch({
     q: query,
     discovery,
     categorySlug: category,
-    providers: audioOnly ? ['b2'] : youtubeEnabled ? ['b2', 'youtube'] : undefined,
+    providers,
     minDurationMs,
     maxDurationMs,
     page: number,
@@ -47,14 +48,13 @@ async function loadCatalogueBatch({
     }
   }
   const filteredRows = tracks.filter(track => {
-    if (track.playback_provider === 'youtube' && (audioOnly || !youtubeEnabled)) return false
     return effectiveDurationMode === 'all' || isNonstopTrack(track) === (effectiveDurationMode === 'nonstop')
   })
   return { filteredRows, more, lastPage }
 }
 
 export function useVibeCatalogue({ offline, closing, audioOnly = false, durationMode = 'all' }) {
-  const [categories, setCategories] = useState([])
+  const [categoryResult, setCategoryResult] = useState(null)
   const [category, setCategory] = useState('all')
   const [input, setInput] = useState('')
   const [query, setQuery] = useState('')
@@ -69,13 +69,12 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
   requestRef.current = request
   const resultRef = useRef(result)
   resultRef.current = result
-  const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
-  const providerKey = audioOnly ? 'b2' : (youtubeEnabled ? 'b2,youtube' : 'default')
+  const providers = useChatStore(s => vibeProviders(s.featureFlags, audioOnly))
   // Keep global searches inclusive on Explore while keeping Nonstop scoped to >15 min mixes.
   const effectiveDurationMode = durationMode === 'standard' && query ? 'all' : durationMode
   const minDurationMs = effectiveDurationMode === 'nonstop' ? NONSTOP_DURATION_THRESHOLD_MS + 1 : undefined
   const maxDurationMs = effectiveDurationMode === 'standard' ? NONSTOP_DURATION_THRESHOLD_MS : undefined
-  const sourceKey = JSON.stringify([category, query, reload, providerKey, effectiveDurationMode])
+  const sourceKey = JSON.stringify([category, query, reload, providers, effectiveDurationMode])
   latestSourceKeyRef.current = sourceKey
   const activePage = request?.key === sourceKey ? request : null
   // Do not reuse a previous Load More request after switching providers or
@@ -102,17 +101,17 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
     }
     const ctrl = new AbortController()
     fetchVibeCategories({
-      providers: audioOnly ? ['b2'] : youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      providers,
       minDurationMs,
       maxDurationMs,
       signal: ctrl.signal,
     }).then(items => {
       if (ctrl.signal.aborted) return
-      setCategories(items)
+      setCategoryResult({ providers, items })
       setCategory(old => items.some(c => c.id === old) ? old : 'all')
     }).catch(() => { /* The all-tracks catalogue works without category metadata. */ })
     return () => ctrl.abort()
-  }, [offline, closing, reload, audioOnly, youtubeEnabled, minDurationMs, maxDurationMs])
+  }, [offline, closing, reload, providers, minDurationMs, maxDurationMs])
 
   // Every filter change starts a fresh generation, even if a previous page
   // finishes after cancellation. A failed append keeps the playable rows.
@@ -131,8 +130,8 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
       query,
       category,
       audioOnly,
-      youtubeEnabled,
       effectiveDurationMode,
+      providers,
       minDurationMs,
       maxDurationMs,
       page,
@@ -156,7 +155,7 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
           : { ...old, pending: false, appendError: message })
       })
     return () => ctrl.abort()
-  }, [category, query, offline, closing, activePage, sourceKey, audioOnly, youtubeEnabled, effectiveDurationMode, minDurationMs, maxDurationMs])
+  }, [category, query, offline, closing, activePage, sourceKey, audioOnly, providers, effectiveDurationMode, minDurationMs, maxDurationMs])
 
   // In-place pull-to-refresh: keeps current tracks visible without flashing
   // skeletons, preserves loaded tracks on error, and discards stale responses.
@@ -170,7 +169,7 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
     const seq = ++latestFetchSeqRef.current
 
     const categoriesPromise = fetchVibeCategories({
-      providers: audioOnly ? ['b2'] : youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      providers,
       minDurationMs,
       maxDurationMs,
       signal: ctrl.signal,
@@ -183,8 +182,8 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
           query,
           category,
           audioOnly,
-          youtubeEnabled,
           effectiveDurationMode,
+          providers,
           minDurationMs,
           maxDurationMs,
           page: 1,
@@ -195,7 +194,7 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
         return { ok: false, aborted: true }
       }
       if (categoriesItems) {
-        setCategories(categoriesItems)
+        setCategoryResult({ providers, items: categoriesItems })
         setCategory(old => categoriesItems.some(c => c.id === old) ? old : 'all')
       }
       const { filteredRows, more, lastPage } = batch
@@ -227,7 +226,7 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
     } finally {
       if (refreshCtrlRef.current === ctrl) refreshCtrlRef.current = null
     }
-  }, [closing, offline, sourceKey, minDurationMs, maxDurationMs, query, category, audioOnly, youtubeEnabled, effectiveDurationMode])
+  }, [closing, offline, sourceKey, providers, minDurationMs, maxDurationMs, query, category, audioOnly, effectiveDurationMode])
 
   const resetPages = () => setRequest(null)
   const select = id => {
@@ -248,7 +247,8 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false, duration
     setCategory('all')
   }
   return {
-    ...(sourceKey === result.sourceKey ? result : empty), categories, category, input, query, search, select, clear,
+    ...(sourceKey === result.sourceKey ? result : empty), category, input, query, search, select, clear,
+    categories: categoryResult && categoryResult.providers === providers ? categoryResult.items : [],
     refresh,
     retry: () => setReload(n => n + 1),
     loadMore: () => {

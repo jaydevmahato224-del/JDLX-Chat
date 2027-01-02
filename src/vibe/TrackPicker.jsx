@@ -1,3 +1,4 @@
+import { vibeProviders } from './vibeProviders'
 import { useEffect, useState } from 'react'
 import { ChevronRight, MoreHorizontal, Play, Search } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
@@ -15,8 +16,7 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
   const [page, setPage] = useState(1)
   const [result, setResult] = useState({})
   const [reload, setReload] = useState(0)
-  const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
-  const youtubeSupportedForUse = supportsYouTubeUse(use)
+  const providers = useChatStore(s => vibeProviders(s.featureFlags, !supportsYouTubeUse(use)))
   const tag = !query && mood && (tags[mood.mood_key] || mood.mood_key)
   useEffect(() => {
     const ctrl = new AbortController()
@@ -29,7 +29,7 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
           lyrics,
           recommend: tag,
           ids: favourites,
-          providers: youtubeEnabled && youtubeSupportedForUse ? ['b2', 'youtube'] : undefined,
+          providers,
           limit: 12,
           page,
           signal: ctrl.signal,
@@ -40,7 +40,7 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
       }
     }, query ? 280 : 0)
     return () => { clearTimeout(timer); ctrl.abort() }
-  }, [use, query, page, tag, reload, favourites, lyrics, youtubeEnabled, youtubeSupportedForUse])
+  }, [use, query, page, tag, reload, favourites, lyrics, providers])
   return <div className="vs-picker vs-theme" data-theme={light ? 'light' : 'dark'}>
     <label className="vs-field"><Search size={17} /><input type="search" placeholder="Search music" aria-label="Search music"
       value={query} onChange={e => { setQuery(e.target.value); setPage(1) }} /></label>

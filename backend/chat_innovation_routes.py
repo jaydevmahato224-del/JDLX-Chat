@@ -65,6 +65,7 @@ chat_innovation_bp = Blueprint("chat_innovation", __name__, url_prefix="/api/cha
 # ---------------------------------------------------------------------------
 DEFAULT_FEATURE_FLAGS = {
     **dict.fromkeys(MUSIC_FLAGS, False),
+    "vibe_youtube_only": False,
     "reconnect_mvp": True,
     "mood_connect": True,
     "privacy_shield": True,
@@ -132,6 +133,12 @@ def _load_feature_flags(cursor):
                 flags[key] = bool(row["enabled"])
     except Exception as exc:
         logger.warning("Could not load chat_feature_flags: %s", exc)
+        # Never issue a storage URL when the listener policy cannot be verified.
+        flags.update(vibe_youtube_only=True, music_youtube=False)
+    if flags["vibe_youtube_only"]:
+        # These uses require stored audio. Keep their configured values in
+        # the database so they resume automatically when audio is restored.
+        flags.update(music_profile=False, music_mood=False, music_status=False)
     return flags
 
 
@@ -197,6 +204,8 @@ def update_innovation_feature():
     flag_key = str(data.get("flag_key") or "").strip()
     if flag_key not in DEFAULT_FEATURE_FLAGS:
         return error_response("Unknown feature flag", 400)
+    if flag_key == "vibe_youtube_only" and type(data.get("enabled")) is not bool:
+        return error_response("Choose whether to enable YouTube-only mode.", 400)
     enabled = 1 if bool(data.get("enabled")) else 0
 
     conn = get_db()
@@ -3664,14 +3673,15 @@ def create_status():
         if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
             return denied
         if music_id is not None:
-            if denied := _require_feature_enabled(cursor, "music_status", "Music status"):
+            flags = _load_feature_flags(cursor)
+            if denied := _require_feature_enabled(cursor, "music_status", "Music status", flags=flags):
                 return denied
             # Release Chat DB permit before calling the remote Vibe database over HTTP.
             conn.close()
             conn = None
             from social_music import checked_track, MusicError, VibeConfigError, VibeDatabaseUnavailable
             try:
-                checked_track(music_id, "status")
+                checked_track(music_id, "status", flags=flags)
             except MusicError as exc:
                 return error_response(str(exc), exc.code)
             except (VibeConfigError, VibeDatabaseUnavailable):

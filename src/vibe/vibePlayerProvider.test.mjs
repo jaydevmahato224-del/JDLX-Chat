@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 import { VibePlayerController } from './vibePlayerController.js'
+import { vibeProviders } from './vibeProviders.js'
 import { normalizeVibeTrack } from './vibeHelpers.js'
 import { installDomShims, loadVirtualJsxModule, renderComponent } from '../../tests/helpers/renderReact.mjs'
 
@@ -667,6 +668,15 @@ test('VibeYouTubeHost stays null for B2/suspended and keeps >=200x200 visible vi
   assert.match(kbHtml, /data-keyboard="true"/)
   assert.match(kbHtml, /data-mode="dock"/)
 
+  // The list must wait until the fade completes to detach the iframe.
+  t.mock.method(mod.vibePlayer, 'hasYouTubePlayer', () => true)
+  mod.vibePlayer._fadingOutToPause = true
+  mod.vibePlayer._emit({ status: 'paused', error: null })
+  assert.match(renderComponent(mod.Host, { surface: 'list' }), /class="jdlx-yt-host"/)
+  mod.vibePlayer._fadingOutToPause = false
+  mod.vibePlayer._emit({ status: 'paused' })
+  assert.equal(renderComponent(mod.Host, { surface: 'list' }), '')
+
   // Buffering & error/retry states render inline status prompts without hiding player.
   mod.vibePlayer._emit({ status: 'buffering', error: null })
   assert.match(renderComponent(mod.Host, {}), /Loading YouTube video…/)
@@ -817,7 +827,7 @@ test('social YouTube resume re-authorizes, skips unnecessary calls, and honours 
 test('fetchVibeCategories omits providers for legacy callers and opts in only when requested', async t => {
   installDomShims(t)
   const mod = await loadVirtualJsxModule(`
-    export { fetchVibeCategories } from './src/vibe/vibeApi.js'
+    export { fetchVibeCategories, fetchVibeTracks } from './src/vibe/vibeApi.js'
     export { supabase } from './src/utils/supabaseClient.js'
   `, 'yt-categories-test')
   t.after(() => mod.supabase?.auth?.stopAutoRefresh?.())
@@ -826,7 +836,7 @@ test('fetchVibeCategories omits providers for legacy callers and opts in only wh
     urls.push(String(url))
     return Response.json({
       success: true,
-      data: { categories: [{ slug: 'yt-only', name: 'YouTube Only', published_count: 1 }] },
+      data: { tracks: [B2_TRACK, YT_TRACK], categories: [{ slug: 'yt-only', name: 'YouTube Only', published_count: 1 }] },
     })
   })
 
@@ -837,9 +847,69 @@ test('fetchVibeCategories omits providers for legacy callers and opts in only wh
   assert.match(urls[1], /\/vibe\/categories\?providers=b2%2Cyoutube$/)
   assert.equal(cats[0].slug, 'yt-only')
 
-  const src = readFileSync(new URL('./useVibeCatalogue.js', import.meta.url), 'utf8')
-  assert.match(src, /fetchVibeCategories\(\{[\s\S]*?providers:\s*audioOnly\s*\?\s*\['b2'\]\s*:\s*youtubeEnabled\s*\?\s*\['b2',\s*'youtube'\]\s*:\s*undefined/)
-  assert.match(src, /fetchVibeTracks\(\{[\s\S]*?providers:\s*audioOnly\s*\?\s*\['b2'\]\s*:\s*youtubeEnabled\s*\?\s*\['b2',\s*'youtube'\]\s*:\s*undefined/)
+  const youtube = { music_youtube: true, vibe_youtube_only: true }
+  assert.equal(vibeProviders({}), undefined)
+  assert.deepEqual(vibeProviders({ music_youtube: true }, true), ['b2'])
+  assert.deepEqual(vibeProviders({ music_youtube: true }), ['b2', 'youtube'])
+  assert.deepEqual(vibeProviders(youtube), ['youtube'])
+  assert.deepEqual(vibeProviders(youtube, true), [])
+  const providers = vibeProviders(youtube)
+  await mod.fetchVibeCategories({ providers })
+  assert.match(urls.at(-1), /categories\?providers=youtube$/)
+  const result = await mod.fetchVibeTracks({ providers })
+  assert.match(urls.at(-1), /providers=youtube/)
+  assert.deepEqual(result.tracks.map(track => track.id), [YT_TRACK.id])
+  const off = vibeProviders({ vibe_youtube_only: true, music_youtube: false })
+  const count = urls.length
+  assert.deepEqual(await mod.fetchVibeCategories({ providers: off }), [])
+  assert.deepEqual((await mod.fetchVibeTracks({ providers: off })).tracks, [])
+  assert.equal(urls.length, count)
+})
+
+test('switching to YouTube only stops audio, keeps eligible queue entries and invalidates cached streams', async t => {
+  const { ctrl, audio, streamCalls } = makeHarness()
+  t.after(() => ctrl.destroy())
+  const mixed = vibeProviders({ music_youtube: true })
+  const video = vibeProviders({ music_youtube: true, vibe_youtube_only: true })
+  ctrl.setPlaybackProviders(mixed)
+  await ctrl.playTrack(B2_TRACK, [B2_TRACK, YT_TRACK])
+  assert.ok(audio.src)
+  ctrl.setPlaybackProviders(video)
+  assert.equal(audio.src, '')
+  assert.equal(audio.paused, true)
+  assert.equal(ctrl.getState().currentTrack, null)
+  assert.deepEqual(ctrl.getState().queue, [YT_TRACK])
+  ctrl.enqueueTrack(B2_TRACK)
+  await ctrl.openTrack(B2_TRACK)
+  await ctrl.playTrack(B2_TRACK)
+  assert.deepEqual(ctrl.getState().queue, [YT_TRACK])
+  assert.equal(streamCalls.length, 1)
+  ctrl.setPlaybackProviders(mixed)
+  await ctrl.playTrack(B2_TRACK)
+  assert.equal(streamCalls.length, 2)
+})
+
+test('switching providers preserves active video and filters parked queues before room exit', async t => {
+  const { ctrl, adapters, streamCalls } = makeHarness()
+  t.after(() => ctrl.destroy())
+  const mixed = vibeProviders({ music_youtube: true })
+  const video = vibeProviders({ music_youtube: true, vibe_youtube_only: true })
+  ctrl.setYouTubeContainer({})
+  ctrl.setPlaybackProviders(mixed)
+  await ctrl.playTrack(YT_TRACK, [B2_TRACK, YT_TRACK, YT_TRACK_2])
+  adapters[0].emit('playing')
+  ctrl.setPlaybackProviders(video)
+  assert.equal(ctrl.getState().status, 'playing')
+  assert.equal(ctrl.getState().currentIndex, 0)
+  assert.deepEqual(ctrl.getState().queue, [YT_TRACK, YT_TRACK_2])
+  assert.equal(streamCalls.length, 1)
+  ctrl.setPlaybackProviders(mixed)
+  ctrl.enqueueTrack(B2_TRACK)
+  ctrl.setRoom({ id: 'local-room' })
+  ctrl.setPlaybackProviders(video)
+  ctrl.setRoom(null)
+  assert.equal(ctrl.getState().currentTrack.id, YT_TRACK.id)
+  assert.deepEqual(ctrl.getState().queue, [YT_TRACK, YT_TRACK_2])
 })
 
 test('requestVibeStreamUrl exposes 429 reset time from JSON body and Retry-After header', async t => {
@@ -929,6 +999,48 @@ test('resume selection opens the player at the requested time after fresh author
   }
 })
 
+test('mixed queue switches at silence and YouTube-only mode cancels a pending audio selection', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
+  const { ctrl, adapters, audio, streamCalls } = makeHarness()
+  t.after(() => ctrl.destroy())
+  ctrl.setYouTubeContainer({})
+  audio.volume = 0.8
+  const tick = ms => t.mock.timers.tick(ms)
+  await ctrl.playTrack(YT_TRACK, [YT_TRACK, B2_TRACK])
+  adapters[0].emit('playing')
+  tick(800)
+  const toAudio = ctrl.playNext()
+  tick(80)
+  assert.equal(adapters[0].destroyed, false)
+  assert.equal(audio.playCalls, 0)
+  tick(140)
+  await toAudio
+  assert.equal(adapters[0].destroyed, true)
+  assert.equal(audio.volume, 0)
+  tick(800)
+  const toVideo = ctrl.playPrevious()
+  tick(80)
+  assert.ok(audio.volume > 0 && audio.volume < 0.8)
+  assert.equal(adapters.length, 1)
+  tick(140)
+  await toVideo
+  assert.equal(audio.paused, true)
+  const video = adapters[1]
+  video.emit('playing')
+  tick(800)
+  const blocked = ctrl.playNext()
+  tick(60)
+  ctrl.setPlaybackProviders(vibeProviders({ music_youtube: true, vibe_youtube_only: true }))
+  await blocked
+  tick(800)
+  assert.equal(ctrl.getState().currentTrack.id, YT_TRACK.id)
+  assert.equal(ctrl.getState().queue.length, 1)
+  assert.equal(video.destroyed, false)
+  assert.deepEqual(video.calls.filter(call => call[0] === 'setVolume').at(-1), ['setVolume', 1])
+  assert.equal(audio.playCalls, 1)
+  assert.equal(streamCalls.filter(call => call.trackId === B2_TRACK.id).length, 1)
+})
+
 test('YouTube video playback fades in on play/next/prev, fades out on user pause, and restores volume on autoplay fallback', async t => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
   const { ctrl, adapters } = makeHarness()
@@ -955,10 +1067,12 @@ test('YouTube video playback fades in on play/next/prev, fades out on user pause
   // User pause fades down then pauses and restores target volume
   await ctrl.togglePlayPause()
   assert.equal(ctrl.getState().status, 'paused')
+  assert.equal(ctrl.getState().fadingToPause, true)
   tick(100)
   assert.ok(lastVol(ad) > 0 && lastVol(ad) < 1)
   tick(140)
   assert.ok(ad.calls.some((c) => c[0] === 'pause'))
+  assert.equal(ctrl.getState().fadingToPause, false)
   assert.equal(lastVol(ad), 1)
 
   // Resume fades back in smoothly
@@ -968,17 +1082,26 @@ test('YouTube video playback fades in on play/next/prev, fades out on user pause
   tick(600)
   assert.equal(lastVol(ad), 1)
 
-  // Next track fades in smoothly from 0
-  ctrl.playNext()
-  await new Promise((r) => setTimeout(r, 10))
+  // The same iframe plays the outgoing video to silence before loading the next.
+  const next = ctrl.playNext()
+  tick(80)
+  assert.ok(lastVol(ad) > 0 && lastVol(ad) < 1)
+  assert.equal(ad.calls.filter(c => c[0] === 'load').length, 1)
+  tick(120)
+  await next
+  assert.equal(ctrl.getState().currentTrack.id, YT_TRACK_2.id)
   assert.equal(lastVol(ad), 0)
   ad.emit('playing')
   tick(800)
   assert.equal(lastVol(ad), 1)
 
   // Autoplay blocked fallback restores target volume and unmuteAutoplay fades in cleanly
-  ctrl.playPrevious()
-  await new Promise((r) => setTimeout(r, 10))
+  const previous = ctrl.playPrevious()
+  tick(80)
+  assert.ok(lastVol(ad) > 0 && lastVol(ad) < 1)
+  tick(120)
+  await previous
+  assert.equal(ctrl.getState().currentTrack.id, YT_TRACK.id)
   assert.equal(lastVol(ad), 0)
   ad.emit('autoplayblocked')
   assert.equal(ad.muted, true)
@@ -1000,4 +1123,43 @@ test('YouTube video playback fades in on play/next/prev, fades out on user pause
   ctrl.setStreamMuted(false)
   assert.equal(ad2.muted, false)
   assert.equal(lastVol(ad2), 1)
+
+  // Honor a volume change made inside the iframe, including after a restart.
+  ad2.getVolume = () => 0.45
+  ad2.emit('paused', { external: true })
+  assert.equal(lastVol(ad2), 0)
+  ad2.emit('playing', { external: true })
+  tick(600)
+  assert.equal(lastVol(ad2), 0.45)
+  await ctrl.seekTo(12)
+  const restart = ctrl.playPrevious()
+  tick(80)
+  assert.ok(lastVol(ad2) > 0 && lastVol(ad2) < 0.45)
+  tick(140)
+  await restart
+  assert.equal(ad2.getCurrentTime(), 0)
+  tick(600)
+  assert.equal(lastVol(ad2), 0.45)
+
+  // A late event from the outgoing song must not override a user pause.
+  await ctrl.togglePlayPause()
+  tick(60)
+  ad2.emit('playing')
+  ad2.emit('ended')
+  tick(800)
+  assert.equal(ctrl.getState().status, 'paused')
+  assert.equal(ctrl.getState().currentTrack.id, YT_TRACK.id)
+
+  // A silent native volume slider must never be ramped up to full volume.
+  await ctrl.togglePlayPause()
+  ad2.emit('playing')
+  tick(600)
+  ad2.getVolume = () => 0
+  const beforeSkip = ad2.calls.length
+  await ctrl.playNext()
+  ad2.emit('playing')
+  tick(800)
+  assert.equal(ctrl.getState().currentTrack.id, YT_TRACK_2.id)
+  assert.equal(lastVol(ad2), 0)
+  assert.ok(!ad2.calls.slice(beforeSkip).some(([event, volume]) => event === 'setVolume' && volume > 0))
 })

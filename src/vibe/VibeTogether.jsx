@@ -1,3 +1,4 @@
+import { vibeProviders } from './vibeProviders'
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, Crown, Headphones, Music2, Pause, Play, RefreshCw, Volume2, VolumeX, X } from 'lucide-react'
 import toast from 'react-hot-toast'
@@ -154,7 +155,7 @@ function ActiveBar({ room, light, compact }) {
 function IncomingInvite({ roomId, messages, light }) {
   const uid = useChatStore(s => s.chatUser?.id)
   const enabled = useChatStore(s => s.featureFlags.music_listen && s.featureFlags.music_chat_listen)
-  const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
+  const providers = useChatStore(s => vibeProviders(s.featureFlags))
   const candidate = useMemo(() => enabled && recentTogetherInvite(messages, roomId, uid), [enabled, messages, roomId, uid])
   const { sid, until } = candidate || {}
   const [preview, setPreview] = useState(null)
@@ -162,15 +163,16 @@ function IncomingInvite({ roomId, messages, light }) {
   useEffect(() => {
     if (!sid || dismissed === sid || until <= Date.now()) return
     const ctrl = new AbortController()
+    setPreview(null)
     const timer = setTimeout(() => { ctrl.abort(); setDismissed(sid) }, until - Date.now())
-    const body = { ...pairContext(roomId), action: 'preview', ...(youtubeEnabled ? { providers: ['b2', 'youtube'] } : {}) }
+    const body = { ...pairContext(roomId), action: 'preview', ...(providers ? { providers } : {}) }
     musicApi('/sessions/' + sid, body, 'POST', ctrl.signal)
       .then(data => {
         if (!ctrl.signal.aborted && data.id === sid && data.mode === 'together' && data.state === 'invited' &&
             String(data.room_id) === String(roomId) && data.track) setPreview(data)
       }).catch(() => { /* The original chat card stays available for manual retry. */ })
     return () => { clearTimeout(timer); ctrl.abort() }
-  }, [sid, until, dismissed, roomId, youtubeEnabled])
+  }, [sid, until, dismissed, roomId, providers])
   if (!sid || dismissed === sid || preview?.id !== sid) return null
   return <section className="vt-strip vs-theme" data-theme={light ? 'light' : 'dark'} aria-label="Vibe Together invitation">
     <div className="vt-top">
