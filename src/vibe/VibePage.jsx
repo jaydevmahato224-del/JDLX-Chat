@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import toast from 'react-hot-toast'
 import {
   AudioLines, Check, ChevronUp, Headphones, Heart, LayoutGrid, List, ListPlus, Loader2,
@@ -25,6 +25,7 @@ import { AudioBanner, LibraryBanner, LibraryNav, NonstopBanner, SearchBox } from
 import { useVibeHistory } from './useVibeHistory'
 import { PAGE_SIZE, useVibeCatalogue } from './useVibeCatalogue'
 import { useVibeAutoLoad } from './useVibeAutoLoad'
+import { useVibePullRefresh, VIBE_PTR_RING_CIRCUMFERENCE } from './useVibePullRefresh'
 import { exploreTracks, listeningProfile } from './homeRecommendations'
 import { loadYouTubeIframeApi } from './youtubePlayerAdapter'
 import { categoryItems, shuffleTracks } from './catalogue'
@@ -229,7 +230,9 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
   const roomBusy = useSocial(s => s.busy)
   const [section, setSection] = useState('home')
   const scrollRef = useRef(null)
+  const contentRef = useRef(null)
   const loadMoreSentinelRef = useRef(null)
+  const [resumeRefreshToken, setResumeRefreshToken] = useState(0)
   const [nonstopSelected, setNonstopSelected] = useState(false)
   const isAudio = section === 'audio'
   const personal = section === 'recent' || section === 'most'
@@ -372,12 +375,84 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
     ? 'Search results'
     : activeCategoryLabel || (isNonstop ? '15+ min mixes' : isAudio ? 'Audio only' : 'Explore')
 
+  const handlePullRefresh = useCallback(async () => {
+    const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+    if (offline || browserOffline) return { ok: false, offline: true }
+    const flagsTask = useChatStore.getState().fetchFeatureFlags?.()
+    if (personal) {
+      const [histRes] = await Promise.all([history.refresh(), flagsTask])
+      return histRes
+    }
+    if (home) setResumeRefreshToken(n => n + 1)
+    const [catRes] = await Promise.all([catalogue.refresh(), flagsTask])
+    if (catRes?.ok && (home || showSpotlight)) {
+      await history.refresh(catRes.tracks)
+    }
+    return catRes
+  }, [offline, personal, home, showSpotlight, history, catalogue])
+
+  const pullRefresh = useVibePullRefresh({
+    scrollRef,
+    contentRef,
+    enabled: !closing && !expanded,
+    offline,
+    onRefresh: handlePullRefresh,
+  })
+
   return <section className="jdlx-vibe-page" data-theme={isLight ? 'light' : 'dark'}
     data-state={closing ? 'closing' : 'open'} data-has-player={hasMiniPlayer}
     data-expanded={expanded} data-player-sheet={Boolean(sheetOpen && currentTrack) || undefined}
     aria-labelledby="jdlx-vibe-heading" aria-hidden={closing || undefined} inert={closing}>
+    <div
+      ref={pullRefresh.indicatorRef}
+      className="vibe-ptr"
+      data-theme={isLight ? 'light' : 'dark'}
+      data-state={pullRefresh.phase}
+      role="status"
+      aria-live="polite"
+    >
+      <span ref={pullRefresh.orbRef} className="vibe-ptr-orb" aria-hidden="true">
+        <svg className="vibe-ptr-ring" viewBox="0 0 28 28" aria-hidden="true">
+          <circle className="vibe-ptr-ring-track" cx="14" cy="14" r="11" />
+          <circle
+            ref={pullRefresh.progressRef}
+            className="vibe-ptr-ring-progress"
+            cx="14"
+            cy="14"
+            r="11"
+            strokeDasharray={VIBE_PTR_RING_CIRCUMFERENCE}
+            strokeDashoffset={pullRefresh.busy || pullRefresh.phase === 'done' || pullRefresh.phase === 'error' || pullRefresh.phase === 'offline' ? 0 : VIBE_PTR_RING_CIRCUMFERENCE}
+          />
+        </svg>
+        <span ref={pullRefresh.iconRef} className="vibe-ptr-icon" aria-hidden="true">
+          {pullRefresh.phase === 'done' ? (
+            <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
+              <path
+                className="vibe-ptr-check"
+                d="M2.6 7.3L5.6 10.3L11.4 3.9"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          ) : pullRefresh.phase === 'offline' ? (
+            <WifiOff size={13} strokeWidth={2.2} />
+          ) : pullRefresh.phase === 'error' ? (
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+              <path d="M6 2.5V6.7M6 9.3V9.4" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
+            </svg>
+          ) : pullRefresh.busy ? null : (
+            <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
+              <path d="M7 2.8V10.8M7 10.8L3.6 7.4M7 10.8L10.4 7.4" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          )}
+        </span>
+      </span>
+      <span className="sr-only">{pullRefresh.statusText}</span>
+    </div>
     <div ref={scrollRef} className="jdlx-vibe-scroll" onScroll={onCatalogueScroll} inert={expanded}>
-      <div className="vd-content">
+      <div ref={contentRef} className="vd-content">
         <header className="vd-header">
           <div className="vd-brand">
             <span className="vd-brand-mark" aria-hidden="true"><AudioLines size={22} strokeWidth={2.5} /></span>
@@ -437,7 +512,7 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
 
           <LibraryNav section={section === 'home' && !home ? 'explore' : section} select={selectSection} />
           {home && !offline && !closing && !room && !currentTrack && !queue.length &&
-            <VibeResume key={uid} uid={uid} youtubeEnabled={youtubeEnabled} />}
+            <VibeResume key={uid} uid={uid} youtubeEnabled={youtubeEnabled} refreshToken={resumeRefreshToken} />}
           {home && !offline && !error && (
             !loading && !tracks.length && !history.hasHistory ? (!more && <CatalogueNotice retry={retry} />) :
             <VibeHome catalogue={catalogue} history={history} youtubeEnabled={youtubeEnabled} closing={closing}

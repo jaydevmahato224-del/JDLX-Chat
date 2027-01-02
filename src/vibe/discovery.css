@@ -2556,3 +2556,204 @@
 @keyframes vd-library-enter {
   from { opacity: 0; transform: translateY(4px); }
 }
+
+/* ── Minimalist Pull-to-Refresh (JDLX Vibe) ── */
+.vibe-ptr {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translate3d(-50%, 0, 0);
+  z-index: 6;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.jdlx-vibe-scroll.vibe-ptr-dragging {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.vd-content {
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.vd-content.vibe-ptr-dragging {
+  transition: none;
+  will-change: transform;
+}
+
+.vibe-ptr-orb {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgb(255 255 255 / 12%);
+  background: rgb(18 20 26 / 84%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: blur(18px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 14%),
+    0 10px 26px -10px rgb(0 0 0 / 72%);
+  opacity: 0;
+  transform: translate3d(0, -46px, 0) scale(0.76);
+  transition:
+    transform 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease,
+    border-color 200ms ease,
+    box-shadow 240ms ease;
+  will-change: transform, opacity;
+}
+
+.vibe-ptr.vibe-ptr-dragging .vibe-ptr-orb {
+  transition: border-color 180ms ease, box-shadow 200ms ease;
+}
+
+.vibe-ptr[data-theme="light"] .vibe-ptr-orb {
+  border-color: rgb(15 23 42 / 10%);
+  background: rgb(255 255 255 / 92%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 92%),
+    0 10px 24px -10px rgb(15 23 42 / 24%);
+}
+
+.vibe-ptr[data-state="ready"] .vibe-ptr-orb,
+.vibe-ptr[data-state="refreshing"] .vibe-ptr-orb {
+  border-color: rgb(250 204 21 / 46%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 18%),
+    0 10px 28px -10px rgb(0 0 0 / 72%),
+    0 0 22px -8px rgb(250 204 21 / 42%);
+}
+
+.vibe-ptr[data-state="done"] .vibe-ptr-orb {
+  border-color: rgb(16 185 129 / 46%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 16%),
+    0 10px 26px -10px rgb(0 0 0 / 64%),
+    0 0 22px -8px rgb(16 185 129 / 42%);
+}
+
+.vibe-ptr[data-state="offline"] .vibe-ptr-orb {
+  border-color: rgb(245 158 11 / 44%);
+}
+
+.vibe-ptr[data-state="error"] .vibe-ptr-orb {
+  border-color: rgb(248 113 113 / 44%);
+}
+
+.vibe-ptr-ring {
+  width: 28px;
+  height: 28px;
+  transform: rotate(-90deg);
+}
+
+.vibe-ptr-ring-track {
+  fill: none;
+  stroke: rgb(255 255 255 / 12%);
+  stroke-width: 2.1;
+}
+
+.vibe-ptr[data-theme="light"] .vibe-ptr-ring-track {
+  stroke: rgb(15 23 42 / 10%);
+}
+
+.vibe-ptr-ring-progress {
+  fill: none;
+  stroke: #facc15;
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  transition: stroke 200ms ease;
+}
+
+.vibe-ptr[data-theme="light"] .vibe-ptr-ring-progress {
+  stroke: #d97706;
+}
+
+.vibe-ptr[data-state="refreshing"] .vibe-ptr-ring {
+  animation: vibe-ptr-spin 780ms linear infinite;
+}
+
+.vibe-ptr[data-state="refreshing"] .vibe-ptr-ring-progress {
+  stroke-dasharray: 42 72 !important;
+  stroke-dashoffset: 0 !important;
+}
+
+.vibe-ptr[data-state="done"] .vibe-ptr-ring-progress {
+  stroke: #10b981;
+  stroke-dashoffset: 0 !important;
+}
+
+.vibe-ptr[data-state="offline"] .vibe-ptr-ring-progress {
+  stroke: #f59e0b;
+  stroke-dashoffset: 0 !important;
+}
+
+.vibe-ptr[data-state="error"] .vibe-ptr-ring-progress {
+  stroke: #f87171;
+  stroke-dashoffset: 0 !important;
+}
+
+.vibe-ptr-icon {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #facc15;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms ease;
+}
+
+.vibe-ptr[data-theme="light"] .vibe-ptr-icon {
+  color: #b45309;
+}
+
+.vibe-ptr[data-state="done"] .vibe-ptr-icon {
+  color: #10b981;
+}
+
+.vibe-ptr[data-state="offline"] .vibe-ptr-icon {
+  color: #f59e0b;
+}
+
+.vibe-ptr[data-state="error"] .vibe-ptr-icon {
+  color: #f87171;
+}
+
+.vibe-ptr-check {
+  stroke-dasharray: 20;
+  stroke-dashoffset: 0;
+  animation: vibe-ptr-check-draw 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes vibe-ptr-spin {
+  to {
+    transform: rotate(270deg);
+  }
+}
+
+@keyframes vibe-ptr-check-draw {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vd-content,
+  .vibe-ptr-orb,
+  .vibe-ptr-ring-progress,
+  .vibe-ptr-icon {
+    transition: none !important;
+  }
+
+  .vibe-ptr[data-state="refreshing"] .vibe-ptr-ring,
+  .vibe-ptr-check {
+    animation: none !important;
+  }
+}

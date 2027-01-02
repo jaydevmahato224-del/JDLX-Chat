@@ -148,7 +148,7 @@ test('chat/vibe switches replace history and mobile chat rooms intercept back ge
   assert.match(conv, /if \(typeof window === 'undefined' \|\| isCapacitorNative\(\)\) return/)
 })
 
-test('VibeBottomNav renders collapsed to only the current section with inert glass drawer', async () => {
+test('VibeBottomNav stays expanded on Chats and collapsed with inert drawer on Vibe', async () => {
   const { createRequire } = await import('node:module')
   const { fileURLToPath } = await import('node:url')
   const { build } = await import('esbuild')
@@ -177,16 +177,30 @@ test('VibeBottomNav renders collapsed to only the current section with inert gla
 
   const vibeHtml = renderToStaticMarkup(React.createElement(VibeBottomNav, { activeRoute: 'vibe', isLight: false }))
   assert.match(vibeHtml, /data-expanded="false"/)
+  assert.doesNotMatch(vibeHtml, /data-pinned=/)
   assert.match(vibeHtml, /aria-current="page"[^>]*aria-expanded="false"/)
   assert.match(vibeHtml, /Vibe<\/span>/)
+  assert.match(vibeHtml, /jdlx-vibe-nav-chevron/)
   assert.match(vibeHtml, /class="jdlx-vibe-nav-drawer" data-open="false" inert=""/)
   assert.match(vibeHtml, /aria-label="Switch to Chats"/)
 
-  const chatHtml = renderToStaticMarkup(React.createElement(VibeBottomNav, { activeRoute: 'chat', isLight: true }))
-  assert.match(chatHtml, /data-theme="light"/)
-  assert.match(chatHtml, /data-expanded="false"/)
-  assert.match(chatHtml, /Chats<\/span>/)
-  assert.match(chatHtml, /aria-label="Switch to Vibe"/)
+  const chatLightHtml = renderToStaticMarkup(React.createElement(VibeBottomNav, { activeRoute: 'chat', isLight: true }))
+  assert.match(chatLightHtml, /data-theme="light"/)
+  assert.match(chatLightHtml, /data-expanded="true"/)
+  assert.match(chatLightHtml, /data-pinned="true"/)
+  assert.doesNotMatch(chatLightHtml, /aria-expanded=/)
+  assert.doesNotMatch(chatLightHtml, /aria-controls=/)
+  assert.doesNotMatch(chatLightHtml, /jdlx-vibe-nav-chevron/)
+  assert.match(chatLightHtml, /class="jdlx-vibe-nav-drawer" data-open="true"/)
+  assert.doesNotMatch(chatLightHtml, /inert=/)
+  assert.match(chatLightHtml, /Chats<\/span>/)
+  assert.match(chatLightHtml, /aria-label="Switch to Vibe"/)
+
+  const chatDarkHtml = renderToStaticMarkup(React.createElement(VibeBottomNav, { activeRoute: 'chat', isLight: false }))
+  assert.match(chatDarkHtml, /data-theme="dark"/)
+  assert.match(chatDarkHtml, /data-expanded="true"/)
+  assert.match(chatDarkHtml, /data-pinned="true"/)
+  assert.match(chatDarkHtml, /class="jdlx-vibe-nav-drawer" data-open="true"/)
 })
 
 test('defaultHome preference is account-scoped, fails closed, clears on logout, and filters live events', () => {

@@ -157,6 +157,15 @@
   padding-right: 0.65rem;
 }
 
+.jdlx-vibe-nav[data-pinned="true"] .jdlx-vibe-nav-current {
+  padding-right: 0.9rem;
+  cursor: default;
+}
+
+.jdlx-vibe-nav[data-pinned="true"] .jdlx-vibe-nav-current:active {
+  transform: none;
+}
+
 /* Single glass reflection across the active pill when expanding/collapsing. */
 .jdlx-vibe-nav-current::after {
   content: "";
@@ -367,6 +376,10 @@
 
   .jdlx-vibe-nav-current {
     padding-right: 0.55rem;
+  }
+
+  .jdlx-vibe-nav[data-pinned="true"] .jdlx-vibe-nav-current {
+    padding-right: 0.75rem;
   }
 }
 

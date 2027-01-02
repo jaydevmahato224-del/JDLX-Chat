@@ -7,7 +7,7 @@ import { formatSeconds } from './vibeHelpers'
 import { vibePlayer } from './useVibePlayerStore'
 import { useSocial } from './socialStore'
 
-export default function VibeResume({ uid, youtubeEnabled }) {
+export default function VibeResume({ uid, youtubeEnabled, refreshToken = 0 }) {
   const [saved, setSaved] = useState(() => readVibeDraft(uid))
   const [result, setResult] = useState(null)
   useEffect(() => {
@@ -15,7 +15,7 @@ export default function VibeResume({ uid, youtubeEnabled }) {
     const unsubscribe = subscribeVibeDraft(uid, sync)
     sync()
     return unsubscribe
-  }, [uid])
+  }, [uid, refreshToken])
 
   // Another tab may keep advancing the position. Only queue or provider
   // changes require a new catalogue request.
@@ -29,7 +29,7 @@ export default function VibeResume({ uid, youtubeEnabled }) {
       if (!request.signal.aborted) setResult({ ids, youtubeEnabled, tracks })
     }).catch(() => { /* Leave the saved point intact for the next visit. */ })
     return () => request.abort()
-  }, [ids, youtubeEnabled])
+  }, [ids, youtubeEnabled, refreshToken])
 
   const draft = result && result.ids === ids && result.youtubeEnabled === youtubeEnabled
     ? resolveVibeDraft(saved, result.tracks) : null

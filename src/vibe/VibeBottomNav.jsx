@@ -23,8 +23,10 @@ function VibeBottomNav({
   onSelectVibe,
 }) {
   const isVibe = activeRoute === 'vibe'
+  const alwaysExpanded = !isVibe
   const [hidden, setHidden] = useState(false)
   const [expanded, setExpanded] = useState(false)
+  const isExpanded = alwaysExpanded || expanded
   const [dragOffset, setDragOffset] = useState(0)
   const [hovered, setHovered] = useState(false)
   const [playlistsOpen, setPlaylistsOpen] = useState(false)
@@ -97,17 +99,17 @@ function VibeBottomNav({
 
   // Auto-collapse on idle when expanded (paused while hovered or focused).
   useEffect(() => {
-    if (!expanded || hovered) {
+    if (alwaysExpanded || !expanded || hovered) {
       clearIdleTimer()
       return undefined
     }
     scheduleCollapse()
     return clearIdleTimer
-  }, [expanded, hovered, clearIdleTimer, scheduleCollapse])
+  }, [alwaysExpanded, expanded, hovered, clearIdleTimer, scheduleCollapse])
 
   // Close the glass drawer on outside tap/click or Escape key.
   useEffect(() => {
-    if (!expanded) return undefined
+    if (alwaysExpanded || !expanded) return undefined
     const onPointerDown = (event) => {
       if (!navRef.current?.contains(event.target)) {
         setExpanded(false)
@@ -125,7 +127,7 @@ function VibeBottomNav({
       document.removeEventListener('pointerdown', onPointerDown, true)
       document.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [expanded])
+  }, [alwaysExpanded, expanded])
 
   const onCurrentClick = () => {
     if (suppressClickRef.current) {
@@ -133,7 +135,9 @@ function VibeBottomNav({
       return
     }
     scrollHandlerRef?.current?.show()
-    setExpanded((open) => !open)
+    if (!alwaysExpanded) {
+      setExpanded((open) => !open)
+    }
   }
 
   const onOtherClick = () => {
@@ -171,7 +175,7 @@ function VibeBottomNav({
       event.currentTarget.setPointerCapture?.(event.pointerId)
     }
     drag.dx = dx
-    setDragOffset(Math.max(-18, Math.min(28, dx * 0.45)))
+    setDragOffset(Math.max(alwaysExpanded ? 0 : -18, Math.min(28, dx * 0.45)))
   }
 
   const finishDrag = (event) => {
@@ -184,7 +188,7 @@ function VibeBottomNav({
     suppressClickRef.current = true
     setTimeout(() => { suppressClickRef.current = false }, 0)
 
-    if (!expanded) {
+    if (!isExpanded) {
       if (dx >= SWITCH_DRAG_PX) {
         switchTo(otherTab.id)
       } else if (dx >= EXPAND_DRAG_PX) {
@@ -193,7 +197,7 @@ function VibeBottomNav({
       }
     } else if (dx >= EXPAND_DRAG_PX) {
       switchTo(otherTab.id)
-    } else if (dx <= -EXPAND_DRAG_PX) {
+    } else if (!alwaysExpanded && dx <= -EXPAND_DRAG_PX) {
       setExpanded(false)
     }
   }
@@ -215,12 +219,13 @@ function VibeBottomNav({
         className="jdlx-vibe-nav"
         data-theme={isLight ? 'light' : 'dark'}
         data-hidden={hidden}
-        data-expanded={expanded}
+        data-expanded={isExpanded}
+        data-pinned={alwaysExpanded || undefined}
         data-dragging={dragOffset !== 0}
         style={navStyle}
         onFocus={() => scrollHandlerRef?.current?.show()}
         onBlur={(event) => {
-          if (event.relatedTarget && !navRef.current?.contains(event.relatedTarget)) {
+          if (!alwaysExpanded && event.relatedTarget && !navRef.current?.contains(event.relatedTarget)) {
             setExpanded(false)
           }
         }}
@@ -236,23 +241,27 @@ function VibeBottomNav({
             type="button"
             className="jdlx-vibe-nav-tab jdlx-vibe-nav-current"
             aria-current="page"
-            aria-expanded={expanded}
-            aria-controls={drawerId}
-            aria-label={expanded
-              ? `${currentTab.label} (current). Tap to close switcher.`
-              : `${currentTab.label} (current). Tap or slide to switch to ${otherTab.label}.`}
+            aria-expanded={alwaysExpanded ? undefined : isExpanded}
+            aria-controls={alwaysExpanded ? undefined : drawerId}
+            aria-label={alwaysExpanded
+              ? undefined
+              : (isExpanded
+                ? `${currentTab.label} (current). Tap to close switcher.`
+                : `${currentTab.label} (current). Tap or slide to switch to ${otherTab.label}.`)}
             onClick={onCurrentClick}
           >
             <CurrentIcon size={18} strokeWidth={2.15} aria-hidden="true" />
             <span>{currentTab.label}</span>
-            <ChevronRight size={14} strokeWidth={2.4} className="jdlx-vibe-nav-chevron" aria-hidden="true" />
+            {!alwaysExpanded && (
+              <ChevronRight size={14} strokeWidth={2.4} className="jdlx-vibe-nav-chevron" aria-hidden="true" />
+            )}
           </button>
 
           <div
             id={drawerId}
             className="jdlx-vibe-nav-drawer"
-            data-open={expanded}
-            inert={!expanded}
+            data-open={isExpanded}
+            inert={!isExpanded}
           >
             <div className="jdlx-vibe-nav-drawer-inner">
               <button
